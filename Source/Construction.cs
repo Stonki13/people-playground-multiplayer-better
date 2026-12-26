@@ -60,6 +60,61 @@ namespace PlayLink
                 }
             }
         }
+        // Send the attachment in body space. The sampled path preserves sag and shape,
+        // but the joint endpoints must follow the poses actually drawn on the guest.
+        struct Attachment
+        {
+            public int id, index;
+            public Vector2 local;
+            public Vector2 Resolve(Session session, Vector2 fallback)
+            {
+                return id != 0 && session.Body(id, index, out var b)
+                           ? (Vector2)b.transform.TransformPoint(local)
+                           : fallback;
+            }
+        }
+        sealed class PathSample
+        {
+            public Attachment a, b;
+            public readonly Vector2[] vertices = new Vector2[16];
+        }
+        readonly Dictionary<int, PathSample> paths = new Dictionary<int, PathSample>();
+        readonly Dictionary<Rigidbody2D, Attachment> bodyRefs = new Dictionary<Rigidbody2D, Attachment>();
+        void WriteAttachment(BinaryWriter w, Rigidbody2D body, Vector2 local)
+        {
+            if (!body || !bodyRefs.TryGetValue(body, out var value))
+            {
+                w.Write(0);
+                return;
+            }
+            w.Write(value.id);
+            w.Write(value.index);
+            Point(w, local);
+        }
+        static Attachment ReadAttachment(BinaryReader r)
+        {
+            int id = r.ReadInt32();
+            return id == 0 ? default : new Attachment { id = id, index = r.ReadInt32(), local = Point(r) };
+        }
+        void RenderWires()
+        {
+            foreach (var pair in lines)
+            {
+                var line = pair.Value;
+                if (!line || !paths.TryGetValue(pair.Key, out var path))
+                    continue;
+                int last = line.positionCount - 1;
+                Vector2 a = path.a.Resolve(this, path.vertices[0]),
+                        b = path.b.Resolve(this, path.vertices[last]);
+                line.SetPosition(0, a);
+                for (int j = 1; j < last; j++)
+                {
+                    var delta = Vector2.Lerp(a - path.vertices[0], b - path.vertices[last], (float)j / last);
+                    line.SetPosition(j, path.vertices[j] + delta);
+                }
+                line.SetPosition(last, b);
+            }
+        }
         void WriteWires(BinaryWriter w)
         {
             CollectWires();
@@ -68,6 +123,16 @@ namespace PlayLink
                                        p.Value.lineRenderer.positionCount >= 2)
                            .ToArray();
             w.Write(live.Length);
+            if (live.Length == 0)
+                return;
+            bodyRefs.Clear();
+            foreach (var item in items)
+                for (int i = 0; i < item.Value.bodies.Length; i++)
+                {
+                    var body = item.Value.bodies[i];
+                    if (body)
+                        bodyRefs[body] = new Attachment { id = item.Key, index = i };
+                }
             foreach (var p in live)
             {
                 var line = p.Value.lineRenderer;
@@ -82,6 +147,22 @@ namespace PlayLink
                 w.Write(color.b);
                 w.Write(color.a);
                 w.Write(line.widthMultiplier);
+                var joint = p.Value.untypedJoint;
+                if (joint)
+                {
+                    WriteAttachment(w, joint.attachedRigidbody, joint.anchor);
+                    if (p.Value is FixedJointWireBehaviour fixedWire)
+                        WriteAttachment(w,
+                                        joint.connectedBody ? joint.connectedBody : joint.attachedRigidbody,
+                                        fixedWire.localRenderEndpoint);
+                    else
+                        WriteAttachment(w, joint.connectedBody, joint.connectedAnchor);
+                }
+                else
+                {
+                    w.Write(0);
+                    w.Write(0);
+                }
                 for (int i = 0; i < n; i++)
                 {
                     var v = line.GetPosition(i * (line.positionCount - 1) / (n - 1));
@@ -107,13 +188,18 @@ namespace PlayLink
                 line.startColor = line.endColor =
                     new Color32(r.ReadByte(), r.ReadByte(), r.ReadByte(), r.ReadByte());
                 line.widthMultiplier = Mathf.Clamp(Number(r), .015f, 2);
+                if (!paths.TryGetValue(id, out var path))
+                    paths[id] = path = new PathSample();
+                path.a = ReadAttachment(r);
+                path.b = ReadAttachment(r);
                 for (int j = 0; j < n; j++)
-                    line.SetPosition(j, Point(r));
+                    path.vertices[j] = Point(r);
             }
             foreach (int id in stale)
             {
                 Destroy(lines[id].gameObject);
                 lines.Remove(id);
+                paths.Remove(id);
             }
         }
         internal void RequestWire(int type, int a, int ai, Vector2 anchor, int b, int bi, Vector2 other)
@@ -339,10 +425,12 @@ namespace PlayLink
             missiles.Clear();
             wires.Clear();
             lines.Clear();
+            paths.Clear();
+            bodyRefs.Clear();
             hits.Clear();
             shots = impacts = 0;
             mode = startId = -1;
-            refresh = nextAuto = repeatAt = 0;
+            refresh = nextAuto = repeatAt = woundsDue = 0;
         }
     }
 }

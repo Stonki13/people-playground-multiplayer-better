@@ -2,6 +2,8 @@
 *.pdb
 *.log
 *.zip
+*.exe
+Release/
 bin/
 obj/
 .vs/

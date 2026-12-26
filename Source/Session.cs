@@ -10,7 +10,7 @@ using BepInEx;
 
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "2.1.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "2.2.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -21,11 +21,9 @@ namespace PlayLink
             public Rigidbody2D[] bodies;
             public PhysicalBehaviour[] parts;
             public LimbBehaviour[] limbs;
-            public Vector3[] targets, previous;
             public SpawnableAsset asset;
             public bool[] removed;
             public bool repair;
-            public float changedAt, interval;
             public FirearmBehaviour[] guns;
             public ProjectileLauncherBehaviour[] launchers;
             public int[] damage;
@@ -36,6 +34,43 @@ namespace PlayLink
         int serial, held = -1, part;
         Vector2 cursor, offset;
         float next, allowAction, lastDrag;
+        readonly Queue<byte[]> commands = new Queue<byte[]>();
+        bool warnedBusy;
+        // Jitter can bring several separate clicks into one Unity frame. Pace them in their original order.
+        void Incoming(byte[] frame)
+        {
+            byte op = frame[0];
+            if (Host &&
+                (op == Spawn || op == Activate || op == Connect || op == Paste || op == Cut || op == Remove))
+            {
+                if (commands.Count < 48)
+                    commands.Enqueue(frame);
+                else if (!warnedBusy)
+                {
+                    Tell("Host action queue full. Slow down.");
+                    warnedBusy = true;
+                }
+                return;
+            }
+            Read(frame);
+        }
+        void ProcessActions()
+        {
+            if (commands.Count == 0)
+            {
+                warnedBusy = false;
+                return;
+            }
+            if (Time.unscaledTime < allowAction)
+                return;
+            var frame = commands.Dequeue();
+            float delay = frame[0] == Paste    ? .8f
+                          : frame[0] == Spawn  ? .12f
+                          : frame[0] == Remove ? .02f
+                                               : .08f;
+            allowAction = Time.unscaledTime + delay;
+            Read(frame);
+        }
         bool started, show = true, remotePaused, blocked;
         string map, status = "Choose a map to play";
         string[] addresses;
@@ -61,6 +96,12 @@ namespace PlayLink
                         prefix: new HarmonyMethod(typeof(Session), nameof(InterceptPaste)));
             patch.Patch(AccessTools.Method(typeof(FirearmBehaviour), "Shoot"),
                         postfix: new HarmonyMethod(typeof(Session), nameof(Fired)));
+            var passive = new HarmonyMethod(typeof(Session), nameof(HostDecides));
+            patch.Patch(AccessTools.Method(typeof(LimbBehaviour), "BreakBone"), prefix: passive);
+            patch.Patch(AccessTools.Method(typeof(SkinMaterialHandler), "InternalAddDamagePoint"),
+                        prefix: passive);
+            patch.Patch(AccessTools.Method(typeof(SkinMaterialHandler), "RegenerateWounds"), prefix: passive);
+            patch.Patch(AccessTools.Method(typeof(PhysicalBehaviour), "IgniteInternal"), prefix: passive);
             try
             {
                 addresses = NetworkInterface.GetAllNetworkInterfaces()
@@ -80,6 +121,10 @@ namespace PlayLink
                 addresses = new[] { "127.0.0.1" };
             status = "Open the same empty map on both PCs";
         }
+        bool applying;
+        // Replicas still run the game's own scripts. Left alone they strain joints, heal wounds and spread
+        // fire by themselves, which creates injuries and flames that only exist on the guest.
+        static bool HostDecides() => !Main || !Main.Guest || !Main.started || Main.applying;
         static bool Intercept(SpawnableAsset __0, bool __1)
         {
             if (!Main || !Main.Guest)
@@ -139,6 +184,9 @@ namespace PlayLink
             held = -1;
             serial = 0;
             allowAction = 0;
+            commands.Clear();
+            ClearTimeline();
+            warnedBusy = false;
             status = message;
         }
         void OnDestroy()
@@ -205,10 +253,8 @@ namespace PlayLink
         {
             var bodies = root.GetComponentsInChildren<Rigidbody2D>(true);
             var x = new Item { root = root, bodies = bodies,
-                               parts = bodies.Select(b => b.GetComponent<PhysicalBehaviour>()).ToArray(),
-                               targets = new Vector3[bodies.Length] };
+                               parts = bodies.Select(b => b.GetComponent<PhysicalBehaviour>()).ToArray() };
             x.limbs = bodies.Select(b => b.GetComponent<LimbBehaviour>()).ToArray();
-            x.previous = new Vector3[bodies.Length];
             x.removed = new bool[bodies.Length];
             x.asset = root.GetComponent<SerialiseInstructions>().OriginalSpawnableAsset;
             Arm(x);
@@ -275,6 +321,7 @@ namespace PlayLink
         }
         void Snapshot(BinaryWriter w)
         {
+            w.Write(Time.unscaledTime);
             WriteWires(w);
             WriteMissiles(w);
             w.Write(Global.main.Paused);
@@ -310,8 +357,9 @@ namespace PlayLink
         }
         void Apply(BinaryReader r)
         {
+            var frame = BeginFrame(r);
             ReadWires(r);
-            ReadMissiles(r);
+            ReadMissiles(r, frame);
             remotePaused = r.ReadBoolean();
             int n = r.ReadInt32();
             if (n != items.Count)
@@ -331,8 +379,7 @@ namespace PlayLink
                     root.SetPositionAndRotation(new Vector3(pos.x, pos.y, root.position.z),
                                                 Quaternion.Euler(0, 0, facing));
                 }
-                x.interval = Mathf.Clamp(Time.unscaledTime - x.changedAt, 1f / 60, .065f);
-                x.changedAt = Time.unscaledTime;
+                var poses = frame.poses[id] = new Vector3[x.bodies.Length];
                 for (int i = 0; i < x.bodies.Length; i++)
                 {
                     var b = x.bodies[i];
@@ -350,10 +397,7 @@ namespace PlayLink
                     float health = Number(r, float.MaxValue);
                     byte flags = r.ReadByte();
                     var pose = new Vector3(p.x, p.y, angle);
-                    x.previous[i] = x.first || remotePaused || Vector2.Distance(x.targets[i], p) > 6f
-                                        ? pose
-                                        : x.targets[i];
-                    x.targets[i] = pose;
+                    poses[i] = pose;
                     if (!b)
                     {
                         x.repair = true;
@@ -374,7 +418,17 @@ namespace PlayLink
                         phys.BurnProgress = burn;
                         phys.Temperature = temp;
                         if ((flags & 1) != 0 && !phys.OnFire)
-                            phys.Ignite(true);
+                        {
+                            applying = true;
+                            try
+                            {
+                                phys.Ignite(true);
+                            }
+                            finally
+                            {
+                                applying = false;
+                            }
+                        }
                         if ((flags & 1) == 0 && phys.OnFire)
                             phys.Extinguish();
                     }
@@ -387,31 +441,6 @@ namespace PlayLink
                     }
                 }
                 x.first = false;
-            }
-        }
-        void RenderWorld()
-        {
-            // Interpolate absolute world poses. Reading a child's current transform after moving its parent
-            // adds drift.
-            foreach (var x in items.Values)
-            {
-                if (x.first)
-                    continue;
-                float t = Mathf.Clamp01((Time.unscaledTime - x.changedAt) / x.interval);
-                for (int i = 0; i < x.bodies.Length; i++)
-                {
-                    var b = x.bodies[i];
-                    if (!b)
-                        continue;
-                    var v = x.targets[i];
-                    var old = x.previous[i];
-                    if (b.simulated)
-                        b.simulated = false;
-                    var tr = b.transform;
-                    tr.SetPositionAndRotation(
-                        new Vector3(Mathf.Lerp(old.x, v.x, t), Mathf.Lerp(old.y, v.y, t), tr.position.z),
-                        Quaternion.Euler(0, 0, Mathf.LerpAngle(old.z, v.z, t)));
-                }
             }
         }
         void Read(byte[] data)
@@ -476,9 +505,6 @@ namespace PlayLink
                 }
                 if (op == Connect || op == Paste || op == Cut)
                 {
-                    if (Time.unscaledTime < allowAction)
-                        return;
-                    allowAction = Time.unscaledTime + (op == Paste ? .8f : .08f);
                     if (op == Connect)
                         BuildWire(r);
                     else if (op == Paste)
@@ -489,9 +515,11 @@ namespace PlayLink
                 }
                 if (op == Spawn)
                 {
-                    if (Time.unscaledTime < allowAction || items.Count >= 256)
+                    if (items.Count >= 256)
+                    {
+                        Tell("Object limit reached");
                         return;
-                    allowAction = Time.unscaledTime + 0.12f;
+                    }
                     var asset = Lookup(r.ReadString());
                     var pos = Point(r);
                     bool flip = r.ReadBoolean();
@@ -510,9 +538,8 @@ namespace PlayLink
                     AutoFire(target, body);
                     return;
                 }
-                if (op == Activate && Time.unscaledTime >= allowAction)
+                if (op == Activate)
                 {
-                    allowAction = Time.unscaledTime + 0.08f;
                     var gun = body.GetComponent<FirearmBehaviour>();
                     var launcher = body.GetComponent<ProjectileLauncherBehaviour>();
                     if (gun)
@@ -538,6 +565,9 @@ namespace PlayLink
         {
             if (action == "grab")
             {
+                if (!Body(id, index, out var target))
+                    return;
+                grabOffset = Vector2.ClampMagnitude((Vector2)target.transform.position - p, 1.5f);
                 intent = id;
                 intentPart = index;
                 return;
@@ -682,7 +712,9 @@ namespace PlayLink
                     show = false;
                 }
                 for (int i = 0; i < 80 && link.Receive(out var frame); i++)
-                    Read(frame);
+                    Incoming(frame);
+                if (Host)
+                    ProcessActions();
                 if (Guest)
                     Controls();
                 TickPointer();
@@ -694,8 +726,7 @@ namespace PlayLink
                 {
                     Scan();
                     WatchGuns();
-                    foreach (var pair in items)
-                        Wounds(pair.Key, pair.Value);
+                    WatchWounds();
                     Send(State, Snapshot, true);
                 }
             }
@@ -710,6 +741,7 @@ namespace PlayLink
             if (Guest && started)
             {
                 RenderWorld();
+                RenderWires();
                 WirePreview();
             }
         }

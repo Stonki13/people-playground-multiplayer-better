@@ -113,7 +113,7 @@ namespace PlayLink
                 w.Write(pair.Value.transform.eulerAngles.z);
             }
         }
-        void ReadMissiles(BinaryReader r)
+        void ReadMissiles(BinaryReader r, Frame frame)
         {
             var remaining = new HashSet<int>(missiles.Keys);
             int n = r.ReadInt32();
@@ -124,8 +124,8 @@ namespace PlayLink
                 int id = r.ReadInt32();
                 Vector2 p = Point(r);
                 float a = Number(r);
-                if (remaining.Remove(id) && missiles[id])
-                    missiles[id].transform.SetPositionAndRotation(p, Quaternion.Euler(0, 0, a));
+                remaining.Remove(id);
+                frame.missiles[id] = new Vector3(p.x, p.y, a);
             }
             foreach (int id in remaining)
             {
@@ -220,6 +220,34 @@ namespace PlayLink
             if (sound && !launcher.Muted)
                 AudioSource.PlayClipAtPoint(sound, pos);
         }
+        float woundsDue;
+        void WatchWounds()
+        {
+            if (Time.unscaledTime < woundsDue)
+                return;
+            woundsDue = Time.unscaledTime + .25f;
+            foreach (var pair in items)
+                Wounds(pair.Key, pair.Value);
+        }
+        // Repeated hits and healing change existing wounds without changing how many there are.
+        static int Fingerprint(Vector4[] points, int count)
+        {
+            if (count == 0)
+                return 0;
+            unchecked
+            {
+                int hash = count;
+                for (int i = 0; i < count; i++)
+                {
+                    var p = points[i];
+                    hash = (hash * 397) ^ p.x.GetHashCode();
+                    hash = (hash * 397) ^ p.y.GetHashCode();
+                    hash = (hash * 397) ^ Mathf.RoundToInt(Mathf.Clamp(p.z, -1000, 1000) * 20);
+                    hash = (hash * 397) ^ (int)p.w;
+                }
+                return hash == 0 ? 1 : hash;
+            }
+        }
         void Wounds(int key, Item x)
         {
             for (int i = 0; i < x.limbs.Length; i++)
@@ -229,9 +257,10 @@ namespace PlayLink
                     continue;
                 var skin = limb.SkinMaterialHandler;
                 int count = Math.Min(255, Math.Min(skin.currentDamagePointCount, skin.damagePoints.Length));
-                if (count == x.damage[i])
+                int state = Fingerprint(skin.damagePoints, count);
+                if (state == x.damage[i])
                     continue;
-                x.damage[i] = count;
+                x.damage[i] = state;
                 Send(Damage, w =>
                              {
                                  w.Write(key);

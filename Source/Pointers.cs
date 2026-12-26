@@ -15,7 +15,7 @@ namespace PlayLink
         int intent = -1, intentPart, remoteTool = -1, previousIntent = -1, previousTool = -1;
         byte buttons, previousButtons;
         float pointerDue, lastSeen, clickAt = -1, localClick = -1;
-        Vector2 shownCursor;
+        Vector2 shownCursor, grabOffset;
         string remoteName;
         internal Vector2 RemotePosition => cursor;
         internal int RemoteHold => held;
@@ -27,6 +27,7 @@ namespace PlayLink
             hasRemote = false;
             incoming = outgoing = 0;
             pointerDue = next = 0;
+            grabOffset = Vector2.zero;
             intent = previousIntent = held = remoteTool = previousTool = -1;
             clickAt = localClick = -1;
             buttons = previousButtons = 0;
@@ -114,6 +115,8 @@ namespace PlayLink
                      w.Write((sbyte)mode);
                      w.Write(id);
                      w.Write(index);
+                     // Even a later motion sample may be the first packet received after a stall.
+                     Point(w, id >= 0 ? grabOffset : Vector2.zero);
                  },
                  !edge);
         }
@@ -125,6 +128,7 @@ namespace PlayLink
             Vector2 point = Point(r);
             byte bits = r.ReadByte();
             int tool = r.ReadSByte(), id = r.ReadInt32(), index = r.ReadInt32();
+            var anchor = Vector2.ClampMagnitude(Point(r), 1.5f);
             if ((bits & ~buttons & (Down | Right | Using)) != 0)
                 clickAt = Time.unscaledTime;
             if (!hasRemote || Time.unscaledTime - lastSeen > .35f || (point - cursor).sqrMagnitude > 100)
@@ -142,8 +146,7 @@ namespace PlayLink
                 held = -1;
                 return;
             }
-            if (held != id || part != index)
-                offset = Vector2.ClampMagnitude(body.position - point, 4);
+            offset = anchor;
             held = id;
             part = index;
             lastDrag = lastSeen;

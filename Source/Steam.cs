@@ -37,7 +37,7 @@ namespace PlayLink
                 throw new Exception("Sign in to Steam first");
             Steam = true;
             Host = id == 0;
-            version = "PL5|" + map;
+            version = "PL6|" + map;
             deadline = Time.realtimeSinceStartup + 45;
             Status = Host ? "Creating Steam lobby" : "Joining Steam lobby";
             SteamNetworking.AllowP2PPacketRelay(true);

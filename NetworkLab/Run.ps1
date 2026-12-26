@@ -1,0 +1,88 @@
+param([string]$Game="$env:LOCALAPPDATA\PlayLinkPPG\27681857",
+      [string]$LabRoot=(Join-Path ([IO.Path]::GetTempPath()) "PlayLink-$([guid]::NewGuid())"),
+      [ValidateSet('actions','world')][string[]]$Scenario=@('actions','world'),
+      [ValidateRange(0,254)][int]$Slot=0, # Different slots can run at the same time.
+      [string]$Plugin)
+$ErrorActionPreference='Stop'
+$root=Split-Path $PSScriptRoot
+if(!$Plugin){$Plugin="$root\PlayLink.dll"}
+if(Test-Path $LabRoot){throw "Use a fresh lab folder to avoid stale session data."}
+if(!(Test-Path $Plugin)){throw "Build PlayLink.dll first."}
+if(!(Test-Path "$Game\BepInEx\core\BepInEx.dll")){throw "Prepare the isolated PlayLink game installation first."}
+New-Item $LabRoot -ItemType Directory | Out-Null
+$LabRoot=(Resolve-Path $LabRoot).Path
+Write-Host "Keeping test copies and logs in $LabRoot"
+$managed=Join-Path $Game 'People Playground_Data\Managed'
+$core=Join-Path $Game 'BepInEx\core'
+$refs='mscorlib','System','System.Core','netstandard','UnityEngine','UnityEngine.CoreModule','UnityEngine.Physics2DModule','Assembly-CSharp','Assembly-CSharp-firstpass' | ForEach-Object { "/reference:$managed\$_.dll" }
+$refs+="/reference:$core\BepInEx.dll"
+$refs+="/reference:$core\0Harmony.dll"
+$sdk=dotnet --version
+$csc=Join-Path (Split-Path (Get-Command dotnet.exe).Source) "sdk\$sdk\Roslyn\bincore\csc.dll"
+[array]$sources=(Get-ChildItem "$PSScriptRoot\*.cs").FullName
+dotnet $csc /nologo /target:library /optimize+ /nostdlib "/out:$LabRoot\Lab.dll" @refs @sources
+if($LASTEXITCODE){throw 'Lab build failed'}
+foreach($name in $Scenario){foreach($role in 'host','guest'){
+    $dir="$LabRoot\$name\$role"
+    New-Item "$dir\BepInEx\plugins" -ItemType Directory -Force | Out-Null
+    foreach($part in 'People Playground.exe','UnityPlayer.dll','MonoBleedingEdge','People Playground_Data','steam_appid.txt','winhttp.dll','doorstop_config.ini'){
+        Copy-Item -LiteralPath (Join-Path $Game $part) -Destination $dir -Recurse
+    }
+    Copy-Item -LiteralPath $core -Destination "$dir\BepInEx" -Recurse
+    Copy-Item -LiteralPath $Plugin -Destination "$dir\BepInEx\plugins\PlayLink.dll"
+    Copy-Item -LiteralPath "$LabRoot\Lab.dll" -Destination "$dir\BepInEx\plugins"
+}}
+$processes=@()
+try{
+    foreach($name in $Scenario){foreach($role in 'host','guest'){
+        $dir="$LabRoot\$name\$role"
+        $processes+=Start-Process -FilePath "$dir\People Playground.exe" -WorkingDirectory $dir -WindowStyle Hidden -PassThru -ArgumentList "-batchmode -nosound -logFile run.log -screen-width 640 -screen-height 480 -lab-$name -lab-address=127.0.$Slot.$(1+[array]::IndexOf(@('actions','world'),$name))"
+    }}
+    $limit=(Get-Date).AddSeconds(180)
+    foreach($process in $processes){
+        if(!$process.WaitForExit([Math]::Max(1,[int]($limit-(Get-Date)).TotalMilliseconds))){throw 'Game test timed out'}
+    }
+}finally{
+    foreach($process in $processes){if(!$process.HasExited){$process.Kill()}}
+}
+function Read-Number($line,$field){
+    if($line -notmatch "\b$field=([-0-9.,E]+)"){throw "Missing $field in: $line"}
+    [double]::Parse($Matches[1].Replace(',','.'),[Globalization.CultureInfo]::InvariantCulture)
+}
+$logs=@{}
+$problems=@()
+foreach($name in $Scenario){foreach($role in 'host','guest'){
+    $text=Get-Content "$LabRoot\$name\$role\run.log"
+    $logs["$name/$role"]=@($text | Where-Object {$_ -like 'LAB *'})
+    Write-Host "--- $name $role"
+    $logs["$name/$role"] | Out-Host
+    if($logs["$name/$role"] -notcontains 'LAB finished'){$problems+="Incomplete $name $role run"}
+    $broken=@($text | Where-Object {$_ -match 'Sync failed|Link overloaded'})
+    if($broken){$problems+="$name $role reported: $($broken[0])"}
+}}
+if($Scenario -contains 'actions'){
+    foreach($role in 'host','guest'){foreach($k in 0..2){
+        $results=$logs["actions/$role"]
+        $status=$results | Where-Object {$_ -like "LAB k=$k ms=*"}
+        $drag=$results | Where-Object {$_ -like "LAB k=$k hold=*"}
+        if($status -notmatch 'spawned=7 fired=6 wire=1 cut=0' -or $status -notmatch 'held=-1 ' -or $status -notmatch "count=$($k*7+10)$"){$problems+="Action mismatch on $role profile $k"}
+        if($role -eq 'guest' -and $status -notmatch "repairs=$($k+1) "){$problems+="Replica recovery failed in profile $k"}
+        if(!$drag -or (Read-Number $drag 'error') -gt 0.001){$problems+="Grab drift on $role profile $k"}
+    }}
+    $motion=$logs['actions/guest'] | Where-Object {$_ -like 'LAB dynamic*'}
+    if(!$motion -or (Read-Number $motion 'samples') -lt 1 -or (Read-Number $motion 'max') -gt 0.001){$problems+='Moving wire mismatch'}
+}
+if($Scenario -contains 'world'){
+    $results=$logs['world/guest']
+    $wires=$results | Where-Object {$_ -like 'LAB wires=*'}
+    foreach($k in 0..2){
+        $motion=$results | Where-Object {$_ -like "LAB motion k=$k *"}
+        if(!$motion -or (Read-Number $motion 'jump') -gt 0.2){$problems+="Remote motion jumps in profile $k"}
+    }
+    if(!$wires -or (Read-Number $wires 'wires') -ne 10 -or (Read-Number $wires 'gap') -gt 0.001){$problems+='Wire ends left their bodies'}
+    $state=$results | Where-Object {$_ -like 'LAB world *'}
+    if(!$state -or (Read-Number $state 'differs') -ne 0 -or (Read-Number $state 'wounds') -lt 1){$problems+='Worlds differ'}
+    else{foreach($field in 'position','angle','health','wound'){if((Read-Number $state $field) -gt $(if($field -in 'wound','health'){0.1}else{0.01})){$problems+="Worlds differ in $field"}}}
+}
+if($problems){throw ($problems -join '; ')}
+Write-Host 'PASS two-player network lab'
