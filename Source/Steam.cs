@@ -37,7 +37,7 @@ namespace PlayLink
                 throw new Exception("Sign in to Steam first");
             Steam = true;
             Host = id == 0;
-            version = "PL4|" + map;
+            version = "PL5|" + map;
             deadline = Time.realtimeSinceStartup + 45;
             Status = Host ? "Creating Steam lobby" : "Joining Steam lobby";
             SteamNetworking.AllowP2PPacketRelay(true);
@@ -98,17 +98,25 @@ namespace PlayLink
         }
         bool Member(ulong id) => id != 0 && id != (ulong)SteamClient.SteamId
                                  && lobby.Members.Any(f => (ulong)f.Id == id);
-        bool Packet(byte[] body)
+        public string PeerName =>
+            joined ? lobby.Members.FirstOrDefault(f => (ulong)f.Id == peerId).Name : null;
+        bool Packet(byte[] body, bool fast = false)
         {
             if (peerId == 0 || stopped)
                 return false;
             var data = new byte[body.Length + 8];
             BitConverter.GetBytes((ulong)lobby.Id).CopyTo(data, 0);
             Buffer.BlockCopy(body, 0, data, 8, body.Length);
-            return SteamNetworking.SendP2PPacket(peerId, data, data.Length, Channel, P2PSend.Reliable);
+            return SteamNetworking.SendP2PPacket(peerId, data, data.Length, Channel,
+                                                 fast ? P2PSend.UnreliableNoDelay : P2PSend.Reliable);
         }
         void SteamSend(byte[] bytes, bool transient)
         {
+            if (bytes[0] == 4 && transient)
+            {
+                Packet(bytes, true);
+                return;
+            }
             if (transient && outstanding >= 5)
                 return;
             if (!Packet(bytes))
@@ -116,7 +124,7 @@ namespace PlayLink
                 Fail("Steam send failed");
                 return;
             }
-            if (bytes[0] == 3 || bytes[0] == 4)
+            if (bytes[0] == 3)
                 outstanding++;
         }
         public void Pump()
@@ -201,7 +209,7 @@ namespace PlayLink
                         outstanding--;
                     continue;
                 }
-                if (op == 3 || op == 4)
+                if (op == 3)
                     Packet(new[] { Ack });
                 if (inbox.Count >= 256)
                 {

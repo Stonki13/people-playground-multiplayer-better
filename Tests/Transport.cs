@@ -43,13 +43,17 @@ namespace Steamworks
         public static implicit operator SteamId(ulong v) => new SteamId(v);
         public static implicit operator ulong(SteamId id) => id.Value;
     }
-    public record struct Friend(SteamId Id);
+    public record struct Friend(SteamId Id)
+    {
+        public string Name => "Peer";
+    }
     public enum P2PSessionError
     {
         Failed
     }
     public enum P2PSend
     {
+        UnreliableNoDelay,
         Reliable
     }
     public struct Packet
@@ -106,6 +110,8 @@ class Check
     }
     static void Main()
     {
+        Assert(Link.Newer(0, uint.MaxValue) && !Link.Newer(99, 100) && !Link.Newer(101, 101),
+               "cursor wrap, stale and duplicate sequences");
         using var host = new Link();
         using var client = new Link();
         host.OpenSteam(0, "Default");
@@ -138,17 +144,22 @@ class Check
         Assert(!host.Receive(out _), "foreign peer and stale lobby ignored");
         for (int i = 0; i < 20; i++)
             host.Send(new byte[] { 3, (byte)i }, true);
+        host.Send(new byte[] { 4, 17 }, true);
         host.Send(new byte[] { 1, 42 });
         SteamClient.SteamId = 2;
         client.Pump();
         int n = 0;
+        bool sawCursor = false;
         while (client.Receive(out var frame))
         {
-            if (frame[0] == 3)
+            if (frame[0] == 4)
+                sawCursor = frame[1] == 17;
+            else if (frame[0] == 3)
                 n++;
             else
                 Assert(frame[1] == 42, "event survives backpressure");
         }
+        Assert(sawCursor, "cursor bypasses physics backlog");
         Assert(n == 5, "bounded outstanding frames");
         SteamClient.SteamId = 1;
         host.Pump();

@@ -10,7 +10,7 @@ using BepInEx;
 
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "2.0.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "2.1.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -21,7 +21,11 @@ namespace PlayLink
             public Rigidbody2D[] bodies;
             public PhysicalBehaviour[] parts;
             public LimbBehaviour[] limbs;
-            public Vector3[] targets;
+            public Vector3[] targets, previous;
+            public SpawnableAsset asset;
+            public bool[] removed;
+            public bool repair;
+            public float changedAt, interval;
             public FirearmBehaviour[] guns;
             public ProjectileLauncherBehaviour[] launchers;
             public int[] damage;
@@ -36,8 +40,8 @@ namespace PlayLink
         string map, status = "Choose a map to play";
         string[] addresses;
         int address;
-        Rect panel = new Rect(18, 70, 315, 212);
-        const byte Spawn = 1, Remove = 2, State = 3, Move = 4, Grab = 5, Activate = 6, Release = 7;
+        Rect panel = new Rect(-1, 58, 315, 212);
+        const byte Spawn = 1, Remove = 2, State = 3, Move = 4, Activate = 6;
         bool Host => link != null && link.Host;
         bool Guest => link != null && !link.Host;
         internal int Count => items.Count;
@@ -119,6 +123,8 @@ namespace PlayLink
         }
         void End(string message)
         {
+            repairs = 0;
+            ResetPointers();
             ClearExtras();
             if (Guest)
                 foreach (var x in items.Values)
@@ -202,6 +208,9 @@ namespace PlayLink
                                parts = bodies.Select(b => b.GetComponent<PhysicalBehaviour>()).ToArray(),
                                targets = new Vector3[bodies.Length] };
             x.limbs = bodies.Select(b => b.GetComponent<LimbBehaviour>()).ToArray();
+            x.previous = new Vector3[bodies.Length];
+            x.removed = new bool[bodies.Length];
+            x.asset = root.GetComponent<SerialiseInstructions>().OriginalSpawnableAsset;
             Arm(x);
             x.damage = new int[bodies.Length];
             items.Add(id, x);
@@ -246,17 +255,38 @@ namespace PlayLink
                             });
             }
         }
+        internal int repairs;
+        Item RestoreItem(int id, Item old, Vector2 position, Vector2 scale, float angle)
+        {
+            Disarm(old);
+            ids.Remove(old.root);
+            items.Remove(id);
+            if (old.root)
+                Erase(old.root);
+            var replica = Create(old.asset, position, false);
+            replica.transform.localScale = new Vector3(scale.x, scale.y, replica.transform.localScale.z);
+            replica.transform.rotation = Quaternion.Euler(0, 0, angle);
+            var x = Track(id, replica);
+            if (x.bodies.Length != old.bodies.Length)
+                throw new IOException("Prefab changed");
+            repairs++;
+            Send(17, w => w.Write(id));
+            return x;
+        }
         void Snapshot(BinaryWriter w)
         {
             WriteWires(w);
             WriteMissiles(w);
-            Point(w, Global.main.MousePosition);
             w.Write(Global.main.Paused);
             w.Write(items.Count);
             foreach (var pair in items)
             {
                 w.Write(pair.Key);
                 var x = pair.Value;
+                var root = x.root.transform;
+                Point(w, root.position);
+                Point(w, root.localScale);
+                w.Write(root.eulerAngles.z);
                 for (int i = 0; i < x.bodies.Length; i++)
                 {
                     var b = x.bodies[i];
@@ -282,21 +312,33 @@ namespace PlayLink
         {
             ReadWires(r);
             ReadMissiles(r);
-            cursor = Point(r);
             remotePaused = r.ReadBoolean();
             int n = r.ReadInt32();
             if (n != items.Count)
                 throw new IOException("World changed");
             for (int j = 0; j < n; j++)
             {
-                var x = items[r.ReadInt32()];
-                if (!x.root)
-                    throw new IOException("Replica lost");
+                int id = r.ReadInt32();
+                var x = items[id];
+                Vector2 pos = Point(r), scale = Point(r);
+                float facing = Number(r);
+                if (!x.root || x.repair)
+                    x = RestoreItem(id, x, pos, scale, facing);
+                var root = x.root.transform;
+                if (!root.TryGetComponent<Rigidbody2D>(out _))
+                {
+                    root.localScale = new Vector3(scale.x, scale.y, root.localScale.z);
+                    root.SetPositionAndRotation(new Vector3(pos.x, pos.y, root.position.z),
+                                                Quaternion.Euler(0, 0, facing));
+                }
+                x.interval = Mathf.Clamp(Time.unscaledTime - x.changedAt, 1f / 60, .065f);
+                x.changedAt = Time.unscaledTime;
                 for (int i = 0; i < x.bodies.Length; i++)
                 {
                     var b = x.bodies[i];
                     if (!r.ReadBoolean())
                     {
+                        x.removed[i] = true;
                         if (b)
                             Destroy(b.gameObject);
                         continue;
@@ -307,9 +349,16 @@ namespace PlayLink
                     float burn = Number(r), temp = Number(r, 1e12f);
                     float health = Number(r, float.MaxValue);
                     byte flags = r.ReadByte();
-                    x.targets[i] = new Vector3(p.x, p.y, angle);
+                    var pose = new Vector3(p.x, p.y, angle);
+                    x.previous[i] = x.first || remotePaused || Vector2.Distance(x.targets[i], p) > 6f
+                                        ? pose
+                                        : x.targets[i];
+                    x.targets[i] = pose;
                     if (!b)
+                    {
+                        x.repair = true;
                         continue;
+                    }
                     b.transform.localScale = new Vector3(sx, sy, b.transform.localScale.z);
                     if (x.first)
                     {
@@ -342,21 +391,26 @@ namespace PlayLink
         }
         void RenderWorld()
         {
-            float t = 1 - Mathf.Exp(-38 * Time.unscaledDeltaTime);
+            // Interpolate absolute world poses. Reading a child's current transform after moving its parent
+            // adds drift.
             foreach (var x in items.Values)
             {
                 if (x.first)
                     continue;
+                float t = Mathf.Clamp01((Time.unscaledTime - x.changedAt) / x.interval);
                 for (int i = 0; i < x.bodies.Length; i++)
                 {
                     var b = x.bodies[i];
                     if (!b)
                         continue;
                     var v = x.targets[i];
-                    b.simulated = false;
+                    var old = x.previous[i];
+                    if (b.simulated)
+                        b.simulated = false;
                     var tr = b.transform;
-                    tr.position = Vector3.Lerp(tr.position, new Vector3(v.x, v.y, tr.position.z), t);
-                    tr.rotation = Quaternion.Euler(0, 0, Mathf.LerpAngle(tr.eulerAngles.z, v.z, t));
+                    tr.SetPositionAndRotation(
+                        new Vector3(Mathf.Lerp(old.x, v.x, t), Mathf.Lerp(old.y, v.y, t), tr.position.z),
+                        Quaternion.Euler(0, 0, Mathf.LerpAngle(old.z, v.z, t)));
                 }
             }
         }
@@ -365,6 +419,11 @@ namespace PlayLink
             using (var r = new BinaryReader(new MemoryStream(data)))
             {
                 byte op = r.ReadByte();
+                if (op == Move)
+                {
+                    ReadPointer(r);
+                    return;
+                }
                 if (Guest)
                 {
                     if (op == State)
@@ -385,6 +444,8 @@ namespace PlayLink
                     int id = r.ReadInt32();
                     if (op == Remove)
                     {
+                        if (intent == id)
+                            intent = -1;
                         var root = items[id].root;
                         ids.Remove(root);
                         items.Remove(id);
@@ -407,15 +468,10 @@ namespace PlayLink
                         throw new IOException("Prefab mismatch");
                     return;
                 }
-                if (op == Move)
+                if (op == 17)
                 {
-                    cursor = Point(r);
-                    lastDrag = Time.unscaledTime;
-                    return;
-                }
-                if (op == Release)
-                {
-                    held = -1;
+                    if (items.TryGetValue(r.ReadInt32(), out var repaired))
+                        Array.Clear(repaired.damage, 0, repaired.damage.Length);
                     return;
                 }
                 if (op == Connect || op == Paste || op == Cut)
@@ -454,15 +510,7 @@ namespace PlayLink
                     AutoFire(target, body);
                     return;
                 }
-                if (op == Grab)
-                {
-                    cursor = Point(r);
-                    held = key;
-                    part = index;
-                    offset = Vector2.ClampMagnitude(body.position - cursor, 4);
-                    lastDrag = Time.unscaledTime;
-                }
-                else if (op == Activate && Time.unscaledTime >= allowAction)
+                if (op == Activate && Time.unscaledTime >= allowAction)
                 {
                     allowAction = Time.unscaledTime + 0.08f;
                     var gun = body.GetComponent<FirearmBehaviour>();
@@ -488,21 +536,21 @@ namespace PlayLink
         }
         internal void Command(int id, int index, Vector2 p, string action)
         {
-            byte op = action == "grab" ? Grab : action == "delete" ? Remove : Activate;
-            Send(op, w =>
-                     {
-                         w.Write(id);
-                         w.Write(index);
-                         if (op == Grab)
-                             Point(w, p);
-                     });
+            if (action == "grab")
+            {
+                intent = id;
+                intentPart = index;
+                return;
+            }
+            Send(action == "delete" ? Remove : Activate, w =>
+                                                         {
+                                                             w.Write(id);
+                                                             w.Write(index);
+                                                         });
         }
         void Controls()
         {
-            if (Input.GetMouseButtonUp(0))
-                Send(Release, w =>
-                              {});
-            if (blocked || Global.main.GetPausedMenu() || Global.ActiveUiBlock)
+            if (!Application.isFocused || blocked || Global.main.GetPausedMenu() || Global.ActiveUiBlock)
                 return;
             bool grab = Input.GetMouseButtonDown(0), del = Input.GetKeyDown(KeyCode.Delete);
             if (Input.GetKeyDown(KeyCode.Backspace))
@@ -525,7 +573,7 @@ namespace PlayLink
                 for (int i = 0; i < pair.Value.bodies.Length; i++)
                 {
                     var b = pair.Value.bodies[i];
-                    if (!b)
+                    if (!b || !b.gameObject.activeInHierarchy || pair.Value.removed[i])
                         continue;
                     float d = Vector2.Distance(b.transform.position, mouse);
                     if (d < best)
@@ -555,13 +603,17 @@ namespace PlayLink
         }
         void OnApplicationFocus(bool focused)
         {
-            if (!focused && Guest && started)
-                Send(Release, w =>
-                              {});
+            if (!focused)
+            {
+                RestoreMouse();
+                intent = startId = -1;
+                if (started && Global.main)
+                    SendPointer(Global.main.MousePosition, Away, -1, 0, true);
+            }
         }
         void FixedUpdate()
         {
-            if (!Host || held < 0 || Time.unscaledTime - lastDrag > 0.6f ||
+            if (!Host || held < 0 || Time.unscaledTime - lastDrag > .45f ||
                 !items.TryGetValue(held, out var x))
                 return;
             var b = x.bodies[part];
@@ -579,6 +631,10 @@ namespace PlayLink
                 show = true;
                 SteamStart(invite);
             }
+            if (panel.x < 0)
+                panel.x = Mathf.Max(0, (Screen.width - panel.width) * .5f);
+            panel.x = Mathf.Clamp(panel.x, 0, Mathf.Max(0, Screen.width - panel.width));
+            panel.y = Mathf.Clamp(panel.y, 0, Mathf.Max(0, Screen.height - panel.height));
             Vector2 mp = Input.mousePosition;
             mp.y = Screen.height - mp.y;
             bool over = Global.main && show && panel.Contains(mp);
@@ -620,14 +676,20 @@ namespace PlayLink
                 return;
             try
             {
-                started = true;
+                if (!started)
+                {
+                    started = true;
+                    show = false;
+                }
                 for (int i = 0; i < 80 && link.Receive(out var frame); i++)
                     Read(frame);
                 if (Guest)
                     Controls();
-                if (Time.unscaledTime < next)
+                TickPointer();
+                AnimatePointer();
+                if (!Host || Time.unscaledTime < next)
                     return;
-                next = Time.unscaledTime + 1f / 30;
+                next = Mathf.Max(next + 1f / 30, Time.unscaledTime);
                 if (Host)
                 {
                     Scan();
@@ -636,8 +698,6 @@ namespace PlayLink
                         Wounds(pair.Key, pair.Value);
                     Send(State, Snapshot, true);
                 }
-                else
-                    Send(Move, w => Point(w, Global.main.MousePosition), true);
             }
             catch (Exception e)
             {
@@ -657,20 +717,18 @@ namespace PlayLink
         {
             if (!Global.main)
                 return;
-            if (started && Camera.main)
-            {
-                Vector3 p = Camera.main.WorldToScreenPoint(cursor);
-                GUI.color = new Color(.32f, 1, .85f);
-                GUI.Box(new Rect(p.x, Screen.height - p.y, 76, 23), Host ? "+ Guest" : "+ Host");
-                GUI.color = Color.white;
-            }
-            if (Guest && started)
-                GUI.Box(new Rect(Screen.width / 2 - 160, 12, 320, 26),
-                        mode < 0 ? "B    /    Wire tools      •      Drag mode"
-                                 : "B   /   " + Names[mode] + "     •     Drag to link, Del to cut");
+            if (started)
+                PaintPointers();
             if (!show)
             {
-                GUI.Label(new Rect(16, 12, 270, 24), "F4   /   PlayLink     " + (started ? "Connected" : ""));
+                if (started)
+                {
+                    string info = Host ? "HOST     /     F4   Lobby"
+                                  : mode < 0
+                                      ? "GUEST     /     F4   Lobby      B   Wires"
+                                      : Names[mode] + "    /    B   Next    Del   Cut    Backspace   Done";
+                    GUI.Box(new Rect(Screen.width * .5f - 172, 12, 344, 25), info);
+                }
                 return;
             }
             panel = GUI.Window(189274, panel, Window,
@@ -799,7 +857,7 @@ namespace PlayLink
                     GUI.Label(new Rect(15, 100, 287, 52),
                               Host ? "Share the invite privately.\nUse your normal game controls."
                                    : "Q/E   Spawn      LMB   Drag near center\nF   Activate      Delete   " +
-                                     "Remove object");
+                                         "Remove object");
                 if (GUI.Button(new Rect(14, 160, 286, 35), "Disconnect"))
                     End("Offline");
             }

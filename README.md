@@ -1,18 +1,24 @@
 # People Playground Multiplayer Better
 
-**PlayLink 2.0** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
+**PlayLink 2.1** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
 
-[Download the Windows build](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.0.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
+[Download the Windows build](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.1.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
 ## Invite a friend
 
 1. Both players need People Playground **1.28.81**, Steam build **27681857**, their own Steam accounts, and the same PlayLink version.
-2. Extract **PlayLink-2.0.zip** from Releases. Keep Steam running and double-click **Play Multiplayer.cmd** on each PC. The automatic GitHub source archives require compilation.
+2. Extract **PlayLink-2.1.zip** from Releases. Keep Steam running and double-click **Play Multiplayer.cmd** on each PC. The automatic GitHub source archives require compilation.
 3. Both players open the same map. Start with **Default** and leave the guest map empty.
 4. Press **F4** and choose **Host private Steam lobby**. Use **Invite from friends list** or **Steam overlay**. The guest should already have PlayLink open before accepting the invite.
 5. The guest accepts in Steam or clicks **Join Steam invite** in PlayLink. Wait for **Steam connected** before spawning. Steam P2P allows relay fallback without a VPN. A private lobby ID alone may be insufficient without an invite.
 
 If joining fails, verify the map, game version and Steam login. Disconnect before switching maps. For two players on a trusted local network, **Switch to LAN** on both machines and share the host's clipboard invite privately. LAN uses unencrypted TCP on port 28172.
+
+## Cursor players
+
+You play as the cursor. The host is mint and the guest is amber. Steam sessions show the other player's Steam name. LAN uses role labels. Click rings, tool labels and edge arrows show what your partner is doing, even when your cameras differ. F4 reopens the lobby panel. Both players need 2.1 because the wire protocol changed.
+
+Cursor updates run independently of the 30 Hz world stream, up to 60 Hz. On Steam, button transitions use reliable messages and motion uses sequenced, disposable samples. Every sample includes the current grab target. A release, loss of focus or 450 ms without fresh input releases the object. Stale samples cannot override newer intent. The guest interpolates absolute body poses and rebuilds lost replicas from the local catalog.
 
 ## Play
 
@@ -37,7 +43,7 @@ The host uses the game's own controls, manages pause and saves the authoritative
 
 - This release targets ordinary unlocked vanilla items. Modded content, custom tools, arbitrary machine state, specialty weapons and exact particles, blood, lighting and audio are outside the verified set. Replicas may differ visually. Save on the host.
 - Limits are 256 tracked roots, 512 visible wires, 128 live launcher projectiles and 256 KiB per frame. Complex builds can reach the frame limit first. If a session loses sync, reconnect from an empty map.
-- Two local game processes tested spawning, dragging, deletion, a pistol shot and impacts, ten wire types, cutting and flipped contraption pastes. The Steam login and private lobby were tested live. A two-account internet session remains unverified. The in-memory transport tests do not exercise Valve's network.
+- Two local game processes tested spawning, dragging, deletion, a pistol shot and impacts, ten wire types, cutting and flipped contraption pastes. The Steam login and private lobby were tested live. Version 2.1 also tested two-way cursor traffic, grab timeout, stale input rejection and recovery after local replica loss. A two-account internet session remains unverified. The in-memory transport tests do not exercise Valve's network.
 - Play with trusted friends. They can remove objects and change your scene. Back up important contraptions. A Steam lobby is private and limited to two members.
 
 ## Installation details
