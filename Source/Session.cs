@@ -1,0 +1,809 @@
+using System;
+using System.IO;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using UnityEngine;
+using HarmonyLib;
+using BepInEx;
+
+namespace PlayLink
+{
+    [BepInPlugin("playlink.coop", "PlayLink", "2.0.0")]
+    public sealed partial class Session : BaseUnityPlugin
+    {
+        internal static Session Main;
+        internal Link link;
+        class Item
+        {
+            public GameObject root;
+            public Rigidbody2D[] bodies;
+            public PhysicalBehaviour[] parts;
+            public LimbBehaviour[] limbs;
+            public Vector3[] targets;
+            public FirearmBehaviour[] guns;
+            public ProjectileLauncherBehaviour[] launchers;
+            public int[] damage;
+            public bool first = true;
+        }
+        readonly Dictionary<int, Item> items = new Dictionary<int, Item>();
+        readonly Dictionary<GameObject, int> ids = new Dictionary<GameObject, int>();
+        int serial, held = -1, part;
+        Vector2 cursor, offset;
+        float next, allowAction, lastDrag;
+        bool started, show = true, remotePaused, blocked;
+        string map, status = "Choose a map to play";
+        string[] addresses;
+        int address;
+        Rect panel = new Rect(18, 70, 315, 212);
+        const byte Spawn = 1, Remove = 2, State = 3, Move = 4, Grab = 5, Activate = 6, Release = 7;
+        bool Host => link != null && link.Host;
+        bool Guest => link != null && !link.Host;
+        internal int Count => items.Count;
+        internal GameObject Root(int id) => items[id].root;
+        void Awake()
+        {
+            Main = this;
+            Steamworks.SteamFriends.OnGameLobbyJoinRequested += Invited;
+            Steamworks.SteamMatchmaking.OnLobbyInvite += Offered;
+            Application.runInBackground = true;
+            var patch = new Harmony("playlink.coop");
+            patch.Patch(AccessTools.Method(typeof(CatalogBehaviour), "Spawn",
+                                           new[] { typeof(SpawnableAsset), typeof(bool) }),
+                        prefix: new HarmonyMethod(typeof(Session), nameof(Intercept)));
+            patch.Patch(AccessTools.Method(typeof(CatalogBehaviour), "Spawn",
+                                           new[] { typeof(Contraption), typeof(bool) }),
+                        prefix: new HarmonyMethod(typeof(Session), nameof(InterceptPaste)));
+            patch.Patch(AccessTools.Method(typeof(FirearmBehaviour), "Shoot"),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(Fired)));
+            try
+            {
+                addresses = NetworkInterface.GetAllNetworkInterfaces()
+                                .Where(n => n.OperationalStatus == OperationalStatus.Up)
+                                .SelectMany(n => n.GetIPProperties().UnicastAddresses)
+                                .Select(a => a.Address)
+                                .Where(a => Link.Private(a) && !IPAddress.IsLoopback(a))
+                                .Select(a => a.ToString())
+                                .Distinct()
+                                .ToArray();
+            }
+            catch
+            {
+                addresses = new string[0];
+            }
+            if (addresses.Length == 0)
+                addresses = new[] { "127.0.0.1" };
+            status = "Open the same empty map on both PCs";
+        }
+        static bool Intercept(SpawnableAsset __0, bool __1)
+        {
+            if (!Main || !Main.Guest)
+                return true;
+            if (Main.started && __0)
+                Main.Request(__0.name, Global.main.MousePosition, __1);
+            return false;
+        }
+        internal void Request(string key, Vector2 point, bool flip)
+        {
+            Send(Spawn, w =>
+                        {
+                            w.Write(key);
+                            Point(w, point);
+                            w.Write(flip);
+                        });
+        }
+        internal void Begin(bool hosting, string text)
+        {
+            End("Offline");
+            if (!Global.main || !MapLoaderBehaviour.CurrentMap || !CatalogBehaviour.Main)
+            {
+                status = "Enter a map first";
+                return;
+            }
+            if (!hosting && CatalogBehaviour.SpawnedGameObjects.Any(x => x))
+            {
+                status = "Join from an empty map";
+                return;
+            }
+            map = MapLoaderBehaviour.CurrentMap.UniqueIdentity;
+            link = new Link();
+            try
+            {
+                link.Start(text, Application.version + "|" + map, hosting);
+            }
+            catch (Exception e)
+            {
+                End(e.Message);
+            }
+        }
+        void End(string message)
+        {
+            ClearExtras();
+            if (Guest)
+                foreach (var x in items.Values)
+                    if (x.root)
+                        Erase(x.root);
+            link?.Dispose();
+            link = null;
+            friends = null;
+            items.Clear();
+            ids.Clear();
+            started = false;
+            held = -1;
+            serial = 0;
+            allowAction = 0;
+            status = message;
+        }
+        void OnDestroy()
+        {
+            Steamworks.SteamMatchmaking.OnLobbyInvite -= Offered;
+            Steamworks.SteamFriends.OnGameLobbyJoinRequested -= Invited;
+            End("Closed");
+        }
+        static void Erase(GameObject root)
+        {
+            CatalogBehaviour.SpawnedGameObjects.Remove(root);
+            Destroy(root);
+        }
+        static void Point(BinaryWriter w, Vector2 p)
+        {
+            w.Write(p.x);
+            w.Write(p.y);
+        }
+        static float Number(BinaryReader r, float max = 100000)
+        {
+            float v = r.ReadSingle();
+            if (!(Math.Abs(v) <= max))
+                throw new InvalidDataException();
+            return v;
+        }
+        static Vector2 Point(BinaryReader r) => new Vector2(Number(r), Number(r));
+        void Send(byte type, Action<BinaryWriter> payload, bool transient = false)
+        {
+            using (var s = new MemoryStream()) using (var w = new BinaryWriter(s))
+            {
+                w.Write(type);
+                payload(w);
+                link.Send(s.ToArray(), transient);
+            }
+        }
+        static SpawnableAsset Lookup(string key)
+        {
+            if (key.Length > 160)
+                return null;
+            var asset = CatalogBehaviour.Main.GetSpawnable(key);
+            return asset && asset.VisibleInCatalog && !asset.IsLocked && asset.Prefab &&
+                           asset.InstantiateOverride == null
+                       ? asset
+                       : null;
+        }
+        internal static GameObject Create(SpawnableAsset asset, Vector2 p, bool flip)
+        {
+            var root = Instantiate(asset.Prefab, (Vector3)p, Quaternion.identity);
+            if (flip)
+            {
+                var scale = root.transform.localScale;
+                scale.x *= -1;
+                root.transform.localScale = scale;
+            }
+            root.name = asset.name;
+            root.AddComponent<DeregisterBehaviour>();
+            root.AddComponent<TexturePackApplier>();
+            root.AddComponent<AudioSourceTimeScaleBehaviour>();
+            root.AddComponent<SerialiseInstructions>().OriginalSpawnableAsset = asset;
+            CatalogBehaviour.SpawnedGameObjects.Add(root);
+            return root;
+        }
+        Item Track(int id, GameObject root)
+        {
+            var bodies = root.GetComponentsInChildren<Rigidbody2D>(true);
+            var x = new Item { root = root, bodies = bodies,
+                               parts = bodies.Select(b => b.GetComponent<PhysicalBehaviour>()).ToArray(),
+                               targets = new Vector3[bodies.Length] };
+            x.limbs = bodies.Select(b => b.GetComponent<LimbBehaviour>()).ToArray();
+            Arm(x);
+            x.damage = new int[bodies.Length];
+            items.Add(id, x);
+            ids.Add(root, id);
+            if (Guest)
+                foreach (var b in bodies)
+                    b.simulated = false;
+            return x;
+        }
+        void Scan()
+        {
+            foreach (var pair in items.ToArray())
+            {
+                if (pair.Value.root)
+                    continue;
+                int id = pair.Key;
+                Send(Remove, w => w.Write(id));
+                Disarm(pair.Value);
+                ids.Remove(pair.Value.root);
+                items.Remove(id);
+            }
+            foreach (var root in CatalogBehaviour.SpawnedGameObjects)
+            {
+                if (!root || ids.ContainsKey(root) || items.Count >= 256)
+                    continue;
+                var info = root.GetComponent<SerialiseInstructions>();
+                if (!info || !info.OriginalSpawnableAsset)
+                    continue;
+                var a = Lookup(info.OriginalSpawnableAsset.name);
+                if (!a)
+                    continue;
+                var x = Track(++serial, root);
+                Send(Spawn, w =>
+                            {
+                                w.Write(serial);
+                                w.Write(a.name);
+                                Point(w, root.transform.position);
+                                w.Write(root.transform.localScale.x);
+                                w.Write(root.transform.localScale.y);
+                                w.Write(root.transform.eulerAngles.z);
+                                w.Write(x.bodies.Length);
+                            });
+            }
+        }
+        void Snapshot(BinaryWriter w)
+        {
+            WriteWires(w);
+            WriteMissiles(w);
+            Point(w, Global.main.MousePosition);
+            w.Write(Global.main.Paused);
+            w.Write(items.Count);
+            foreach (var pair in items)
+            {
+                w.Write(pair.Key);
+                var x = pair.Value;
+                for (int i = 0; i < x.bodies.Length; i++)
+                {
+                    var b = x.bodies[i];
+                    w.Write((bool)b);
+                    if (!b)
+                        continue;
+                    Point(w, b.position);
+                    w.Write(Mathf.Repeat(b.rotation, 360));
+                    var p = x.parts[i];
+                    w.Write(b.transform.localScale.x);
+                    w.Write(b.transform.localScale.y);
+                    w.Write(p ? p.Charge : 0f);
+                    w.Write(p ? p.BurnProgress : 0f);
+                    w.Write(p ? p.Temperature : 0f);
+                    var limb = x.limbs[i];
+                    w.Write(limb ? limb.Health : 0f);
+                    w.Write((byte)((p && p.OnFire ? 1 : 0) | (limb && limb.Broken ? 2 : 0) |
+                                   (limb && limb.IsDismembered ? 4 : 0) | (p && p.isDisintegrated ? 8 : 0)));
+                }
+            }
+        }
+        void Apply(BinaryReader r)
+        {
+            ReadWires(r);
+            ReadMissiles(r);
+            cursor = Point(r);
+            remotePaused = r.ReadBoolean();
+            int n = r.ReadInt32();
+            if (n != items.Count)
+                throw new IOException("World changed");
+            for (int j = 0; j < n; j++)
+            {
+                var x = items[r.ReadInt32()];
+                if (!x.root)
+                    throw new IOException("Replica lost");
+                for (int i = 0; i < x.bodies.Length; i++)
+                {
+                    var b = x.bodies[i];
+                    if (!r.ReadBoolean())
+                    {
+                        if (b)
+                            Destroy(b.gameObject);
+                        continue;
+                    }
+                    var p = Point(r);
+                    float angle = Number(r);
+                    float sx = Number(r), sy = Number(r), charge = Number(r, 1e15f);
+                    float burn = Number(r), temp = Number(r, 1e12f);
+                    float health = Number(r, float.MaxValue);
+                    byte flags = r.ReadByte();
+                    x.targets[i] = new Vector3(p.x, p.y, angle);
+                    if (!b)
+                        continue;
+                    b.transform.localScale = new Vector3(sx, sy, b.transform.localScale.z);
+                    if (x.first)
+                    {
+                        b.position = p;
+                        b.rotation = angle;
+                    }
+                    var phys = x.parts[i];
+                    if (phys)
+                    {
+                        if ((flags & 8) != 0 && !phys.isDisintegrated)
+                            phys.Disintegrate();
+                        phys.Charge = charge;
+                        phys.BurnProgress = burn;
+                        phys.Temperature = temp;
+                        if ((flags & 1) != 0 && !phys.OnFire)
+                            phys.Ignite(true);
+                        if ((flags & 1) == 0 && phys.OnFire)
+                            phys.Extinguish();
+                    }
+                    var limb = x.limbs[i];
+                    if (limb)
+                    {
+                        limb.Health = health;
+                        limb.Broken = (flags & 2) != 0;
+                        limb.IsDismembered = (flags & 4) != 0;
+                    }
+                }
+                x.first = false;
+            }
+        }
+        void RenderWorld()
+        {
+            float t = 1 - Mathf.Exp(-38 * Time.unscaledDeltaTime);
+            foreach (var x in items.Values)
+            {
+                if (x.first)
+                    continue;
+                for (int i = 0; i < x.bodies.Length; i++)
+                {
+                    var b = x.bodies[i];
+                    if (!b)
+                        continue;
+                    var v = x.targets[i];
+                    b.simulated = false;
+                    var tr = b.transform;
+                    tr.position = Vector3.Lerp(tr.position, new Vector3(v.x, v.y, tr.position.z), t);
+                    tr.rotation = Quaternion.Euler(0, 0, Mathf.LerpAngle(tr.eulerAngles.z, v.z, t));
+                }
+            }
+        }
+        void Read(byte[] data)
+        {
+            using (var r = new BinaryReader(new MemoryStream(data)))
+            {
+                byte op = r.ReadByte();
+                if (Guest)
+                {
+                    if (op == State)
+                    {
+                        Apply(r);
+                        return;
+                    }
+                    if (op == Notice)
+                    {
+                        NotificationControllerBehaviour.Show(r.ReadString());
+                        return;
+                    }
+                    if (op >= Shot && op <= Damage)
+                    {
+                        Weapon(op, r);
+                        return;
+                    }
+                    int id = r.ReadInt32();
+                    if (op == Remove)
+                    {
+                        var root = items[id].root;
+                        ids.Remove(root);
+                        items.Remove(id);
+                        if (root)
+                            Erase(root);
+                        return;
+                    }
+                    if (op != Spawn || items.ContainsKey(id) || items.Count >= 256)
+                        throw new IOException();
+                    var a = Lookup(r.ReadString());
+                    var pos = Point(r);
+                    float sx = Number(r), sy = Number(r), angle = Number(r);
+                    if (!a)
+                        throw new IOException("Catalog mismatch");
+                    var replica = Create(a, pos, false);
+                    replica.transform.localScale = new Vector3(sx, sy, replica.transform.localScale.z);
+                    replica.transform.rotation = Quaternion.Euler(0, 0, angle);
+                    var item = Track(id, replica);
+                    if (item.bodies.Length != r.ReadInt32())
+                        throw new IOException("Prefab mismatch");
+                    return;
+                }
+                if (op == Move)
+                {
+                    cursor = Point(r);
+                    lastDrag = Time.unscaledTime;
+                    return;
+                }
+                if (op == Release)
+                {
+                    held = -1;
+                    return;
+                }
+                if (op == Connect || op == Paste || op == Cut)
+                {
+                    if (Time.unscaledTime < allowAction)
+                        return;
+                    allowAction = Time.unscaledTime + (op == Paste ? .8f : .08f);
+                    if (op == Connect)
+                        BuildWire(r);
+                    else if (op == Paste)
+                        PasteSelected(r);
+                    else if (wires.TryGetValue(r.ReadInt32(), out var wire) && wire)
+                        Destroy(wire);
+                    return;
+                }
+                if (op == Spawn)
+                {
+                    if (Time.unscaledTime < allowAction || items.Count >= 256)
+                        return;
+                    allowAction = Time.unscaledTime + 0.12f;
+                    var asset = Lookup(r.ReadString());
+                    var pos = Point(r);
+                    bool flip = r.ReadBoolean();
+                    if (asset)
+                        Create(asset, pos, flip);
+                    return;
+                }
+                int key = r.ReadInt32(), index = r.ReadInt32();
+                if (!items.TryGetValue(key, out var target) || index < 0 || index >= target.bodies.Length)
+                    return;
+                var body = target.bodies[index];
+                if (!body)
+                    return;
+                if (op == Repeat)
+                {
+                    AutoFire(target, body);
+                    return;
+                }
+                if (op == Grab)
+                {
+                    cursor = Point(r);
+                    held = key;
+                    part = index;
+                    offset = Vector2.ClampMagnitude(body.position - cursor, 4);
+                    lastDrag = Time.unscaledTime;
+                }
+                else if (op == Activate && Time.unscaledTime >= allowAction)
+                {
+                    allowAction = Time.unscaledTime + 0.08f;
+                    var gun = body.GetComponent<FirearmBehaviour>();
+                    var launcher = body.GetComponent<ProjectileLauncherBehaviour>();
+                    if (gun)
+                    {
+                        gun.Shoot();
+                        nextAuto = Time.time + gun.AutomaticFireInterval;
+                    }
+                    else if (launcher)
+                    {
+                        launcher.Launch();
+                        nextAuto = Time.time + launcher.AutomaticInterval;
+                    }
+                    else if (target.parts[index])
+                        target.parts[index].ForceSendUse();
+                }
+                else if (op == Remove)
+                {
+                    Erase(target.root);
+                }
+            }
+        }
+        internal void Command(int id, int index, Vector2 p, string action)
+        {
+            byte op = action == "grab" ? Grab : action == "delete" ? Remove : Activate;
+            Send(op, w =>
+                     {
+                         w.Write(id);
+                         w.Write(index);
+                         if (op == Grab)
+                             Point(w, p);
+                     });
+        }
+        void Controls()
+        {
+            if (Input.GetMouseButtonUp(0))
+                Send(Release, w =>
+                              {});
+            if (blocked || Global.main.GetPausedMenu() || Global.ActiveUiBlock)
+                return;
+            bool grab = Input.GetMouseButtonDown(0), del = Input.GetKeyDown(KeyCode.Delete);
+            if (Input.GetKeyDown(KeyCode.Backspace))
+            {
+                mode = startId = -1;
+            }
+            if (Input.GetKeyDown(KeyCode.B))
+            {
+                mode = mode + 1 >= Tools.Length ? -1 : mode + 1;
+                startId = -1;
+            }
+            bool use = Input.GetKeyDown(KeyCode.F),
+                 repeat = Input.GetKey(KeyCode.F) && Time.unscaledTime >= repeatAt;
+            if (mode < 0 && !grab && !del && !use && !repeat)
+                return;
+            Vector2 mouse = Global.main.MousePosition;
+            int id = -1, index = 0;
+            float best = 1.5f;
+            foreach (var pair in items)
+                for (int i = 0; i < pair.Value.bodies.Length; i++)
+                {
+                    var b = pair.Value.bodies[i];
+                    if (!b)
+                        continue;
+                    float d = Vector2.Distance(b.transform.position, mouse);
+                    if (d < best)
+                    {
+                        best = d;
+                        id = pair.Key;
+                        index = i;
+                    }
+                }
+            if (mode >= 0)
+            {
+                WireInput(mouse, id, index);
+                return;
+            }
+            if (id >= 0 && repeat && !use && !grab && !del)
+            {
+                repeatAt = Time.unscaledTime + .035f;
+                Send(Repeat, w =>
+                             {
+                                 w.Write(id);
+                                 w.Write(index);
+                             });
+                return;
+            }
+            if (id >= 0)
+                Command(id, index, mouse, grab ? "grab" : del ? "delete" : "use");
+        }
+        void OnApplicationFocus(bool focused)
+        {
+            if (!focused && Guest && started)
+                Send(Release, w =>
+                              {});
+        }
+        void FixedUpdate()
+        {
+            if (!Host || held < 0 || Time.unscaledTime - lastDrag > 0.6f ||
+                !items.TryGetValue(held, out var x))
+                return;
+            var b = x.bodies[part];
+            if (b && b.bodyType == RigidbodyType2D.Dynamic)
+                b.velocity = Vector2.ClampMagnitude((cursor + offset - b.position) * 16, 55);
+        }
+        void Update()
+        {
+            if (Input.GetKeyDown(KeyCode.F4))
+                show = !show;
+            if (pending != null && link == null && Global.main && CatalogBehaviour.Main && !lan &&
+                ulong.TryParse(pending, out var invite))
+            {
+                pending = null;
+                show = true;
+                SteamStart(invite);
+            }
+            Vector2 mp = Input.mousePosition;
+            mp.y = Screen.height - mp.y;
+            bool over = Global.main && show && panel.Contains(mp);
+            if (over != blocked && Global.main)
+            {
+                if (over)
+                    Global.main.AddUiBlocker();
+                else
+                    Global.main.RemoveUiBlocker();
+            }
+            blocked = over;
+            if (link == null)
+                return;
+            if (link.Steam)
+            {
+                try
+                {
+                    link.Pump();
+                }
+                catch (Exception e)
+                {
+                    Logger.LogError(e);
+                    End("Steam unavailable");
+                    return;
+                }
+            }
+            if (link.Closed)
+            {
+                End(link.Status);
+                return;
+            }
+            if (!Global.main || !MapLoaderBehaviour.CurrentMap ||
+                map != MapLoaderBehaviour.CurrentMap.UniqueIdentity)
+            {
+                End("Map changed");
+                return;
+            }
+            if (!link.Ready)
+                return;
+            try
+            {
+                started = true;
+                for (int i = 0; i < 80 && link.Receive(out var frame); i++)
+                    Read(frame);
+                if (Guest)
+                    Controls();
+                if (Time.unscaledTime < next)
+                    return;
+                next = Time.unscaledTime + 1f / 30;
+                if (Host)
+                {
+                    Scan();
+                    WatchGuns();
+                    foreach (var pair in items)
+                        Wounds(pair.Key, pair.Value);
+                    Send(State, Snapshot, true);
+                }
+                else
+                    Send(Move, w => Point(w, Global.main.MousePosition), true);
+            }
+            catch (Exception e)
+            {
+                Logger.LogError(e);
+                End("Sync failed • reopen an empty map");
+            }
+        }
+        void LateUpdate()
+        {
+            if (Guest && started)
+            {
+                RenderWorld();
+                WirePreview();
+            }
+        }
+        void OnGUI()
+        {
+            if (!Global.main)
+                return;
+            if (started && Camera.main)
+            {
+                Vector3 p = Camera.main.WorldToScreenPoint(cursor);
+                GUI.color = new Color(.32f, 1, .85f);
+                GUI.Box(new Rect(p.x, Screen.height - p.y, 76, 23), Host ? "+ Guest" : "+ Host");
+                GUI.color = Color.white;
+            }
+            if (Guest && started)
+                GUI.Box(new Rect(Screen.width / 2 - 160, 12, 320, 26),
+                        mode < 0 ? "B    /    Wire tools      •      Drag mode"
+                                 : "B   /   " + Names[mode] + "     •     Drag to link, Del to cut");
+            if (!show)
+            {
+                GUI.Label(new Rect(16, 12, 270, 24), "F4   /   PlayLink     " + (started ? "Connected" : ""));
+                return;
+            }
+            panel = GUI.Window(189274, panel, Window,
+                               "PLAYLINK      /      CO-OP                                   F4");
+        }
+        volatile string pending, offer;
+        void Offered(Steamworks.Friend friend, Steamworks.Data.Lobby lobby)
+        {
+            offer = ((ulong)lobby.Id).ToString();
+        }
+        Steamworks.Friend[] friends;
+        Vector2 scroll;
+        void Friends()
+        {
+            if (GUI.Button(new Rect(14, 32, 286, 26), "Back to lobby"))
+            {
+                friends = null;
+                return;
+            }
+            scroll = GUI.BeginScrollView(new Rect(12, 65, 292, 135), scroll,
+                                         new Rect(0, 0, 264, Math.Max(128, friends.Length * 29)));
+            if (friends.Length == 0)
+                GUI.Label(new Rect(4, 4, 256, 26), "No Steam friends online");
+            for (int i = 0; i < friends.Length; i++)
+            {
+                if (!GUI.Button(new Rect(0, i * 29, 262, 27), "Invite   /   " + friends[i].Name))
+                    continue;
+                bool ok = link.InviteFriend(friends[i].Id);
+                NotificationControllerBehaviour.Show(ok ? "Steam invite sent" : "Invite failed");
+                friends = null;
+                break;
+            }
+            GUI.EndScrollView();
+        }
+        bool lan;
+        void Invited(Steamworks.Data.Lobby lobby, Steamworks.SteamId sender)
+        {
+            pending = ((ulong)lobby.Id).ToString();
+        }
+        internal void SteamStart(ulong id)
+        {
+            End("Offline");
+            if (!Global.main || !MapLoaderBehaviour.CurrentMap || !CatalogBehaviour.Main)
+            {
+                status = "Enter a map first";
+                return;
+            }
+            if (id != 0 && CatalogBehaviour.SpawnedGameObjects.Any(x => x))
+            {
+                status = "Join from an empty map";
+                return;
+            }
+            map = MapLoaderBehaviour.CurrentMap.UniqueIdentity;
+            link = new Link();
+            try
+            {
+                link.OpenSteam(id, Application.version + "|" + map);
+                pending = offer = null;
+            }
+            catch (Exception e)
+            {
+                End(e.Message);
+            }
+        }
+        void Window(int n)
+        {
+            if (friends != null && Host && link.InLobby && !started)
+            {
+                Friends();
+                return;
+            }
+            GUI.Label(new Rect(15, 29, 290, 24),
+                      link == null ? status
+                                   : link.Status + (started ? "   •   " + items.Count + " objects" : ""));
+            if (link == null)
+            {
+                if (GUI.Button(new Rect(14, 161, 286, 30), lan ? "Switch to Steam" : "Switch to LAN"))
+                    lan = !lan;
+                if (!lan)
+                {
+                    if (GUI.Button(new Rect(14, 59, 286, 31), "Host private Steam lobby"))
+                        SteamStart(0);
+                    if (GUI.Button(new Rect(14, 96, 286, 31),
+                                   offer != null ? "Join Steam invite" : "Join lobby ID from clipboard"))
+                    {
+                        if (ulong.TryParse(offer ?? GUIUtility.systemCopyBuffer, out var id) && id != 0)
+                            SteamStart(id);
+                        else
+                            status = "Accept a Steam invite first";
+                    }
+                    GUI.Label(new Rect(15, 130, 285, 26), "Both players must open the same map.");
+                }
+                else
+                {
+                    if (GUI.Button(new Rect(14, 60, 184, 32), addresses[address] + "    >"))
+                        address = (address + 1) % addresses.Length;
+                    if (GUI.Button(new Rect(204, 60, 96, 32), "Host"))
+                        Begin(true, addresses[address]);
+                    if (GUI.Button(new Rect(14, 100, 286, 34), "Join from clipboard"))
+                        Begin(false, GUIUtility.systemCopyBuffer);
+                    GUI.Label(new Rect(15, 135, 286, 25), "Click address to change network.");
+                }
+            }
+            else
+            {
+                if (Host && link.Steam)
+                {
+                    if (link.InLobby && GUI.Button(new Rect(14, 60, 175, 32), "Steam overlay"))
+                        link.Invite();
+                    if (link.InLobby && !started &&
+                        GUI.Button(new Rect(14, 104, 286, 34), "Invite from friends list"))
+                        friends = Steamworks.SteamFriends.GetFriends()
+                                      .Where(f => f.IsOnline)
+                                      .OrderBy(f => f.Name)
+                                      .ToArray();
+                    if (link.InLobby && GUI.Button(new Rect(195, 60, 105, 32), "Copy ID"))
+                        GUIUtility.systemCopyBuffer = link.Code;
+                }
+                else if (Host &&
+                         GUI.Button(new Rect(14, 60, 286, 32), "Copy invite   /   " + addresses[address]))
+                    GUIUtility.systemCopyBuffer = link.Code;
+                if (Guest)
+                    GUI.Label(new Rect(15, 57, 285, 45),
+                              "Guest   /   " + (remotePaused ? "Host paused" : "Host runs physics"));
+                if (!Host || !link.Steam || started)
+                    GUI.Label(new Rect(15, 100, 287, 52),
+                              Host ? "Share the invite privately.\nUse your normal game controls."
+                                   : "Q/E   Spawn      LMB   Drag near center\nF   Activate      Delete   " +
+                                     "Remove object");
+                if (GUI.Button(new Rect(14, 160, 286, 35), "Disconnect"))
+                    End("Offline");
+            }
+            GUI.DragWindow(new Rect(0, 0, 315, 27));
+        }
+    }
+}

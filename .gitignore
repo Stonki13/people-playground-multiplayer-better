@@ -1,0 +1,11 @@
+*.dll
+*.pdb
+*.log
+*.zip
+bin/
+obj/
+.vs/
+.vscode/
+*.user
+*.cache
+*.tmp

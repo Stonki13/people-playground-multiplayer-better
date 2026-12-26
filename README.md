@@ -1,0 +1,57 @@
+# People Playground Multiplayer Better
+
+**PlayLink 2.0** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
+
+[Download the Windows build](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.0.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
+
+## Invite a friend
+
+1. Both players need People Playground **1.28.81**, Steam build **27681857**, their own Steam accounts, and the same PlayLink version.
+2. Extract **PlayLink-2.0.zip** from Releases. Keep Steam running and double-click **Play Multiplayer.cmd** on each PC. The automatic GitHub source archives require compilation.
+3. Both players open the same map. Start with **Default** and leave the guest map empty.
+4. Press **F4** and choose **Host private Steam lobby**. Use **Invite from friends list** or **Steam overlay**. The guest should already have PlayLink open before accepting the invite.
+5. The guest accepts in Steam or clicks **Join Steam invite** in PlayLink. Wait for **Steam connected** before spawning. Steam P2P allows relay fallback without a VPN. A private lobby ID alone may be insufficient without an invite.
+
+If joining fails, verify the map, game version and Steam login. Disconnect before switching maps. For two players on a trusted local network, **Switch to LAN** on both machines and share the host's clipboard invite privately. LAN uses unencrypted TCP on port 28172.
+
+## Play
+
+The host uses the game's own controls, manages pause and saves the authoritative world. The guest uses these controls.
+
+| Input | Guest action |
+| --- | --- |
+| Q / E | Spawn a catalog item in either direction |
+| Left drag | Move a body near its center |
+| F / hold F | Activate or fire, including repeated fire for automatic weapons |
+| Delete | Remove the targeted object or cut the nearest wire in wire mode |
+| B | Cycle cable, rigid, fixed, activation, power, spring, blue, red, blood and copper |
+| Left drag in wire mode | Connect two bodies. Some tools also support world anchors |
+| Backspace | Return to drag mode |
+| F4 | Show or hide PlayLink |
+
+**Contraptions.** The host can paste a vanilla build and the guest receives its supported objects and wire geometry. For a guest paste, both players select the same saved contraption first. PlayLink checks the file hash and the host instantiates its local copy. No save files cross the network. A previously saved local build may need to be copied into the isolated game's Contraptions folder. Workshop downloads must finish before selecting them.
+
+**Weapons.** The host runs gunfire, hit detection, recoil and damage. Guests receive shot events, muzzle and sound cues, impact lines, projectile sprite positions, limb state and wound updates. Wire logic and joints run on the host. The guest draws their current paths.
+
+## Scope and testing
+
+- This release targets ordinary unlocked vanilla items. Modded content, custom tools, arbitrary machine state, specialty weapons and exact particles, blood, lighting and audio are outside the verified set. Replicas may differ visually. Save on the host.
+- Limits are 256 tracked roots, 512 visible wires, 128 live launcher projectiles and 256 KiB per frame. Complex builds can reach the frame limit first. If a session loses sync, reconnect from an empty map.
+- Two local game processes tested spawning, dragging, deletion, a pistol shot and impacts, ten wire types, cutting and flipped contraption pastes. The Steam login and private lobby were tested live. A two-account internet session remains unverified. The in-memory transport tests do not exercise Valve's network.
+- Play with trusted friends. They can remove objects and change your scene. Back up important contraptions. A Steam lobby is private and limited to two members.
+
+## Installation details
+
+The first launch prepares an independent game folder at `%LOCALAPPDATA%\PlayLinkPPG\27681857` using your installed Steam files and the [BepInEx 5.4.23.2 x64 release](https://github.com/BepInEx/BepInEx/releases/tag/v5.4.23.2). The launcher checks the game assembly and loader archive hashes. Allow about 500 MB. Game settings and Steam data can still be shared. Normal Steam launch remains available. To uninstall, close the game, back up your multiplayer saves and remove the PlayLinkPPG folder and extracted release.
+
+## Build and test
+
+Install a .NET SDK. The plugin builds against the local game and BepInEx assemblies. Provide the unpacked loader root containing BepInEx/core, or omit -Loader after preparing the game with the release launcher.
+
+```powershell
+.\Build.ps1 -Game 'D:\SteamLibrary\steamapps\common\People Playground' -Loader 'D:\BepInEx-x64'
+.\Launch.ps1 -Game 'D:\SteamLibrary\steamapps\common\People Playground'
+dotnet run --project Tests/Transport.csproj
+```
+
+The test project targets .NET 10 and uses a simulated Steam API. It checks version and map negotiation, lobby membership, frame backpressure and disconnects. Game and loader binaries are excluded from this repository. This project is independent of Studio Minus and Valve.
