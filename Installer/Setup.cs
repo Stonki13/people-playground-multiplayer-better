@@ -17,12 +17,12 @@ using Microsoft.Win32;
 
 [assembly:AssemblyTitle("PlayLink Manager")]
 [assembly:AssemblyProduct("PlayLink")]
-[assembly:AssemblyVersion("2.6.0.0")]
-[assembly:AssemblyFileVersion("2.6.0.0")]
+[assembly:AssemblyVersion("2.7.0.0")]
+[assembly:AssemblyFileVersion("2.7.0.0")]
 
 static partial class Setup
 {
-    public const string Version = "2.6.0";
+    public const string Version = "2.7.0";
     const string GameHash = "D27C34AE29805CD1EBC4419F8C6BA3621357C7BA38FF16706FB6E85674DD1D97";
     const string LoaderHash = "F752CE4E838F4C305B9DA1404B6745F2CFF23B8BFD494F79F0C84D0A01F59B46";
     const string Url =
@@ -192,6 +192,7 @@ static partial class Setup
     [STAThread]
     static int Main(string[] args)
     {
+        CleanOldSelf();
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         try
@@ -211,7 +212,22 @@ static partial class Setup
                 else if (args.Contains("/uninstall"))
                     RemoveMod(dir ?? Locate());
                 else
-                    Update(dir ?? Locate(), args.Contains("/update") ? Latest() : null);
+                {
+                    string targetDir = dir ?? Locate();
+                    var latest = args.Contains("/update") ? Latest() : null;
+                    if (latest != null && latest.Number > Bundled && HasManagerAsset(latest) &&
+                        !GameMatches(targetDir) && SelfUpdateOnly(latest, targetDir))
+                    {
+                        var child = Process.Start(new ProcessStartInfo(
+                            Assembly.GetExecutingAssembly().Location,
+                            "/quiet /update /game=\"" + targetDir.TrimEnd('\\') + "\"") {
+                                UseShellExecute = false
+                            });
+                        child.WaitForExit();
+                        return child.ExitCode;
+                    }
+                    Update(targetDir, latest);
+                }
             }
             else
                 Application.Run(new Window(

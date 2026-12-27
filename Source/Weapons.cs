@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using UnityEngine;
@@ -12,11 +13,54 @@ namespace PlayLink
         const byte Shot = 8, Launch = 9, Impact = 10, Damage = 11, Repeat = 12;
         internal int shots, impacts;
         float repeatAt, nextAuto;
+        bool bulletHitThisEmit;
         readonly Dictionary<int, GameObject> missiles = new Dictionary<int, GameObject>();
         readonly Dictionary<FirearmBehaviour,
                             UnityEngine.Events.UnityAction<BallisticsEmitter.CallbackParams>> hits =
             new Dictionary<FirearmBehaviour,
                            UnityEngine.Events.UnityAction<BallisticsEmitter.CallbackParams>>();
+
+        static readonly System.Reflection.FieldInfo
+            gunAudioField = AccessTools.Field(typeof(FirearmBehaviour), "audioSource"),
+            gunFlashField = AccessTools.Field(typeof(FirearmBehaviour), "flash"),
+            gunMuzzleField = AccessTools.Field(typeof(FirearmBehaviour), "muzzleTransform"),
+            gunCasingField = AccessTools.Field(typeof(FirearmBehaviour), "bulletCasing");
+
+        void PatchWeapons(Harmony patch)
+        {
+            patch.Patch(AccessTools.Method(typeof(BallisticsEmitter), "Emit",
+                                           new[] { typeof(Vector2), typeof(Vector2) }),
+                        prefix: new HarmonyMethod(typeof(Session), nameof(BeforeBallisticEmit)),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(AfterBallisticEmit)));
+        }
+
+        static void BeforeBallisticEmit()
+        {
+            if (Online && Main.Host)
+                Main.bulletHitThisEmit = false;
+        }
+
+        static void AfterBallisticEmit(BallisticsEmitter __instance, Vector2 __0, Vector2 __1)
+        {
+            if (!Online || !Main.Host || Main.applying || Main.bulletHitThisEmit || __instance == null)
+                return;
+            if (!Main.FxBudget())
+                return;
+            Vector2 dir = __1.sqrMagnitude > 1e-6f ? __1.normalized : Vector2.right;
+            float maxDist = Mathf.Min(__instance.MaxTotalDistance, 60f);
+            var hit = Physics2D.Raycast(__0, dir, maxDist, __instance.LayersToHit);
+            Vector2 to = hit.transform ? hit.point : __0 + dir * maxDist;
+            float width = Mathf.Clamp(__instance.TracerWidth, 0.004f, 1f);
+            Main.Send(Impact, w =>
+                              {
+                                  w.Write(Time.unscaledTime);
+                                  Point(w, __0);
+                                  Point(w, to);
+                                  w.Write(width);
+                                  w.Write(false); // flying/miss tracer: do not increment impacts
+                              });
+        }
+
         static void Fired(FirearmBehaviour __instance)
         {
             if (!Main || !Main.Host || !Main.started || !__instance.enabled)
@@ -38,6 +82,7 @@ namespace PlayLink
                 break;
             }
         }
+
         void Arm(Item x)
         {
             x.guns = x.root.GetComponentsInChildren<FirearmBehaviour>(true);
@@ -46,6 +91,7 @@ namespace PlayLink
                 foreach (var launcher in x.launchers)
                     launcher.OnLaunch += Launched;
         }
+
         void WatchGuns()
         {
             foreach (var pair in items)
@@ -57,18 +103,23 @@ namespace PlayLink
                     {
                         if (!Host || !started || !gun)
                             return;
+                        bulletHitThisEmit = true;
                         impacts++;
+                        float width = Mathf.Clamp(gun.BallisticsEmitter.TracerWidth, 0.004f, 1f);
                         Send(Impact, w =>
                                      {
                                          w.Write(Time.unscaledTime);
                                          Point(w, gun.BarrelPosition);
                                          Point(w, p.Position);
+                                         w.Write(width);
+                                         w.Write(true);
                                      });
                     };
                     gun.BallisticsEmitter.BulletEntryEvent.AddListener(hit);
                     hits[gun] = hit;
                 }
         }
+
         void Disarm(Item x)
         {
             foreach (var launcher in x.launchers)
@@ -82,6 +133,7 @@ namespace PlayLink
                     hits.Remove(gun);
                 }
         }
+
         void Launched(object source, GameObject missile)
         {
             if (!Host || !started || !missile || missiles.Count >= 128)
@@ -103,6 +155,7 @@ namespace PlayLink
                 break;
             }
         }
+
         void WriteMissiles(BinaryWriter w)
         {
             foreach (int id in missiles.Where(p => !p.Value).Select(p => p.Key).ToArray())
@@ -115,6 +168,7 @@ namespace PlayLink
                 w.Write(pair.Value.transform.eulerAngles.z);
             }
         }
+
         void ReadMissiles(BinaryReader r, Frame frame)
         {
             var remaining = new HashSet<int>(missiles.Keys);
@@ -135,25 +189,77 @@ namespace PlayLink
                 missiles.Remove(id);
             }
         }
+
+        void SpawnRealTracer(Vector2 from, Vector2 to, float width, bool isHit)
+        {
+            if (!BulletTracerPool.Instance)
+                return;
+            Vector2 delta = to - from;
+            float dist = delta.magnitude;
+            if (dist <= 0.001f)
+                return;
+            var go = BulletTracerPool.Instance.Request(from);
+            if (!go)
+                return;
+            var tracer = go.GetComponent<LineRenderer>();
+            if (!tracer)
+            {
+                BulletTracerPool.Instance.Return(go);
+                return;
+            }
+            Vector2 dir = delta / dist;
+            tracer.enabled = true;
+            tracer.widthMultiplier = Mathf.Clamp(width, 0.004f, 1f);
+            tracer.transform.position = from;
+            tracer.transform.right = dir;
+            if (isHit || dist <= 8f)
+            {
+                tracer.SetPosition(1, Vector3.right * dist);
+                StartCoroutine(ReturnTracerAfter(go, 0.045f));
+            }
+            else
+            {
+                StartCoroutine(AnimateTracer(go, tracer, from, dir, dist));
+            }
+        }
+
+        IEnumerator ReturnTracerAfter(GameObject go, float delay)
+        {
+            yield return new WaitForSecondsRealtime(delay);
+            if (go && BulletTracerPool.Instance)
+                BulletTracerPool.Instance.Return(go);
+        }
+
+        IEnumerator AnimateTracer(GameObject go, LineRenderer tracer, Vector2 start, Vector2 dir, float dist)
+        {
+            float traveled = 0f;
+            float speed = Mathf.Max(140f, dist / 0.12f);
+            float segLen = Mathf.Min(6.5f, dist);
+            while (traveled < dist && go && tracer && go.activeSelf)
+            {
+                float len = Mathf.Min(segLen, dist - traveled);
+                tracer.transform.position = start + dir * traveled;
+                tracer.transform.right = dir;
+                tracer.SetPosition(1, Vector3.right * len);
+                yield return null;
+                traveled += speed * Mathf.Max(Time.unscaledDeltaTime, 0.008f);
+            }
+            if (go && BulletTracerPool.Instance)
+                BulletTracerPool.Instance.Return(go);
+        }
+
         void Weapon(byte op, BinaryReader r)
         {
             if (op == Impact)
             {
-                impacts++;
                 float stamp = Number(r, 1e9f);
                 var from = Point(r);
                 var to = Point(r);
-                QueueFx(stamp, () =>
-                               {
-                                   var line = NewLine("Impact");
-                                   line.startColor = new Color(1, .74f, .25f);
-                                   line.endColor = new Color(1, .55f, .13f, .3f);
-                                   line.widthMultiplier = .025f;
-                                   line.positionCount = 2;
-                                   line.SetPosition(0, from);
-                                   line.SetPosition(1, to);
-                                   Destroy(line.gameObject, .055f);
-                               });
+                float width = Number(r, 2f);
+                bool isHit = r.ReadBoolean();
+                if (isHit)
+                    impacts++;
+                QueueFx(stamp, () => SpawnRealTracer(from, to, width, isHit));
                 return;
             }
             float firedAt = op == Shot ? Number(r, 1e9f) : 0;
@@ -192,28 +298,91 @@ namespace PlayLink
                         {
                             if (!gun)
                                 return;
-                            var audio = AccessTools.Field(typeof(FirearmBehaviour), "audioSource")
-                                            .GetValue(gun) as AudioSource;
-                            if (!gun.Muted && gun.ShotSounds?.Length > 0)
+                            if (!gun.Muted)
                             {
-                                var sound =
-                                    gun.ShotSounds[UnityEngine.Random.Range(0, gun.ShotSounds.Length)];
-                                if (sound && audio && audio.isActiveAndEnabled)
-                                    audio.PlayOneShot(sound);
-                                else if (sound)
-                                    AudioSource.PlayClipAtPoint(sound, p, gun.ShotVolume);
+                                var audio = gunAudioField.GetValue(gun) as AudioSource;
+                                if (gun.ShotSounds?.Length > 0)
+                                {
+                                    var sound = gun.ShotSounds[UnityEngine.Random.Range(0, gun.ShotSounds.Length)];
+                                    if (sound)
+                                    {
+                                        if (audio)
+                                        {
+                                            audio.enabled = true;
+                                            audio.volume =
+                                                gun.GetComponent<RotatingSoundBehaviour>() ? 0f : 1f;
+                                            audio.PlayOneShot(sound, gun.ShotVolume);
+                                        }
+                                        else
+                                        {
+                                            PlayPooledSfx(sound, p, gun.ShotVolume, 1f, 1f);
+                                        }
+                                    }
+                                }
+                                if (UserPreferenceManager.Current.DistantSoundEffects &&
+                                    gun.DistantSound != DistantSoundBehaviour.SoundType.None &&
+                                    DistantSoundBehaviour.Instance)
+                                {
+                                    inDistantSound++;
+                                    try
+                                    {
+                                        DistantSoundBehaviour.Instance.Play(gun.DistantSound, p, 0.5f);
+                                    }
+                                    finally
+                                    {
+                                        inDistantSound--;
+                                    }
+                                }
                             }
-                            var flash = AccessTools.Field(typeof(FirearmBehaviour), "flash")
-                                            .GetValue(gun) as ParticleSystem;
-                            if (flash)
+
+                            if (!gun.MuzzleFlashEffectOverride)
                             {
-                                flash.transform.position = p;
-                                flash.transform.right = d;
-                                flash.Play();
+                                var muzzle = gunMuzzleField.GetValue(gun) as Transform;
+                                var flash = gunFlashField.GetValue(gun) as ParticleSystem;
+                                if (muzzle)
+                                {
+                                    float damage = gun.Cartridge ? gun.Cartridge.Damage : 1f;
+                                    float scale = Mathf.Clamp(
+                                        Mathf.Pow(Mathf.Max(0.01f, damage * gun.BulletsPerShot), 0.6f) / 4f,
+                                        0.5f, 2.5f);
+                                    muzzle.localScale = new Vector3(
+                                        (gun.transform.lossyScale.x < 0f ? -1f : 1f) * scale, scale, scale);
+                                    muzzle.right = d;
+                                    muzzle.position = p;
+                                }
+                                if (CameraShakeBehaviour.main && gun.Cartridge)
+                                {
+                                    CameraShakeBehaviour.main.Shake(
+                                        gun.Cartridge.ImpactForce * 0.8f * gun.BulletsPerShot / 0.9f *
+                                            gun.ScreenShakeMultiplier,
+                                        p);
+                                }
+                                if (flash)
+                                    flash.Play(true);
                             }
-                            else if (gun.MuzzleFlashEffectOverride)
-                                Instantiate(gun.MuzzleFlashEffectOverride, (Vector3)p, gun.transform.rotation)
-                                    .transform.right = d;
+                            else
+                            {
+                                var fx = Instantiate(gun.MuzzleFlashEffectOverride, (Vector3)p,
+                                                     gun.transform.rotation);
+                                fx.transform.right = d;
+                                fx.transform.position = p;
+                            }
+
+                            var casing = gunCasingField.GetValue(gun) as ParticleSystem;
+                            if (gun.EjectShells && casing)
+                            {
+                                Vector3 up = gun.transform.up;
+                                var emitParams = new ParticleSystem.EmitParams
+                                {
+                                    position = gun.CasingPosition,
+                                    rotation = Mathf.Atan2(up.y, up.x) * -57.29578f +
+                                               90f * Mathf.Sign(gun.transform.localScale.x),
+                                    velocity = gun.CasingDirection *
+                                               (UnityEngine.Random.Range(6f, 8f) *
+                                                gun.CaseEjectionForceMultiplier)
+                                };
+                                casing.Emit(emitParams, 1);
+                            }
                         });
                 return;
             }
@@ -239,10 +408,11 @@ namespace PlayLink
             if (launcher.muzzleFlashPrefab)
                 Instantiate(launcher.muzzleFlashPrefab, (Vector3)pos, launcher.transform.rotation)
                     .transform.right = launcher.GetBarrelDirection();
-            var sound = launcher.launchSound ? launcher.launchSound : launcher.LaunchClips?.FirstOrDefault();
-            if (sound && !launcher.Muted)
-                AudioSource.PlayClipAtPoint(sound, pos);
+            var launchSound = launcher.launchSound ? launcher.launchSound : launcher.LaunchClips?.FirstOrDefault();
+            if (launchSound && !launcher.Muted)
+                PlayPooledSfx(launchSound, pos, 1f, 1f, 1f);
         }
+
         float woundsDue;
         void WatchWounds()
         {
@@ -252,6 +422,7 @@ namespace PlayLink
             foreach (var pair in items)
                 Wounds(pair.Key, pair.Value);
         }
+
         // Repeated hits and healing change existing wounds without changing how many there are.
         static int Fingerprint(Vector4[] points, int count)
         {
@@ -273,6 +444,7 @@ namespace PlayLink
                 return hash == 0 ? 1 : hash;
             }
         }
+
         void Wounds(int key, Item x)
         {
             for (int i = 0; i < x.limbs.Length; i++)
@@ -302,6 +474,7 @@ namespace PlayLink
                              });
             }
         }
+
         void AutoFire(Item x, Rigidbody2D body)
         {
             if (Time.time < nextAuto || Global.main.Paused)

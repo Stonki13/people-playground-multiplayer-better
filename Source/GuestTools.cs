@@ -27,8 +27,10 @@ namespace PlayLink
             Delete,
             Use,
             Copy,
-            PasteCopy
+            PasteCopy,
+            ContextOption
         }
+        int contextWire;
         static void PatchTools(Harmony patch)
         {
             void Hook(Type t, string name, string fn) =>
@@ -51,6 +53,16 @@ namespace PlayLink
             foreach (var name in new[] { "FreezeAction", "IgniteAction", "WeightlessAction",
                                          "NoCollideAction", "ActivateAction" })
                 Hook(typeof(ContextMenuBehaviour), name, nameof(ContextAction));
+            patch.Patch(AccessTools.Method(typeof(ContextMenuBehaviour), "Show", new[] { typeof(Vector2) }),
+                        prefix: new HarmonyMethod(typeof(Session), nameof(PrepareContextMenu)));
+            patch.Patch(AccessTools.PropertyGetter(typeof(ContextMenuBehaviour), "CanDelete"),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(CanDeleteWire)));
+            Hook(typeof(ContextMenuBehaviour), "DeleteAction", nameof(DeleteContextAction));
+            patch.Patch(AccessTools.Method(typeof(ContextMenuBehaviour), "Hide"),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(ClearContextWire)));
+            patch.Patch(AccessTools.Method(typeof(ContextMenuBehaviour), "CreateButton",
+                                           new[] { typeof(ContextMenuButton) }),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(BindDynamicButton)));
             patch.Patch(
                 AccessTools.Constructor(typeof(Clipboard),
                                         new[] { typeof(IEnumerable<PhysicalBehaviour>), typeof(Vector3) }),
@@ -62,7 +74,9 @@ namespace PlayLink
         }
         static bool UseNativeSelection(ToolControllerBehaviour __instance) =>
             !IsReplica || (Main.mode < 0 && __instance.CurrentTool is DragTool);
-        static bool AllowBox() => !IsReplica || Main.intent < 0;
+        static bool AllowBox() =>
+            !IsReplica || (Main.intent < 0 &&
+                           (!Global.main.ResizeHandles || !Global.main.ResizeHandles.IsHovering));
         static bool HoverReplica(ref PhysicalBehaviour ___currentlyHovering)
         {
             if (!IsReplica)
@@ -140,6 +154,8 @@ namespace PlayLink
         {
             if (!IsReplica)
                 return true;
+            if (Global.main.ResizeHandles && Global.main.ResizeHandles.IsHovering)
+                return false;
             var p = __instance.ActiveSingleSelected;
             if (Main.Identify(p, out int id, out int index) && !p.GetComponentInChildren<Undraggable>())
             {
@@ -194,6 +210,11 @@ namespace PlayLink
                 DeleteSelected();
                 return;
             }
+            if (del && SelectionController.Main.SelectedObjects.Count == 0 && id < 0)
+            {
+                CutAt(mouse);
+                return;
+            }
             if (fire && intent >= 0 && SelectionController.Main.SelectedObjects.Count > 1)
             {
                 RequestEdit(ActionId.Use);
@@ -224,6 +245,65 @@ namespace PlayLink
                 return true;
             Main.RequestEdit(kind);
             return false;
+        }
+        static void PrepareContextMenu()
+        {
+            if (!IsReplica)
+                return;
+            Main.contextWire = UserPreferenceManager.Current.DeleteWireByContextMenu
+                                   ? Main.FindWireAt(Global.main.MousePosition, .3f)
+                                   : 0;
+        }
+        static void CanDeleteWire(ref bool __result)
+        {
+            if (IsReplica && Main.contextWire != 0)
+                __result = true;
+        }
+        static bool DeleteContextAction(ContextMenuBehaviour __instance)
+        {
+            if (!IsReplica)
+                return true;
+            if (!__instance.isOpen)
+                return false;
+            if (Main.contextWire != 0)
+            {
+                int id = Main.contextWire;
+                Main.contextWire = 0;
+                Main.Send(Cut, w => w.Write(id));
+                __instance.Hide();
+                return false;
+            }
+            if (SelectionController.Main.SelectedObjects.Count > 0)
+            {
+                Main.RequestEdit(ActionId.Delete);
+                __instance.Hide();
+            }
+            return false;
+        }
+        static void ClearContextWire()
+        {
+            if (IsReplica)
+                Main.contextWire = 0;
+        }
+        static void BindDynamicButton(ContextMenuBehaviour __instance, ContextMenuButton __0,
+                                      List<GameObject> ___dynamicButtons)
+        {
+            if (!IsReplica || ___dynamicButtons == null || ___dynamicButtons.Count == 0 ||
+                string.IsNullOrEmpty(__0.Identity) || __0.Identity == "inspectLimb")
+                return;
+            var go = ___dynamicButtons[___dynamicButtons.Count - 1];
+            if (!go)
+                return;
+            var btn = go.GetComponentInChildren<UnityEngine.UI.Button>();
+            if (!btn)
+                return;
+            string identity = __0.Identity;
+            btn.onClick.RemoveAllListeners();
+            btn.onClick.AddListener(() =>
+                                    {
+                                        Main.RequestContextOption(identity);
+                                        __instance.Hide();
+                                    });
         }
         static bool ContextAction(ContextMenuBehaviour __instance, MethodBase __originalMethod)
         {
@@ -348,6 +428,8 @@ namespace PlayLink
             if (kind != ActionId.All)
                 return;
             intent = startId = held = -1;
+            contextWire = 0;
+            resizingBodies.Clear();
             SelectionController.Main.ClearSelection();
             SelectionController.Main.SetHovering(null);
             ClearEffects();
@@ -378,6 +460,41 @@ namespace PlayLink
             {
                 mirroringClear = false;
             }
+        }
+        void RequestContextOption(string identity)
+        {
+            if (string.IsNullOrEmpty(identity) || identity.Length > 128)
+                return;
+            var targets = new List<int>();
+            foreach (var p in SelectionController.Main.SelectedObjects)
+            {
+                if (!Identify(p, out int key, out int part))
+                    continue;
+                targets.Add(key);
+                targets.Add(part);
+            }
+            if (targets.Count == 0 || targets.Count > 4096)
+                return;
+            int pose = identity == "clearOverride"    ? -1
+                       : identity == "startProtect"   ? 1
+                       : identity == "startStumbling" ? 3
+                       : identity == "startWalking"   ? 6
+                       : identity == "startSit"       ? 7
+                       : identity == "startPetrified" ? 8
+                                                      : -2;
+            if (pose != -2)
+                foreach (var p in SelectionController.Main.SelectedObjects)
+                    if (p && p.TryGetComponent<LimbBehaviour>(out var limb) && limb.Person)
+                        limb.Person.OverridePoseIndex = pose;
+            Send(Edit, w =>
+                       {
+                           w.Write((byte)ActionId.ContextOption);
+                           Point(w, Vector2.zero);
+                           w.Write(identity);
+                           w.Write(targets.Count / 2);
+                           foreach (int i in targets)
+                               w.Write(i);
+                       });
         }
         void RequestEdit(ActionId kind, Vector2 point = default,
                          IEnumerable<PhysicalBehaviour> explicitTargets = null, bool flip = false)
@@ -419,8 +536,11 @@ namespace PlayLink
             var point = Point(r);
             bool flip = kind == ActionId.PasteCopy && r.BaseStream.Position < r.BaseStream.Length &&
                         r.ReadBoolean();
+            string option = kind == ActionId.ContextOption ? r.ReadString() : null;
+            if (option != null && option.Length > 128)
+                throw new IOException();
             int count = r.ReadInt32();
-            if (count < 0 || count > 2048 || kind > ActionId.PasteCopy)
+            if (count < 0 || count > 2048 || kind > ActionId.ContextOption)
                 throw new IOException();
             var group = new List<PhysicalBehaviour>();
             for (int i = 0; i < count; i++)
@@ -484,6 +604,49 @@ namespace PlayLink
                 if (kind == ActionId.Delete)
                 {
                     selection.UserDeleteSelection();
+                    return;
+                }
+                if (kind == ActionId.ContextOption)
+                {
+                    if (string.IsNullOrEmpty(option) || option == "inspectLimb")
+                        return;
+                    var seen = new HashSet<UnityEngine.Events.UnityAction>();
+                    var actions = new List<UnityEngine.Events.UnityAction>();
+                    foreach (var p in group)
+                    {
+                        var opts = p.ContextMenuOptions;
+                        if (!opts || opts.Buttons == null)
+                            continue;
+                        foreach (var b in opts.Buttons)
+                        {
+                            if (b.Identity != option || b.Actions == null)
+                                continue;
+                            try
+                            {
+                                if (b.Condition != null && !b.Condition())
+                                    continue;
+                            }
+                            catch (Exception e)
+                            {
+                                Logger.LogWarning(e);
+                                continue;
+                            }
+                            foreach (var act in b.Actions)
+                                if (act != null && seen.Add(act))
+                                    actions.Add(act);
+                        }
+                    }
+                    foreach (var act in actions)
+                    {
+                        try
+                        {
+                            act();
+                        }
+                        catch (Exception e)
+                        {
+                            Logger.LogWarning(e);
+                        }
+                    }
                     return;
                 }
                 bool frozen = group.Any(p => p.GetComponent<FreezeBehaviour>());

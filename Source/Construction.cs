@@ -370,13 +370,15 @@ namespace PlayLink
                 Destroy(toolObject);
             }
         }
-        internal void CutAt(Vector2 point)
+        internal int FindWireAt(Vector2 point, float maxDist = .3f)
         {
-            float best = .25f;
+            float best = maxDist;
             int key = 0;
             foreach (var pair in lines)
             {
                 var line = pair.Value;
+                if (!line)
+                    continue;
                 for (int i = 1; i < line.positionCount; i++)
                 {
                     Vector2 a = line.GetPosition(i - 1), delta = (Vector2)line.GetPosition(i) - a;
@@ -390,8 +392,22 @@ namespace PlayLink
                     }
                 }
             }
+            return key;
+        }
+        internal void CutAt(Vector2 point)
+        {
+            int key = FindWireAt(point);
             if (key != 0)
                 Send(Cut, w => w.Write(key));
+        }
+        internal void CutWire(int id)
+        {
+            if (!wires.TryGetValue(id, out var wire) || !wire)
+                return;
+            wire.OnUserDelete();
+            Destroy(wire);
+            wires.Remove(id);
+            refresh = 0;
         }
         void WirePreview()
         {
@@ -471,6 +487,8 @@ namespace PlayLink
             paths.Clear();
             bodyRefs.Clear();
             hits.Clear();
+            resizingBodies.Clear();
+            contextWire = 0;
             shots = impacts = 0;
             mode = startId = -1;
             refresh = nextAuto = repeatAt = woundsDue = 0;

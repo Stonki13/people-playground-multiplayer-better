@@ -1,6 +1,9 @@
 using System;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
+using System.Reflection;
+using System.Text;
 using System.Collections.Generic;
 using System.Security.Cryptography;
 using UnityEngine;
@@ -9,24 +12,1031 @@ namespace PlayLink
 {
     public sealed partial class Session
     {
-        // Only catalog identifiers, poses, fixed flags and a closed set of joints cross the network.
-        // The game's object deserializer is used only for a matching file from the host's own catalog.
-        class Part
+        // Local matching contraptions use the host's own file via SHA-256.
+        // Non-matching contraptions transfer a strict, whitelisted, Deflate-compressed ObjectState[]
+        // representation (never raw Ceras bytes) and reconstruct via PPG's native ObjectStateConverter.
+        const byte BuildFormatVersion = 1;
+        const int MaxBuildRoots = 256;
+        const int MaxBuildChildrenPerRoot = 512;
+        const int MaxBuildTotalChildren = 4096;
+        const int MaxBuildComponentsPerNode = 128;
+        const int MaxBuildTotalComponents = 8192;
+        const int MaxBuildMembersPerComponent = 128;
+        const int MaxBuildStringLength = 512;
+        const int MaxBuildNameLength = 256;
+        const int MaxBuildArrayLength = 256;
+        const int MaxBuildPacketBytes = 245760;
+        const int MaxBuildDecompressedBytes = 2 * 1024 * 1024;
+        const float MaxBuildFiniteMagnitude = 1e6f;
+
+        enum BuildValueTag : byte
         {
-            public string name;
-            public TransformPrototype pose;
-            public bool frozen;
-            public MonoBehaviourPrototype[] data;
-            public int root;
-            public Transform target;
-            public SpawnableAsset asset;
+            Null = 0,
+            Bool = 1,
+            Byte = 2,
+            SByte = 3,
+            Int16 = 4,
+            UInt16 = 5,
+            Int32 = 6,
+            UInt32 = 7,
+            Int64 = 8,
+            UInt64 = 9,
+            Single = 10,
+            Double = 11,
+            String = 12,
+            Guid = 13,
+            Vector2 = 14,
+            Vector3 = 15,
+            Vector4 = 16,
+            Color = 17,
+            Color32 = 18,
+            Quaternion = 19,
+            Enum = 20,
+            Array = 21,
+            LayerMask = 22,
+            OptionalInt = 23,
+            OptionalFloat = 24,
+            Vector2Int = 25,
+            Vector3Int = 26,
+            Bounds = 27,
+            Rect = 28
         }
-        class Connection
+
+        static readonly Assembly GameAssembly = typeof(PhysicalBehaviour).Assembly;
+        static readonly Dictionary<string, Type> buildMonoCache = new Dictionary<string, Type>();
+        static readonly Dictionary<string, Type> buildRefCache = new Dictionary<string, Type>();
+        static readonly Dictionary<string, Type> buildEnumCache = new Dictionary<string, Type>();
+        static Assembly[] buildAllowedAssemblies;
+
+        static Assembly[] AllowedTypeAssemblies()
         {
-            public int a, b, kind;
-            public Vector2 from, to;
-            public float distance, strength;
+            if (buildAllowedAssemblies != null)
+                return buildAllowedAssemblies;
+            var list = new List<Assembly> { GameAssembly };
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (asm == GameAssembly)
+                    continue;
+                string name = asm.GetName().Name;
+                if (name == "UnityEngine" || name.StartsWith("UnityEngine.", StringComparison.Ordinal))
+                    list.Add(asm);
+            }
+            buildAllowedAssemblies = list.ToArray();
+            return buildAllowedAssemblies;
         }
+
+        static bool IsAllowedGameOrUnityAssembly(Assembly asm)
+        {
+            if (asm == null)
+                return false;
+            if (asm == GameAssembly)
+                return true;
+            string name = asm.GetName().Name;
+            return name == "UnityEngine" || name.StartsWith("UnityEngine.", StringComparison.Ordinal);
+        }
+
+        static bool IsAllowedMonoBehaviourType(Type t) =>
+            t != null && t.Assembly == GameAssembly && typeof(MonoBehaviour).IsAssignableFrom(t) &&
+            !t.IsAbstract && !t.ContainsGenericParameters;
+
+        static Type ResolveMonoBehaviourType(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length > MaxBuildNameLength)
+                throw new InvalidDataException("Invalid component type name");
+            if (buildMonoCache.TryGetValue(name, out var cached))
+                return cached;
+            var t = GameAssembly.GetType(name, false);
+            if (!IsAllowedMonoBehaviourType(t))
+                throw new InvalidDataException("Disallowed component type: " + name);
+            buildMonoCache[name] = t;
+            return t;
+        }
+
+        static bool IsAllowedRefComponentType(Type t) =>
+            t != null && typeof(Component).IsAssignableFrom(t) && !t.ContainsGenericParameters &&
+            IsAllowedGameOrUnityAssembly(t.Assembly);
+
+        static Type ResolveRefComponentType(string name)
+        {
+            if (name.Length == 0)
+                return null;
+            if (name.Length > MaxBuildNameLength)
+                throw new InvalidDataException("Invalid reference component type name");
+            if (buildRefCache.TryGetValue(name, out var cached))
+                return cached;
+            foreach (var asm in AllowedTypeAssemblies())
+            {
+                var t = asm.GetType(name, false);
+                if (IsAllowedRefComponentType(t))
+                {
+                    buildRefCache[name] = t;
+                    return t;
+                }
+            }
+            throw new InvalidDataException("Disallowed reference component type: " + name);
+        }
+
+        static bool IsAllowedEnumType(Type t) =>
+            t != null && t.IsEnum && !t.ContainsGenericParameters && IsAllowedGameOrUnityAssembly(t.Assembly);
+
+        static Type ResolveEnumType(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length > MaxBuildNameLength)
+                throw new InvalidDataException("Invalid enum type name");
+            if (buildEnumCache.TryGetValue(name, out var cached))
+                return cached;
+            foreach (var asm in AllowedTypeAssemblies())
+            {
+                var t = asm.GetType(name, false);
+                if (IsAllowedEnumType(t))
+                {
+                    buildEnumCache[name] = t;
+                    return t;
+                }
+            }
+            throw new InvalidDataException("Disallowed enum type: " + name);
+        }
+
+        static long UnboxEnum(object value)
+        {
+            var code = Type.GetTypeCode(Enum.GetUnderlyingType(value.GetType()));
+            return code == TypeCode.UInt64 ? unchecked((long)Convert.ToUInt64(value)) : Convert.ToInt64(value);
+        }
+
+        static object BoxEnum(Type enumType, long raw)
+        {
+            switch (Type.GetTypeCode(Enum.GetUnderlyingType(enumType)))
+            {
+            case TypeCode.SByte:
+                return Enum.ToObject(enumType, unchecked((sbyte)raw));
+            case TypeCode.Byte:
+                return Enum.ToObject(enumType, unchecked((byte)raw));
+            case TypeCode.Int16:
+                return Enum.ToObject(enumType, unchecked((short)raw));
+            case TypeCode.UInt16:
+                return Enum.ToObject(enumType, unchecked((ushort)raw));
+            case TypeCode.Int32:
+                return Enum.ToObject(enumType, unchecked((int)raw));
+            case TypeCode.UInt32:
+                return Enum.ToObject(enumType, unchecked((uint)raw));
+            case TypeCode.Int64:
+                return Enum.ToObject(enumType, raw);
+            case TypeCode.UInt64:
+                return Enum.ToObject(enumType, unchecked((ulong)raw));
+            default:
+                throw new InvalidDataException("Unsupported enum underlying type");
+            }
+        }
+
+        static void WriteBuildString(BinaryWriter w, string value, int maxChars)
+        {
+            if (value == null)
+                value = "";
+            if (value.Length > maxChars)
+                throw new InvalidDataException("String exceeds length limit");
+            byte[] bytes = Encoding.UTF8.GetBytes(value);
+            w.Write(bytes.Length);
+            if (bytes.Length > 0)
+                w.Write(bytes);
+        }
+
+        static string ReadBuildString(BinaryReader r, int maxChars)
+        {
+            int byteLen = r.ReadInt32();
+            if (byteLen < 0 || byteLen > maxChars * 4 || byteLen > r.BaseStream.Length - r.BaseStream.Position)
+                throw new InvalidDataException("Invalid string length");
+            if (byteLen == 0)
+                return "";
+            byte[] bytes = r.ReadBytes(byteLen);
+            if (bytes.Length != byteLen)
+                throw new InvalidDataException("Truncated string");
+            string s = Encoding.UTF8.GetString(bytes);
+            if (s.Length > maxChars)
+                throw new InvalidDataException("String exceeds character limit");
+            return s;
+        }
+
+        static bool IsSafeFinite(float v) => Math.Abs(v) <= MaxBuildFiniteMagnitude;
+        static bool IsSafeFinite(Vector2 v) => IsSafeFinite(v.x) && IsSafeFinite(v.y);
+        static bool IsSafeFinite(Vector3 v) => IsSafeFinite(v.x) && IsSafeFinite(v.y) && IsSafeFinite(v.z);
+        static bool IsSafeFinite(Vector4 v) =>
+            IsSafeFinite(v.x) && IsSafeFinite(v.y) && IsSafeFinite(v.z) && IsSafeFinite(v.w);
+        static bool IsSafeFinite(Color v) =>
+            IsSafeFinite(v.r) && IsSafeFinite(v.g) && IsSafeFinite(v.b) && IsSafeFinite(v.a);
+        static bool IsSafeFinite(Quaternion v) =>
+            IsSafeFinite(v.x) && IsSafeFinite(v.y) && IsSafeFinite(v.z) && IsSafeFinite(v.w);
+        static bool IsSafeFinite(Bounds v) => IsSafeFinite(v.center) && IsSafeFinite(v.size);
+        static bool IsSafeFinite(Rect v) =>
+            IsSafeFinite(v.x) && IsSafeFinite(v.y) && IsSafeFinite(v.width) && IsSafeFinite(v.height);
+
+        static float ReadBuildFiniteFloat(BinaryReader r) => Number(r, MaxBuildFiniteMagnitude);
+
+        static float ReadBuildScalarFloat(BinaryReader r)
+        {
+            float v = r.ReadSingle();
+            if (float.IsNaN(v))
+                throw new InvalidDataException("NaN float");
+            return v;
+        }
+
+        static double ReadBuildScalarDouble(BinaryReader r)
+        {
+            double v = r.ReadDouble();
+            if (double.IsNaN(v))
+                throw new InvalidDataException("NaN double");
+            return v;
+        }
+
+        static BuildValueTag ClassifyScalarType(Type t)
+        {
+            if (t == null)
+                return BuildValueTag.Null;
+            if (t == typeof(bool))
+                return BuildValueTag.Bool;
+            if (t == typeof(byte))
+                return BuildValueTag.Byte;
+            if (t == typeof(sbyte))
+                return BuildValueTag.SByte;
+            if (t == typeof(short))
+                return BuildValueTag.Int16;
+            if (t == typeof(ushort))
+                return BuildValueTag.UInt16;
+            if (t == typeof(int))
+                return BuildValueTag.Int32;
+            if (t == typeof(uint))
+                return BuildValueTag.UInt32;
+            if (t == typeof(long))
+                return BuildValueTag.Int64;
+            if (t == typeof(ulong))
+                return BuildValueTag.UInt64;
+            if (t == typeof(float))
+                return BuildValueTag.Single;
+            if (t == typeof(double))
+                return BuildValueTag.Double;
+            if (t == typeof(string))
+                return BuildValueTag.String;
+            if (t == typeof(Guid))
+                return BuildValueTag.Guid;
+            if (t == typeof(Vector2))
+                return BuildValueTag.Vector2;
+            if (t == typeof(Vector3))
+                return BuildValueTag.Vector3;
+            if (t == typeof(Vector4))
+                return BuildValueTag.Vector4;
+            if (t == typeof(Color))
+                return BuildValueTag.Color;
+            if (t == typeof(Color32))
+                return BuildValueTag.Color32;
+            if (t == typeof(Quaternion))
+                return BuildValueTag.Quaternion;
+            if (t == typeof(LayerMask))
+                return BuildValueTag.LayerMask;
+            if (t == typeof(OptionalInt))
+                return BuildValueTag.OptionalInt;
+            if (t == typeof(OptionalFloat))
+                return BuildValueTag.OptionalFloat;
+            if (t == typeof(Vector2Int))
+                return BuildValueTag.Vector2Int;
+            if (t == typeof(Vector3Int))
+                return BuildValueTag.Vector3Int;
+            if (t == typeof(Bounds))
+                return BuildValueTag.Bounds;
+            if (t == typeof(Rect))
+                return BuildValueTag.Rect;
+            if (IsAllowedEnumType(t))
+                return BuildValueTag.Enum;
+            return BuildValueTag.Null;
+        }
+
+        static bool CanWriteScalar(object value, BuildValueTag tag)
+        {
+            switch (tag)
+            {
+            case BuildValueTag.Bool:
+            case BuildValueTag.Byte:
+            case BuildValueTag.SByte:
+            case BuildValueTag.Int16:
+            case BuildValueTag.UInt16:
+            case BuildValueTag.Int32:
+            case BuildValueTag.UInt32:
+            case BuildValueTag.Int64:
+            case BuildValueTag.UInt64:
+            case BuildValueTag.Guid:
+            case BuildValueTag.Color32:
+            case BuildValueTag.LayerMask:
+            case BuildValueTag.OptionalInt:
+            case BuildValueTag.Vector2Int:
+            case BuildValueTag.Vector3Int:
+            case BuildValueTag.Enum:
+                return value != null;
+            case BuildValueTag.Single:
+                return value is float f && !float.IsNaN(f);
+            case BuildValueTag.Double:
+                return value is double d && !double.IsNaN(d);
+            case BuildValueTag.String:
+                return value == null || (value is string s && s.Length <= MaxBuildStringLength);
+            case BuildValueTag.Vector2:
+                return value is Vector2 v2 && IsSafeFinite(v2);
+            case BuildValueTag.Vector3:
+                return value is Vector3 v3 && IsSafeFinite(v3);
+            case BuildValueTag.Vector4:
+                return value is Vector4 v4 && IsSafeFinite(v4);
+            case BuildValueTag.Color:
+                return value is Color c && IsSafeFinite(c);
+            case BuildValueTag.Quaternion:
+                return value is Quaternion q && IsSafeFinite(q);
+            case BuildValueTag.OptionalFloat:
+                return value is OptionalFloat of && !float.IsNaN(of.Value);
+            case BuildValueTag.Bounds:
+                return value is Bounds b && IsSafeFinite(b);
+            case BuildValueTag.Rect:
+                return value is Rect rect && IsSafeFinite(rect);
+            default:
+                return false;
+            }
+        }
+
+        static bool CanWriteValue(object value)
+        {
+            if (value == null)
+                return true;
+            var t = value.GetType();
+            if (t.IsArray)
+            {
+                var arr = (Array)value;
+                if (arr.Rank != 1 || arr.Length > MaxBuildArrayLength)
+                    return false;
+                var elemTag = ClassifyScalarType(t.GetElementType());
+                if (elemTag == BuildValueTag.Null)
+                    return false;
+                for (int i = 0; i < arr.Length; i++)
+                    if (!CanWriteScalar(arr.GetValue(i), elemTag))
+                        return false;
+                return true;
+            }
+            var tag = ClassifyScalarType(t);
+            return tag != BuildValueTag.Null && CanWriteScalar(value, tag);
+        }
+
+        static void WriteScalarBody(BinaryWriter w, object value, BuildValueTag tag)
+        {
+            switch (tag)
+            {
+            case BuildValueTag.Bool:
+                w.Write((bool)value);
+                break;
+            case BuildValueTag.Byte:
+                w.Write((byte)value);
+                break;
+            case BuildValueTag.SByte:
+                w.Write((sbyte)value);
+                break;
+            case BuildValueTag.Int16:
+                w.Write((short)value);
+                break;
+            case BuildValueTag.UInt16:
+                w.Write((ushort)value);
+                break;
+            case BuildValueTag.Int32:
+                w.Write((int)value);
+                break;
+            case BuildValueTag.UInt32:
+                w.Write((uint)value);
+                break;
+            case BuildValueTag.Int64:
+                w.Write((long)value);
+                break;
+            case BuildValueTag.UInt64:
+                w.Write((ulong)value);
+                break;
+            case BuildValueTag.Single:
+                w.Write((float)value);
+                break;
+            case BuildValueTag.Double:
+                w.Write((double)value);
+                break;
+            case BuildValueTag.String:
+                if (value == null)
+                {
+                    w.Write(false);
+                }
+                else
+                {
+                    w.Write(true);
+                    WriteBuildString(w, (string)value, MaxBuildStringLength);
+                }
+                break;
+            case BuildValueTag.Guid:
+                w.Write(((Guid)value).ToByteArray());
+                break;
+            case BuildValueTag.Vector2:
+            {
+                var v = (Vector2)value;
+                w.Write(v.x);
+                w.Write(v.y);
+                break;
+            }
+            case BuildValueTag.Vector3:
+            {
+                var v = (Vector3)value;
+                w.Write(v.x);
+                w.Write(v.y);
+                w.Write(v.z);
+                break;
+            }
+            case BuildValueTag.Vector4:
+            {
+                var v = (Vector4)value;
+                w.Write(v.x);
+                w.Write(v.y);
+                w.Write(v.z);
+                w.Write(v.w);
+                break;
+            }
+            case BuildValueTag.Color:
+            {
+                var c = (Color)value;
+                w.Write(c.r);
+                w.Write(c.g);
+                w.Write(c.b);
+                w.Write(c.a);
+                break;
+            }
+            case BuildValueTag.Color32:
+            {
+                var c = (Color32)value;
+                w.Write(c.r);
+                w.Write(c.g);
+                w.Write(c.b);
+                w.Write(c.a);
+                break;
+            }
+            case BuildValueTag.Quaternion:
+            {
+                var q = (Quaternion)value;
+                w.Write(q.x);
+                w.Write(q.y);
+                w.Write(q.z);
+                w.Write(q.w);
+                break;
+            }
+            case BuildValueTag.Enum:
+                w.Write(UnboxEnum(value));
+                break;
+            case BuildValueTag.LayerMask:
+                w.Write(((LayerMask)value).value);
+                break;
+            case BuildValueTag.OptionalInt:
+            {
+                var oi = (OptionalInt)value;
+                w.Write(oi.Active);
+                w.Write(oi.Value);
+                break;
+            }
+            case BuildValueTag.OptionalFloat:
+            {
+                var of = (OptionalFloat)value;
+                w.Write(of.Active);
+                w.Write(of.Value);
+                break;
+            }
+            case BuildValueTag.Vector2Int:
+            {
+                var v = (Vector2Int)value;
+                w.Write(v.x);
+                w.Write(v.y);
+                break;
+            }
+            case BuildValueTag.Vector3Int:
+            {
+                var v = (Vector3Int)value;
+                w.Write(v.x);
+                w.Write(v.y);
+                w.Write(v.z);
+                break;
+            }
+            case BuildValueTag.Bounds:
+            {
+                var b = (Bounds)value;
+                var c = b.center;
+                var s = b.size;
+                w.Write(c.x);
+                w.Write(c.y);
+                w.Write(c.z);
+                w.Write(s.x);
+                w.Write(s.y);
+                w.Write(s.z);
+                break;
+            }
+            case BuildValueTag.Rect:
+            {
+                var rect = (Rect)value;
+                w.Write(rect.x);
+                w.Write(rect.y);
+                w.Write(rect.width);
+                w.Write(rect.height);
+                break;
+            }
+            default:
+                throw new InvalidDataException("Unsupported value tag");
+            }
+        }
+
+        static object ReadScalarBody(BinaryReader r, BuildValueTag tag, Type enumType = null)
+        {
+            switch (tag)
+            {
+            case BuildValueTag.Bool:
+                return r.ReadBoolean();
+            case BuildValueTag.Byte:
+                return r.ReadByte();
+            case BuildValueTag.SByte:
+                return r.ReadSByte();
+            case BuildValueTag.Int16:
+                return r.ReadInt16();
+            case BuildValueTag.UInt16:
+                return r.ReadUInt16();
+            case BuildValueTag.Int32:
+                return r.ReadInt32();
+            case BuildValueTag.UInt32:
+                return r.ReadUInt32();
+            case BuildValueTag.Int64:
+                return r.ReadInt64();
+            case BuildValueTag.UInt64:
+                return r.ReadUInt64();
+            case BuildValueTag.Single:
+                return ReadBuildScalarFloat(r);
+            case BuildValueTag.Double:
+                return ReadBuildScalarDouble(r);
+            case BuildValueTag.String:
+                return r.ReadBoolean() ? ReadBuildString(r, MaxBuildStringLength) : null;
+            case BuildValueTag.Guid:
+            {
+                byte[] b = r.ReadBytes(16);
+                if (b.Length != 16)
+                    throw new InvalidDataException("Truncated guid");
+                return new Guid(b);
+            }
+            case BuildValueTag.Vector2:
+                return new Vector2(ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r));
+            case BuildValueTag.Vector3:
+                return new Vector3(ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r));
+            case BuildValueTag.Vector4:
+                return new Vector4(ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r),
+                                   ReadBuildFiniteFloat(r));
+            case BuildValueTag.Color:
+                return new Color(ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r),
+                                 ReadBuildFiniteFloat(r));
+            case BuildValueTag.Color32:
+                return new Color32(r.ReadByte(), r.ReadByte(), r.ReadByte(), r.ReadByte());
+            case BuildValueTag.Quaternion:
+                return new Quaternion(ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r),
+                                      ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r));
+            case BuildValueTag.Enum:
+                return BoxEnum(enumType, r.ReadInt64());
+            case BuildValueTag.LayerMask:
+                return new LayerMask { value = r.ReadInt32() };
+            case BuildValueTag.OptionalInt:
+                return new OptionalInt { Active = r.ReadBoolean(), Value = r.ReadInt32() };
+            case BuildValueTag.OptionalFloat:
+                return new OptionalFloat { Active = r.ReadBoolean(), Value = ReadBuildScalarFloat(r) };
+            case BuildValueTag.Vector2Int:
+                return new Vector2Int(r.ReadInt32(), r.ReadInt32());
+            case BuildValueTag.Vector3Int:
+                return new Vector3Int(r.ReadInt32(), r.ReadInt32(), r.ReadInt32());
+            case BuildValueTag.Bounds:
+                return new Bounds(
+                    new Vector3(ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r)),
+                    new Vector3(ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r)));
+            case BuildValueTag.Rect:
+                return new Rect(ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r),
+                                ReadBuildFiniteFloat(r));
+            default:
+                throw new InvalidDataException("Unsupported value tag");
+            }
+        }
+
+        static Type ElementTypeForTag(BuildValueTag tag)
+        {
+            switch (tag)
+            {
+            case BuildValueTag.Bool:
+                return typeof(bool);
+            case BuildValueTag.Byte:
+                return typeof(byte);
+            case BuildValueTag.SByte:
+                return typeof(sbyte);
+            case BuildValueTag.Int16:
+                return typeof(short);
+            case BuildValueTag.UInt16:
+                return typeof(ushort);
+            case BuildValueTag.Int32:
+                return typeof(int);
+            case BuildValueTag.UInt32:
+                return typeof(uint);
+            case BuildValueTag.Int64:
+                return typeof(long);
+            case BuildValueTag.UInt64:
+                return typeof(ulong);
+            case BuildValueTag.Single:
+                return typeof(float);
+            case BuildValueTag.Double:
+                return typeof(double);
+            case BuildValueTag.String:
+                return typeof(string);
+            case BuildValueTag.Guid:
+                return typeof(Guid);
+            case BuildValueTag.Vector2:
+                return typeof(Vector2);
+            case BuildValueTag.Vector3:
+                return typeof(Vector3);
+            case BuildValueTag.Vector4:
+                return typeof(Vector4);
+            case BuildValueTag.Color:
+                return typeof(Color);
+            case BuildValueTag.Color32:
+                return typeof(Color32);
+            case BuildValueTag.Quaternion:
+                return typeof(Quaternion);
+            case BuildValueTag.LayerMask:
+                return typeof(LayerMask);
+            case BuildValueTag.OptionalInt:
+                return typeof(OptionalInt);
+            case BuildValueTag.OptionalFloat:
+                return typeof(OptionalFloat);
+            case BuildValueTag.Vector2Int:
+                return typeof(Vector2Int);
+            case BuildValueTag.Vector3Int:
+                return typeof(Vector3Int);
+            case BuildValueTag.Bounds:
+                return typeof(Bounds);
+            case BuildValueTag.Rect:
+                return typeof(Rect);
+            default:
+                throw new InvalidDataException("Unsupported array element tag");
+            }
+        }
+
+        static void WriteBuildValue(BinaryWriter w, object value)
+        {
+            if (value == null)
+            {
+                w.Write((byte)BuildValueTag.Null);
+                return;
+            }
+            var t = value.GetType();
+            if (t.IsArray)
+            {
+                var arr = (Array)value;
+                var elemType = t.GetElementType();
+                var elemTag = ClassifyScalarType(elemType);
+                w.Write((byte)BuildValueTag.Array);
+                w.Write((byte)elemTag);
+                if (elemTag == BuildValueTag.Enum)
+                    WriteBuildString(w, elemType.FullName, MaxBuildNameLength);
+                w.Write(arr.Length);
+                for (int i = 0; i < arr.Length; i++)
+                    WriteScalarBody(w, arr.GetValue(i), elemTag);
+                return;
+            }
+            var tag = ClassifyScalarType(t);
+            w.Write((byte)tag);
+            if (tag == BuildValueTag.Enum)
+                WriteBuildString(w, t.FullName, MaxBuildNameLength);
+            WriteScalarBody(w, value, tag);
+        }
+
+        static object ReadBuildValue(BinaryReader r)
+        {
+            var tag = (BuildValueTag)r.ReadByte();
+            if (tag == BuildValueTag.Null)
+                return null;
+            if (tag == BuildValueTag.Array)
+            {
+                var elemTag = (BuildValueTag)r.ReadByte();
+                if (elemTag == BuildValueTag.Null || elemTag == BuildValueTag.Array)
+                    throw new InvalidDataException("Invalid array element tag");
+                Type elemType = elemTag == BuildValueTag.Enum
+                                    ? ResolveEnumType(ReadBuildString(r, MaxBuildNameLength))
+                                    : ElementTypeForTag(elemTag);
+                int len = r.ReadInt32();
+                if (len < 0 || len > MaxBuildArrayLength)
+                    throw new InvalidDataException("Array length out of bounds");
+                var arr = Array.CreateInstance(elemType, len);
+                for (int i = 0; i < len; i++)
+                    arr.SetValue(ReadScalarBody(r, elemTag, elemType), i);
+                return arr;
+            }
+            Type enumType =
+                tag == BuildValueTag.Enum ? ResolveEnumType(ReadBuildString(r, MaxBuildNameLength)) : null;
+            return ReadScalarBody(r, tag, enumType);
+        }
+
+        static void WriteTransform(BinaryWriter w, TransformPrototype t)
+        {
+            Point(w, t.RelativePosition);
+            w.Write(t.RelativeRotation);
+            w.Write(t.LocalScale.x);
+            w.Write(t.LocalScale.y);
+            w.Write(t.LocalScale.z);
+        }
+
+        static TransformPrototype ReadTransform(BinaryReader r)
+        {
+            var pos = Point(r);
+            float rot = Number(r);
+            float sx = Number(r, 100), sy = Number(r, 100), sz = Number(r, 100);
+            return new TransformPrototype(pos, rot, new Vector3(sx, sy, sz));
+        }
+
+        static void WriteValueMap(BinaryWriter w, Dictionary<string, object> map, ref int skippedFields)
+        {
+            if (map == null || map.Count == 0)
+            {
+                w.Write(0);
+                return;
+            }
+            var entries = new List<KeyValuePair<string, object>>(map.Count);
+            foreach (var pair in map)
+            {
+                if (entries.Count >= MaxBuildMembersPerComponent || string.IsNullOrEmpty(pair.Key) ||
+                    pair.Key.Length > MaxBuildNameLength || !CanWriteValue(pair.Value))
+                {
+                    skippedFields++;
+                    continue;
+                }
+                entries.Add(pair);
+            }
+            w.Write(entries.Count);
+            foreach (var pair in entries)
+            {
+                WriteBuildString(w, pair.Key, MaxBuildNameLength);
+                WriteBuildValue(w, pair.Value);
+            }
+        }
+
+        static Dictionary<string, object> ReadValueMap(BinaryReader r)
+        {
+            int count = r.ReadInt32();
+            if (count < 0 || count > MaxBuildMembersPerComponent)
+                throw new InvalidDataException("Member count out of bounds");
+            var map = new Dictionary<string, object>(count);
+            for (int i = 0; i < count; i++)
+            {
+                string key = ReadBuildString(r, MaxBuildNameLength);
+                if (key.Length == 0 || map.ContainsKey(key))
+                    throw new InvalidDataException("Invalid or duplicate member key");
+                map.Add(key, ReadBuildValue(r));
+            }
+            return map;
+        }
+
+        static void WriteReferenceMap(
+            BinaryWriter w, Dictionary<string, MonoBehaviourPrototype.ComponentReferenceLink> map,
+            ref int skippedFields)
+        {
+            if (map == null || map.Count == 0)
+            {
+                w.Write(0);
+                return;
+            }
+            var entries =
+                new List<KeyValuePair<string, MonoBehaviourPrototype.ComponentReferenceLink>>(map.Count);
+            foreach (var pair in map)
+            {
+                var link = pair.Value;
+                if (entries.Count >= MaxBuildMembersPerComponent || string.IsNullOrEmpty(pair.Key) ||
+                    pair.Key.Length > MaxBuildNameLength ||
+                    (link.ComponentType != null && !IsAllowedRefComponentType(link.ComponentType)))
+                {
+                    skippedFields++;
+                    continue;
+                }
+                entries.Add(pair);
+            }
+            w.Write(entries.Count);
+            foreach (var pair in entries)
+            {
+                WriteBuildString(w, pair.Key, MaxBuildNameLength);
+                w.Write(pair.Value.UniqueIdentity.ToByteArray());
+                WriteBuildString(w, pair.Value.ComponentType != null ? pair.Value.ComponentType.FullName : "",
+                                 MaxBuildNameLength);
+            }
+        }
+
+        static Dictionary<string, MonoBehaviourPrototype.ComponentReferenceLink> ReadReferenceMap(
+            BinaryReader r)
+        {
+            int count = r.ReadInt32();
+            if (count < 0 || count > MaxBuildMembersPerComponent)
+                throw new InvalidDataException("Reference count out of bounds");
+            var map = new Dictionary<string, MonoBehaviourPrototype.ComponentReferenceLink>(count);
+            for (int i = 0; i < count; i++)
+            {
+                string key = ReadBuildString(r, MaxBuildNameLength);
+                if (key.Length == 0 || map.ContainsKey(key))
+                    throw new InvalidDataException("Invalid or duplicate reference key");
+                byte[] guidBytes = r.ReadBytes(16);
+                if (guidBytes.Length != 16)
+                    throw new InvalidDataException("Truncated reference guid");
+                string compTypeName = ReadBuildString(r, MaxBuildNameLength);
+                Type compType = ResolveRefComponentType(compTypeName);
+                map.Add(key, new MonoBehaviourPrototype.ComponentReferenceLink(new Guid(guidBytes), compType));
+            }
+            return map;
+        }
+
+        static void WriteComponents(BinaryWriter w, MonoBehaviourPrototype[] list, ref int totalComponents,
+                                    ref int skippedComponents, ref int skippedFields)
+        {
+            if (list == null || list.Length == 0)
+            {
+                w.Write(0);
+                return;
+            }
+            var valid = new List<MonoBehaviourPrototype>(list.Length);
+            foreach (var proto in list)
+            {
+                if (proto == null)
+                    continue;
+                if (!IsAllowedMonoBehaviourType(proto.Type) || valid.Count >= MaxBuildComponentsPerNode ||
+                    totalComponents >= MaxBuildTotalComponents)
+                {
+                    skippedComponents++;
+                    continue;
+                }
+                valid.Add(proto);
+                totalComponents++;
+            }
+            w.Write(valid.Count);
+            foreach (var proto in valid)
+            {
+                WriteBuildString(w, proto.Type.FullName, MaxBuildNameLength);
+                w.Write(proto.Enabled);
+                WriteValueMap(w, proto.storedFields, ref skippedFields);
+                WriteValueMap(w, proto.storedProperties, ref skippedFields);
+                WriteReferenceMap(w, proto.storedReferenceFields, ref skippedFields);
+            }
+        }
+
+        static MonoBehaviourPrototype[] ReadComponents(BinaryReader r, ref int totalComponents,
+                                                       ref int wireCount)
+        {
+            int count = r.ReadInt32();
+            if (count < 0 || count > MaxBuildComponentsPerNode ||
+                totalComponents + count > MaxBuildTotalComponents)
+                throw new InvalidDataException("Component count out of bounds");
+            totalComponents += count;
+            if (count == 0)
+                return Array.Empty<MonoBehaviourPrototype>();
+            var list = new MonoBehaviourPrototype[count];
+            for (int i = 0; i < count; i++)
+            {
+                Type t = ResolveMonoBehaviourType(ReadBuildString(r, MaxBuildNameLength));
+                if (typeof(WireBehaviour).IsAssignableFrom(t))
+                    wireCount++;
+                bool enabled = r.ReadBoolean();
+                var fields = ReadValueMap(r);
+                var props = ReadValueMap(r);
+                var refs = ReadReferenceMap(r);
+                list[i] = new MonoBehaviourPrototype { Type = t, Enabled = enabled, storedFields = fields,
+                                                       storedProperties = props,
+                                                       storedReferenceFields = refs };
+            }
+            return list;
+        }
+
+        static byte[] SerializeObjectStates(ObjectState[] states)
+        {
+            int totalChildren = 0, totalComponents = 0, skippedComponents = 0, skippedFields = 0;
+            byte[] body;
+            using (var ms = new MemoryStream()) using (var w = new BinaryWriter(ms))
+            {
+                w.Write(states.Length);
+                foreach (var state in states)
+                {
+                    if (state == null || string.IsNullOrEmpty(state.SpawnableAssetName) ||
+                        state.SpawnableAssetName.Length > 160)
+                        throw new InvalidDataException("Invalid object state asset name");
+                    WriteBuildString(w, state.SpawnableAssetName, 160);
+                    WriteTransform(w, state.Root);
+                    var children = state.Children;
+                    int childCount = children != null ? children.Count : 0;
+                    if (childCount > MaxBuildChildrenPerRoot ||
+                        totalChildren + childCount > MaxBuildTotalChildren)
+                        throw new InvalidDataException("Too many child transforms");
+                    totalChildren += childCount;
+                    w.Write(childCount);
+                    if (children != null)
+                        foreach (var pair in children)
+                        {
+                            WriteBuildString(w, pair.Key, MaxBuildNameLength);
+                            WriteTransform(w, pair.Value);
+                        }
+                    WriteComponents(w, state.RootComponentData, ref totalComponents, ref skippedComponents,
+                                    ref skippedFields);
+                    var childData = state.ChildComponentData;
+                    int childDataCount = childData != null ? childData.Count : 0;
+                    if (childDataCount > MaxBuildChildrenPerRoot)
+                        throw new InvalidDataException("Too many child component entries");
+                    w.Write(childDataCount);
+                    if (childData != null)
+                        foreach (var pair in childData)
+                        {
+                            WriteBuildString(w, pair.Key, MaxBuildNameLength);
+                            WriteComponents(w, pair.Value, ref totalComponents, ref skippedComponents,
+                                            ref skippedFields);
+                        }
+                }
+                body = ms.ToArray();
+            }
+            using (var outMs = new MemoryStream())
+            {
+                using (var deflate = new DeflateStream(outMs, CompressionLevel.Optimal, true))
+                using (var header = new BinaryWriter(deflate, Encoding.UTF8, true))
+                {
+                    header.Write(BuildFormatVersion);
+                    header.Write(skippedComponents);
+                    header.Write(skippedFields);
+                    header.Write(body);
+                }
+                return outMs.ToArray();
+            }
+        }
+
+        static byte[] DecompressBuild(byte[] compressed)
+        {
+            using (var input = new MemoryStream(compressed, false))
+            using (var deflate = new DeflateStream(input, CompressionMode.Decompress, false))
+            using (var output = new MemoryStream())
+            {
+                var buffer = new byte[8192];
+                int total = 0, read;
+                while ((read = deflate.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    total += read;
+                    if (total > MaxBuildDecompressedBytes)
+                        throw new InvalidDataException("Build exceeds decompressed size limit");
+                    output.Write(buffer, 0, read);
+                }
+                return output.ToArray();
+            }
+        }
+
+        static ObjectState[] ReadObjectStates(BinaryReader r, int expectedRoots, out int skippedComponents,
+                                              out int skippedFields, out int wireCount)
+        {
+            byte version = r.ReadByte();
+            if (version != BuildFormatVersion)
+                throw new InvalidDataException("Unsupported build format version");
+            skippedComponents = r.ReadInt32();
+            skippedFields = r.ReadInt32();
+            if (skippedComponents < 0 || skippedFields < 0)
+                throw new InvalidDataException("Invalid skip counts");
+            int roots = r.ReadInt32();
+            if (roots != expectedRoots || roots < 1 || roots > MaxBuildRoots)
+                throw new InvalidDataException("Root count mismatch");
+            var states = new ObjectState[roots];
+            int totalChildren = 0, totalComponents = 0;
+            wireCount = 0;
+            for (int i = 0; i < roots; i++)
+            {
+                string assetName = ReadBuildString(r, 160);
+                if (assetName.Length == 0)
+                    throw new InvalidDataException("Empty asset name");
+                var rootPose = ReadTransform(r);
+                int childCount = r.ReadInt32();
+                if (childCount < 0 || childCount > MaxBuildChildrenPerRoot ||
+                    totalChildren + childCount > MaxBuildTotalChildren)
+                    throw new InvalidDataException("Child transform count out of bounds");
+                totalChildren += childCount;
+                var children = new Dictionary<string, TransformPrototype>(childCount);
+                for (int c = 0; c < childCount; c++)
+                {
+                    string key = ReadBuildString(r, MaxBuildNameLength);
+                    if (key.Length == 0 || children.ContainsKey(key))
+                        throw new InvalidDataException("Invalid or duplicate child transform key");
+                    children.Add(key, ReadTransform(r));
+                }
+                var rootComponents = ReadComponents(r, ref totalComponents, ref wireCount);
+                int childDataCount = r.ReadInt32();
+                if (childDataCount < 0 || childDataCount > MaxBuildChildrenPerRoot)
+                    throw new InvalidDataException("Child component entry count out of bounds");
+                var childData = new Dictionary<string, MonoBehaviourPrototype[]>(childDataCount);
+                for (int c = 0; c < childDataCount; c++)
+                {
+                    string key = ReadBuildString(r, MaxBuildNameLength);
+                    if (key.Length == 0 || childData.ContainsKey(key))
+                        throw new InvalidDataException("Invalid or duplicate child component key");
+                    childData.Add(key, ReadComponents(r, ref totalComponents, ref wireCount));
+                }
+                states[i] = new ObjectState(assetName, rootPose, children) { RootComponentData =
+                                                                                 rootComponents,
+                                                                             ChildComponentData = childData };
+            }
+            return states;
+        }
+
         static string FileId(ContraptionMetaData meta)
         {
             if (meta == null || !File.Exists(meta.PathToDataFile))
@@ -34,136 +1044,27 @@ namespace PlayLink
             using (var file = File.OpenRead(meta.PathToDataFile)) using (
                 var hash = SHA256.Create()) return Convert.ToBase64String(hash.ComputeHash(file));
         }
-        static T Stored<T>(MonoBehaviourPrototype m, string key, T fallback)
-        {
-            if (m != null && m.storedFields != null && m.storedFields.TryGetValue(key, out var v) &&
-                v is T value)
-                return value;
-            return fallback;
-        }
-        static int ConnectionType(MonoBehaviourPrototype c)
-        {
-            var t = c.Type;
-            if (t == typeof(CableBehaviour))
-                return 0;
-            if (t == typeof(RigidWireBehaviour))
-                return 1;
-            if (t == typeof(FixedCableBehaviour))
-                return 2;
-            if (t == typeof(UseWireBehaviour))
-            {
-                var color = Stored(c, "Color", Color.green);
-                return color.b > color.g && color.b > color.r   ? 6
-                       : color.r > color.g && color.r > color.b ? 7
-                                                                : 3;
-            }
-            if (t == typeof(EnergyWireBehaviour))
-                return 4;
-            if (t == typeof(SpringCableBehaviour))
-                return 5;
-            if (t == typeof(BloodWireBehaviour))
-                return 8;
-            if (t == typeof(CopperWireBehaviour))
-                return 9;
-            return -1;
-        }
+
         static void WriteBuild(BinaryWriter w, Contraption build, Vector2 point, bool flipped)
         {
-            var parts = new List<Part>();
-            var joints = new List<Connection>();
-            var identities = new Dictionary<Guid, int>();
-            int skipped = 0;
             if (build?.ObjectStates == null || build.ObjectStates.Length < 1 ||
-                build.ObjectStates.Length > 256)
+                build.ObjectStates.Length > MaxBuildRoots)
                 throw new InvalidDataException("Choose a build with 1 to 256 objects");
-            foreach (var state in build.ObjectStates)
-            {
-                int root = parts.Count;
-                parts.Add(new Part { name = state.SpawnableAssetName, pose = state.Root, root = root,
-                                     data = state.RootComponentData });
-                foreach (var pair in state.Children)
-                {
-                    state.ChildComponentData.TryGetValue(pair.Key, out var data);
-                    if (data == null ||
-                        !data.Any(m => m != null &&
-                                       (m.Type == typeof(PhysicalBehaviour) ||
-                                        (m.Type != null && typeof(WireBehaviour).IsAssignableFrom(m.Type)))))
-                        continue;
-                    parts.Add(new Part { name = pair.Key, pose = pair.Value, root = root, data = data });
-                }
-            }
-            if (parts.Count > 2048)
-                throw new InvalidDataException("Too many child parts");
-            for (int i = 0; i < parts.Count; i++)
-                foreach (var m in parts[i].data ?? Array.Empty<MonoBehaviourPrototype>())
-                {
-                    if (m == null)
-                        continue;
-                    if (m.Type == typeof(SerialisableIdentity))
-                    {
-                        var id = Stored(m, "UniqueIdentity", Guid.Empty);
-                        if (id != Guid.Empty)
-                            identities[id] = i;
-                    }
-                    if (m.Type == typeof(FreezeSerialisationHelper))
-                        parts[i].frozen = Stored(m, "IsFrozen", false);
-                }
-            for (int i = 0; i < parts.Count; i++)
-                foreach (var m in parts[i].data ?? Array.Empty<MonoBehaviourPrototype>())
-                {
-                    if (m?.Type == null || !typeof(WireBehaviour).IsAssignableFrom(m.Type))
-                        continue;
-                    int kind = ConnectionType(m), b = -1;
-                    if (kind < 0)
-                    {
-                        skipped++;
-                        continue;
-                    }
-                    if (m.storedReferenceFields != null &&
-                        m.storedReferenceFields.TryGetValue("otherPhysicalBehaviour", out var dest) &&
-                        !identities.TryGetValue(dest.UniqueIdentity, out b))
-                    {
-                        skipped++;
-                        continue;
-                    }
-                    joints.Add(new Connection {
-                        a = i, b = b, kind = kind, from = Stored(m, "currentAnchor", Vector2.zero),
-                        to = Stored(m, kind == 2 ? "localRenderEndpoint" : "currentConnectedAnchor",
-                                    Vector2.zero),
-                        distance = Stored(m, "targetDistance", Stored(m, "currentDistance", 0f)),
-                        strength = Stored(m, "SpringStrength", 2f)
-                    });
-                }
-            if (joints.Count > 512)
-                throw new InvalidDataException("Too many wires");
+            byte[] compressed = SerializeObjectStates(build.ObjectStates);
             var meta = CatalogBehaviour.Main.SelectedContraptionMetaData;
-            w.Write(FileId(meta));
-            w.Write(meta?.Name ?? "");
+            string hash = FileId(meta);
+            string name = meta?.Name ?? "";
+            if (name.Length > 180)
+                name = name.Substring(0, 180);
+            WriteBuildString(w, hash, 64);
+            WriteBuildString(w, name, 180);
             Point(w, point);
             w.Write(flipped);
-            w.Write(parts.Count);
-            foreach (var part in parts)
-            {
-                w.Write(part.root);
-                w.Write(part.name);
-                Point(w, part.pose.RelativePosition);
-                w.Write(part.pose.RelativeRotation);
-                Point(w, part.pose.LocalScale);
-                w.Write(part.frozen);
-            }
-            w.Write(joints.Count);
-            w.Write(skipped);
-            foreach (var j in joints)
-            {
-                w.Write(j.a);
-                w.Write(j.b);
-                w.Write(j.kind);
-                Point(w, j.from);
-                Point(w, j.to);
-                w.Write(j.distance);
-                w.Write(j.strength);
-            }
+            w.Write(build.ObjectStates.Length);
+            w.Write(compressed.Length);
+            w.Write(compressed);
         }
+
         static bool InterceptPaste(Contraption __0, bool __1)
         {
             if (!Main || !Main.Guest)
@@ -176,7 +1077,7 @@ namespace PlayLink
                 {
                     w.Write(Paste);
                     WriteBuild(w, __0, Global.main.MousePosition, __1);
-                    if (stream.Length > 245760)
+                    if (stream.Length > MaxBuildPacketBytes)
                         throw new InvalidDataException("Build exceeds packet limit");
                     Main.link.Send(stream.ToArray());
                 }
@@ -185,10 +1086,11 @@ namespace PlayLink
             {
                 Main.Logger.LogWarning(e);
                 NotificationControllerBehaviour.Show(
-                    "Cannot send this build. Check the object and wire limits.");
+                    "Cannot send this build. Check the object and size limits.");
             }
             return false;
         }
+
         static Contraption MatchingBuild(string hash, string name)
         {
             if (hash.Length != 44 || name.Length > 180)
@@ -205,63 +1107,28 @@ namespace PlayLink
             }
             return null;
         }
+
         void PasteSelected(BinaryReader r)
         {
-            var created = new List<GameObject>();
             try
             {
-                string hash = r.ReadString(), name = r.ReadString();
+                string hash = ReadBuildString(r, 64), name = ReadBuildString(r, 180);
                 var origin = Point(r);
                 bool flip = r.ReadBoolean();
-                int n = r.ReadInt32(), roots = 0;
-                if (n < 1 || n > 2048)
-                    throw new InvalidDataException();
-                var parts = new Part[n];
-                for (int i = 0; i < n; i++)
-                {
-                    int root = r.ReadInt32();
-                    string key = r.ReadString();
-                    if (root < 0 || root > i || (root < i && parts[root].root != root) || key.Length > 256)
-                        throw new InvalidDataException();
-                    var pos = Point(r);
-                    float angle = Number(r);
-                    var scale = Point(r);
-                    if (Mathf.Abs(scale.x) > 100 || Mathf.Abs(scale.y) > 100)
-                        throw new InvalidDataException();
-                    var p = parts[i] = new Part { root = root, name = key, frozen = r.ReadBoolean(),
-                                                  pose = new TransformPrototype(
-                                                      pos, angle, new Vector3(scale.x, scale.y, 1)) };
-                    if (root == i)
-                    {
-                        roots++;
-                        p.asset = Lookup(key);
-                        if (!p.asset)
-                        {
-                            Tell("Build contains an unavailable catalog item");
-                            return;
-                        }
-                    }
-                }
-                int count = r.ReadInt32(), skipped = r.ReadInt32();
-                if (count < 0 || count > 512 || roots > 256 || roots + items.Count > 256 ||
-                    count + wires.Count > 512)
+                int roots = r.ReadInt32();
+                if (roots < 1 || roots > MaxBuildRoots)
+                    throw new InvalidDataException("Invalid root count");
+                int compressedLen = r.ReadInt32();
+                if (compressedLen < 1 || compressedLen > MaxBuildPacketBytes ||
+                    compressedLen > r.BaseStream.Length - r.BaseStream.Position)
+                    throw new InvalidDataException("Invalid build payload length");
+                byte[] compressed = r.ReadBytes(compressedLen);
+                if (compressed.Length != compressedLen)
+                    throw new InvalidDataException("Truncated build payload");
+                if (roots + items.Count > MaxBuildRoots)
                 {
                     Tell("Build exceeds world limits");
                     return;
-                }
-                var connections = new Connection[count];
-                for (int i = 0; i < count; i++)
-                {
-                    int a = r.ReadInt32(), b = r.ReadInt32(), kind = r.ReadInt32();
-                    if (a < 0 || a >= n || b < -1 || b >= n || b == a || kind < 0 || kind >= Tools.Length)
-                        throw new InvalidDataException();
-                    connections[i] = new Connection { a = a,
-                                                      b = b,
-                                                      kind = kind,
-                                                      from = Point(r),
-                                                      to = Point(r),
-                                                      distance = Number(r),
-                                                      strength = Number(r) };
                 }
                 Contraption local = null;
                 try
@@ -273,76 +1140,44 @@ namespace PlayLink
                     Logger.LogWarning(e.Message);
                 }
                 if (local?.ObjectStates != null && local.ObjectStates.Length == roots &&
-                    local.ObjectStates.All(o => Lookup(o.SpawnableAssetName)))
+                    local.ObjectStates.All(o => o != null && Lookup(o.SpawnableAssetName)))
                 {
                     Remember(ObjectStateConverter.Convert(local.ObjectStates, origin, flip));
                     Tell("Placed matching local build");
                     return;
                 }
-                for (int i = 0; i < n; i++)
+                byte[] raw = DecompressBuild(compressed);
+                ObjectState[] states;
+                int skippedComponents, skippedFields, wireCount;
+                using (var ms = new MemoryStream(raw, false)) using (var br = new BinaryReader(ms))
                 {
-                    var p = parts[i];
-                    var pose = p.pose;
-                    if (p.root == i)
-                    {
-                        var relative = pose.RelativePosition;
-                        if (flip)
-                            relative.x *= -1;
-                        var obj = Create(p.asset, origin + relative, false);
-                        created.Add(obj);
-                        p.target = obj.transform;
-                        p.target.rotation =
-                            Quaternion.Euler(0, 0, flip ? -pose.RelativeRotation : pose.RelativeRotation);
-                        p.target.localScale = pose.LocalScale;
-                    }
-                    else
-                    {
-                        var parent = parts[p.root].target;
-                        p.target = parent.Find(p.name);
-                        if (!p.target || !p.target.GetComponent<Rigidbody2D>())
-                        {
-                            p.target = null;
-                            skipped++;
-                            continue;
-                        }
-                        p.target.position = parent.TransformPoint(pose.RelativePosition);
-                        p.target.rotation = parent.rotation * Quaternion.Euler(0, 0, pose.RelativeRotation);
-                        p.target.localScale = pose.LocalScale;
-                    }
-                    if (p.frozen && p.target.GetComponent<Rigidbody2D>() &&
-                        !p.target.GetComponent<FreezeBehaviour>())
-                        p.target.gameObject.AddComponent<FreezeBehaviour>();
+                    states = ReadObjectStates(br, roots, out skippedComponents, out skippedFields,
+                                              out wireCount);
+                    if (ms.Position != ms.Length)
+                        throw new InvalidDataException("Trailing data in build payload");
                 }
-                if (flip)
-                    foreach (var obj in created)
-                    {
-                        var scale = obj.transform.localScale;
-                        scale.x *= -1;
-                        obj.transform.localScale = scale;
-                    }
-                foreach (var j in connections)
+                refresh = 0;
+                CollectWires();
+                if (wireCount > 512 || wireCount + wires.Count > 512)
                 {
-                    var a = parts[j.a];
-                    var b = j.b < 0 ? null : parts[j.b];
-                    var from = a.target ? a.target.GetComponent<Rigidbody2D>() : null;
-                    var to = b != null && b.target ? b.target.GetComponent<Rigidbody2D>() : null;
-                    if (!from || (b != null && !to) || (!to && (j.kind == 3 || j.kind == 4 || j.kind >= 6)))
-                    {
-                        skipped++;
-                        continue;
-                    }
-                    Vector2 end = to ? j.to : (Vector2)parts[a.root].target.TransformPoint(j.to);
-                    Attach(j.kind, from, j.from, to, end, j.distance, j.strength);
+                    Tell("Build exceeds world limits");
+                    return;
                 }
-                Remember(created);
-                Tell("Placed " + roots + " parts in shared mode. Custom settings may differ." +
-                     (skipped > 0 ? " Skipped " + skipped + " connections or children." : ""));
+                foreach (var state in states)
+                {
+                    if (string.IsNullOrEmpty(state.SpawnableAssetName) || !Lookup(state.SpawnableAssetName))
+                    {
+                        Tell("Build contains an unavailable catalog item");
+                        return;
+                    }
+                }
+                Remember(ObjectStateConverter.Convert(states, origin, flip));
+                Tell("Placed " + roots + " parts" +
+                     (skippedComponents > 0 ? " (skipped " + skippedComponents + " unsupported components)"
+                                            : ""));
             }
             catch (Exception e)
             {
-                foreach (var root in created)
-                    if (root)
-                        Erase(root);
                 Logger.LogWarning(e);
                 Tell("Unable to place this build");
             }

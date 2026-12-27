@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Collections.Generic;
 using System.Reflection;
 using UnityEngine;
 using HarmonyLib;
@@ -11,6 +12,8 @@ namespace PlayLink
     {
         const byte Resize = 24, Arrange = 25, WeatherEdit = 26;
         float resizeDue;
+        readonly Dictionary<Rigidbody2D, float> resizingBodies = new Dictionary<Rigidbody2D, float>();
+        static readonly FieldInfo resizeDraggingField = AccessTools.Field(typeof(ResizeHandles), "isDragging");
         static readonly string[] weatherKeys = {
             "Floodlights", "Rain", "Snow", "Fog", "Gravity", "Ambient_temperature", "Lightning_chance"
         };
@@ -90,10 +93,46 @@ namespace PlayLink
             Main.SendTargets(Arrange, __instance.IsOpen ? __instance.Targets.ToArray()
                                                         : SelectionController.Main.SelectedObjects.ToArray());
         }
+        void MarkResizing(PhysicalBehaviour[] targets)
+        {
+            if (targets == null)
+                return;
+            float until = Time.unscaledTime + .35f;
+            for (int i = 0; i < targets.Length; i++)
+            {
+                var p = targets[i];
+                if (p && p.rigidbody)
+                    resizingBodies[p.rigidbody] = until;
+            }
+        }
+        internal bool IsResizingLocally(Rigidbody2D b)
+        {
+            if (!b)
+                return false;
+            if (resizingBodies.TryGetValue(b, out float until))
+            {
+                if (Time.unscaledTime < until)
+                    return true;
+                resizingBodies.Remove(b);
+            }
+            var handles = Global.main ? Global.main.ResizeHandles : null;
+            if (handles && handles.Targets != null && handles.Targets.Length > 0 &&
+                (bool)resizeDraggingField.GetValue(handles))
+            {
+                for (int i = 0; i < handles.Targets.Length; i++)
+                {
+                    var t = handles.Targets[i];
+                    if (t && t.rigidbody == b)
+                        return true;
+                }
+            }
+            return false;
+        }
         static void ResizeSelection(ResizeHandles __instance, bool ___isDragging)
         {
             if (!IsReplica)
                 return;
+            Main.MarkResizing(__instance.Targets);
             if (___isDragging)
             {
                 if (Time.unscaledTime < Main.resizeDue)
@@ -135,6 +174,7 @@ namespace PlayLink
         void ReceiveTargets(byte op, BinaryReader r)
         {
             bool multi = r.ReadBoolean();
+            bool resized = false;
             for (int n = 0; n < 2048 && r.BaseStream.Position < r.BaseStream.Length; n++)
             {
                 int id = r.ReadInt32(), index = r.ReadInt32();
@@ -148,8 +188,12 @@ namespace PlayLink
                         continue;
                     p.transform.localScale = new Vector3(scale.x, scale.y, 1);
                     if (multi)
+                    {
+                        body.position = pos;
                         p.transform.position = new Vector3(pos.x, pos.y, p.transform.position.z);
+                    }
                     p.RecalculateMassBasedOnSize();
+                    resized = true;
                 }
                 else
                 {
@@ -162,6 +206,8 @@ namespace PlayLink
                     serial.SetOrder(layer, order);
                 }
             }
+            if (resized)
+                Physics2D.SyncTransforms();
         }
     }
 }

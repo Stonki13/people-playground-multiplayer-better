@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("2.6.0.0")]
+[assembly:System.Reflection.AssemblyVersion("2.7.0.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "2.6.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "2.7.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -35,17 +35,17 @@ namespace PlayLink
         readonly Dictionary<GameObject, int> ids = new Dictionary<GameObject, int>();
         int serial, held = -1, part;
         Vector2 cursor, offset;
-        float next, allowAction, lastDrag;
+        float next, lastDrag;
         readonly Queue<byte[]> commands = new Queue<byte[]>();
         bool warnedBusy;
-        // Jitter can bring several separate clicks into one Unity frame. Pace them in their original order.
+        // Preserve guest command ordering while draining immediately without artificial throttling.
         void Incoming(byte[] frame)
         {
             byte op = frame[0];
             if (Host && (op == Spawn || op == Activate || op == Connect || op == Paste || op == Cut ||
                          op == Edit || op == Remove))
             {
-                if (commands.Count < 48)
+                if (commands.Count < 64)
                     commands.Enqueue(frame);
                 else if (!warnedBusy)
                 {
@@ -63,21 +63,16 @@ namespace PlayLink
                 warnedBusy = false;
                 return;
             }
-            if (Time.unscaledTime < allowAction)
-                return;
-            var frame = commands.Dequeue();
-            float delay = frame[0] == Paste    ? .8f
-                          : frame[0] == Spawn  ? .12f
-                          : frame[0] == Remove ? .02f
-                                               : .08f;
-            allowAction = Time.unscaledTime + delay;
-            Read(frame);
+            for (int i = 0; i < 16 && commands.Count > 0; i++)
+                Read(commands.Dequeue());
+            if (commands.Count == 0)
+                warnedBusy = false;
         }
         bool started, show = false, remotePaused, blocked, clearingAll;
         string map, status = "Choose a map to play";
         string[] addresses;
         int address;
-        Rect panel = new Rect(-1, 58, 315, 241);
+        Rect panel = new Rect(-1, 58, MenuWidth, 284);
         const byte Spawn = 1, Remove = 2, State = 3, Move = 4, Activate = 6, Repair = 17;
         bool Host => link != null && link.Host;
         bool Guest => link != null && !link.Host;
@@ -99,6 +94,7 @@ namespace PlayLink
             Application.runInBackground = true;
             var patch = new Harmony("playlink.coop");
             PatchWorld(patch);
+            PatchAudio(patch);
             patch.Patch(AccessTools.Method(typeof(CatalogBehaviour), "Spawn",
                                            new[] { typeof(SpawnableAsset), typeof(bool) }),
                         prefix: new HarmonyMethod(typeof(Session), nameof(Intercept)));
@@ -181,10 +177,12 @@ namespace PlayLink
         {
             LeaveWorld();
             repairs = 0;
+            ReleaseDragger();
             ResetPointers();
             dragGroup.Clear();
             gesture = activeGesture = groupGesture = 0;
             ClearExtras();
+            ClearAudio();
             if (Guest)
                 foreach (var x in items.Values)
                     if (x.root)
@@ -198,7 +196,6 @@ namespace PlayLink
             clearingAll = false;
             held = -1;
             serial = 0;
-            allowAction = 0;
             commands.Clear();
             ClearTimeline();
             warnedBusy = false;
@@ -209,6 +206,7 @@ namespace PlayLink
             Steamworks.SteamMatchmaking.OnLobbyInvite -= Offered;
             Steamworks.SteamFriends.OnGameLobbyJoinRequested -= Invited;
             End("Closed");
+            ClearMenuAssets();
         }
         static void Erase(GameObject root)
         {
@@ -335,6 +333,13 @@ namespace PlayLink
             Send(Repair, w => w.Write(id));
             return x;
         }
+        static byte Quantize(float value, float scale)
+        {
+            if (float.IsNaN(value) || value <= 0f)
+                return 0;
+            float scaled = value * scale;
+            return scaled >= 255f ? (byte)255 : (byte)Mathf.RoundToInt(scaled);
+        }
         void Snapshot(BinaryWriter w)
         {
             w.Write(Time.unscaledTime);
@@ -366,12 +371,19 @@ namespace PlayLink
                     w.Write(p ? p.BurnIntensity : 0f);
                     w.Write(p ? p.Temperature : 0f);
                     var limb = x.limbs[i];
+                    var circ = limb ? limb.CirculationBehaviour : null;
                     w.Write(limb ? limb.Health : 0f);
                     w.Write((byte)((p && p.OnFire ? 1 : 0) | (limb && limb.Broken ? 2 : 0) |
                                    (limb && limb.IsDismembered ? 4 : 0) | (p && p.isDisintegrated ? 8 : 0) |
                                    (p && p.GetComponent<FreezeBehaviour>() ? 16 : 0) |
                                    (p && p.IsWeightless ? 32 : 0) |
-                                   (p && p.gameObject.layer == 10 ? 64 : 0)));
+                                   (p && p.gameObject.layer == 10 ? 64 : 0) |
+                                   (circ ? 128 : 0)));
+                    if (circ)
+                    {
+                        w.Write(Quantize(circ.BleedingRate, 25f));
+                        w.Write(Quantize(circ.BloodFlow, 100f));
+                    }
                 }
             }
         }
@@ -407,7 +419,12 @@ namespace PlayLink
                         Number(r);
                         Number(r, 1e12f);
                         Number(r, float.MaxValue);
-                        r.ReadByte();
+                        byte skipFlags = r.ReadByte();
+                        if ((skipFlags & 128) != 0)
+                        {
+                            r.ReadByte();
+                            r.ReadByte();
+                        }
                     }
                     continue;
                 }
@@ -437,6 +454,13 @@ namespace PlayLink
                     float burn = Number(r), intensity = Number(r), temp = Number(r, 1e12f);
                     float health = Number(r, float.MaxValue);
                     byte flags = r.ReadByte();
+                    bool hasCirc = (flags & 128) != 0;
+                    byte bleedByte = 0, flowByte = 0;
+                    if (hasCirc)
+                    {
+                        bleedByte = r.ReadByte();
+                        flowByte = r.ReadByte();
+                    }
                     var pose = new Vector3(p.x, p.y, angle);
                     poses[i] = pose;
                     if (!b)
@@ -444,7 +468,8 @@ namespace PlayLink
                         x.repair = true;
                         continue;
                     }
-                    b.transform.localScale = new Vector3(sx, sy, b.transform.localScale.z);
+                    if (!IsResizingLocally(b))
+                        b.transform.localScale = new Vector3(sx, sy, b.transform.localScale.z);
                     if (x.first)
                     {
                         b.position = p;
@@ -488,6 +513,15 @@ namespace PlayLink
                         limb.Health = health;
                         limb.Broken = (flags & 2) != 0;
                         limb.IsDismembered = (flags & 4) != 0;
+                        if (hasCirc && limb.CirculationBehaviour)
+                        {
+                            var circ = limb.CirculationBehaviour;
+                            circ.BleedingRate = bleedByte / 25f;
+                            circ.BloodFlow = flowByte / 100f;
+                            circ.IsDisconnected = limb.IsDismembered || (phys && phys.isDisintegrated);
+                            if (circ.BleedingRate <= 0.01f && circ.BleedingPointCount > 0)
+                                circ.HealBleeding();
+                        }
                     }
                 }
                 x.first = false;
@@ -540,9 +574,14 @@ namespace PlayLink
                         Apply(r);
                         return;
                     }
-                    if (op >= Blast && op <= Bolt)
+                    if (IsEffectOp(op))
                     {
                         ReadEffect(op, r);
+                        return;
+                    }
+                    if (IsAudioOp(op))
+                    {
+                        ReadAudio(op, r);
                         return;
                     }
                     if (op == Notice)
@@ -601,8 +640,8 @@ namespace PlayLink
                         BuildWire(r);
                     else if (op == Paste)
                         PasteSelected(r);
-                    else if (wires.TryGetValue(r.ReadInt32(), out var wire) && wire)
-                        Destroy(wire);
+                    else
+                        CutWire(r.ReadInt32());
                     return;
                 }
                 if (op == Spawn)
@@ -666,7 +705,9 @@ namespace PlayLink
                     return;
                 GroupGrab();
                 grabAngle = target.transform.eulerAngles.z;
-                grabOffset = Vector2.ClampMagnitude((Vector2)target.transform.position - p, 100f);
+                grabOffset = Vector2.ClampMagnitude((Vector2)target.transform.InverseTransformPoint(p), 50f);
+                rotRamp = 1f;
+                controlRot = false;
                 intent = id;
                 intentPart = index;
                 return;
@@ -689,34 +730,7 @@ namespace PlayLink
         void FixedUpdate()
         {
             if (Host && started && Global.main && !Global.main.Paused)
-                MoveHeld(false);
-        }
-        void MoveHeld(bool paused)
-        {
-            if (held < 0 || Time.unscaledTime - lastDrag > .45f || !Body(held, part, out var b) ||
-                b.GetComponentInChildren<Undraggable>())
-                return;
-            float rotation = turnSpeed * (paused ? Time.unscaledDeltaTime : Time.fixedDeltaTime);
-            var delta = Quaternion.Euler(0, 0, b.rotation + rotation - anchorAngle);
-            Vector2 goal = cursor + (Vector2)(delta * offset);
-            if (paused)
-            {
-                // Fast cursor samples can overtake the reliable selection list.
-                if (waitingForGroup && groupGesture != activeGesture)
-                    return;
-                MoveGroup(b, goal, rotation);
-                b.rotation += rotation;
-                b.position = goal;
-                b.transform.SetPositionAndRotation(new Vector3(goal.x, goal.y, b.transform.position.z),
-                                                   Quaternion.Euler(0, 0, b.rotation));
-            }
-            else if (b.bodyType == RigidbodyType2D.Dynamic)
-            {
-                b.velocity = Vector2.ClampMagnitude((goal - b.position) * 16, 55);
-                if (turnSpeed != 0 || rotating)
-                    b.angularVelocity = turnSpeed;
-                rotating = turnSpeed != 0;
-            }
+                FixedDragger();
         }
         void Update()
         {
@@ -729,6 +743,8 @@ namespace PlayLink
                 show = true;
                 SteamStart(invite);
             }
+            panel.width = MenuWidth;
+            panel.height = MenuHeight();
             if (panel.x < 0)
                 panel.x = Mathf.Max(0, (Screen.width - panel.width) * .5f);
             panel.x = Mathf.Clamp(panel.x, 0, Mathf.Max(0, Screen.width - panel.width));
@@ -780,13 +796,15 @@ namespace PlayLink
                     EnterWorld();
                     show = false;
                 }
-                for (int i = 0; i < 80 && link.Receive(out var frame); i++)
+                for (int i = 0; i < 256 && link.Receive(out var frame); i++)
                     Incoming(frame);
                 if (Host)
                 {
                     ProcessActions();
                     if (Global.main.Paused)
                         MoveHeld(true);
+                    else
+                        UpdateDragger();
                 }
                 if (Guest)
                     Controls();
@@ -795,7 +813,7 @@ namespace PlayLink
                 AnimatePointer();
                 if (!Host || Time.frameCount == clearedFrame || Time.unscaledTime < next)
                     return;
-                next = Mathf.Max(next + 1f / 30, Time.unscaledTime);
+                next = Mathf.Max(next + (link.SteamCongested ? 1f / 30 : 1f / 50), Time.unscaledTime);
                 if (Host)
                 {
                     Scan();
@@ -822,22 +840,6 @@ namespace PlayLink
                 WirePreview();
             }
         }
-        void OnGUI()
-        {
-            if (!Global.main)
-                return;
-            if (started)
-                PaintPointers();
-            if (!show)
-            {
-                if (started && mode >= 0 && Guest)
-                    GUI.Box(new Rect(Screen.width * .5f - 128, 12, 256, 25),
-                            Names[mode] + "   /   B   Next    Backspace   Done");
-                return;
-            }
-            panel = GUI.Window(189274, panel, Window,
-                               "PLAYLINK      /      CO-OP                                   F4");
-        }
         volatile string pending, offer;
         void Offered(Steamworks.Friend friend, Steamworks.Data.Lobby lobby)
         {
@@ -845,28 +847,6 @@ namespace PlayLink
         }
         Steamworks.Friend[] friends;
         Vector2 scroll;
-        void Friends()
-        {
-            if (GUI.Button(new Rect(14, 32, 286, 26), "Back to lobby"))
-            {
-                friends = null;
-                return;
-            }
-            scroll = GUI.BeginScrollView(new Rect(12, 65, 292, 135), scroll,
-                                         new Rect(0, 0, 264, Math.Max(128, friends.Length * 29)));
-            if (friends.Length == 0)
-                GUI.Label(new Rect(4, 4, 256, 26), "No Steam friends online");
-            for (int i = 0; i < friends.Length; i++)
-            {
-                if (!GUI.Button(new Rect(0, i * 29, 262, 27), "Invite   /   " + friends[i].Name))
-                    continue;
-                bool ok = link.InviteFriend(friends[i].Id);
-                NotificationControllerBehaviour.Show(ok ? "Steam invite sent" : "Invite failed");
-                friends = null;
-                break;
-            }
-            GUI.EndScrollView();
-        }
         bool lan;
         void Invited(Steamworks.Data.Lobby lobby, Steamworks.SteamId sender)
         {
@@ -896,93 +876,6 @@ namespace PlayLink
             {
                 End(e.Message);
             }
-        }
-        void Window(int n)
-        {
-            if (GUI.Button(new Rect(14, 202, 286, 27), "PlayLink 2.6    /    Manage updates"))
-            {
-                try
-                {
-                    var game = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
-                    var manager = Path.Combine(game, @"Mods\PlayLink\PlayLink-Manager.exe");
-                    if (!File.Exists(manager))
-                        throw new FileNotFoundException();
-                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
-                        manager, "/game=\"" + game + "\"") { UseShellExecute = false });
-                }
-                catch (Exception)
-                {
-                    NotificationControllerBehaviour.Show("Open PlayLink Manager from your downloads.");
-                }
-            }
-            if (friends != null && Host && link.InLobby && !started)
-            {
-                Friends();
-                return;
-            }
-            GUI.Label(new Rect(15, 29, 290, 24),
-                      link == null ? status
-                                   : link.Status + (started ? "   •   " + items.Count + " objects" : ""));
-            if (link == null)
-            {
-                if (GUI.Button(new Rect(14, 161, 286, 30), lan ? "Switch to Steam" : "Switch to LAN"))
-                    lan = !lan;
-                if (!lan)
-                {
-                    if (GUI.Button(new Rect(14, 59, 286, 31), "Host private Steam lobby"))
-                        SteamStart(0);
-                    if (GUI.Button(new Rect(14, 96, 286, 31),
-                                   offer != null ? "Join Steam invite" : "Join lobby ID from clipboard"))
-                    {
-                        if (ulong.TryParse(offer ?? GUIUtility.systemCopyBuffer, out var id) && id != 0)
-                            SteamStart(id);
-                        else
-                            status = "Accept a Steam invite first";
-                    }
-                    GUI.Label(new Rect(15, 130, 285, 26), "Both players must open the same map.");
-                }
-                else
-                {
-                    if (GUI.Button(new Rect(14, 60, 184, 32), addresses[address] + "    >"))
-                        address = (address + 1) % addresses.Length;
-                    if (GUI.Button(new Rect(204, 60, 96, 32), "Host"))
-                        Begin(true, addresses[address]);
-                    if (GUI.Button(new Rect(14, 100, 286, 34), "Join from clipboard"))
-                        Begin(false, GUIUtility.systemCopyBuffer);
-                    GUI.Label(new Rect(15, 135, 286, 25), "Click address to change network.");
-                }
-            }
-            else
-            {
-                if (Host && link.Steam)
-                {
-                    if (link.InLobby && GUI.Button(new Rect(14, 60, 175, 32), "Steam overlay"))
-                        link.Invite();
-                    if (link.InLobby && !started &&
-                        GUI.Button(new Rect(14, 104, 286, 34), "Invite from friends list"))
-                        friends = Steamworks.SteamFriends.GetFriends()
-                                      .Where(f => f.IsOnline)
-                                      .OrderBy(f => f.Name)
-                                      .ToArray();
-                    if (link.InLobby && GUI.Button(new Rect(195, 60, 105, 32), "Copy ID"))
-                        GUIUtility.systemCopyBuffer = link.Code;
-                }
-                else if (Host &&
-                         GUI.Button(new Rect(14, 60, 286, 32), "Copy invite   /   " + addresses[address]))
-                    GUIUtility.systemCopyBuffer = link.Code;
-                if (Guest)
-                    GUI.Label(new Rect(15, 57, 285, 45),
-                              "Guest   /   " + (remotePaused ? "Host paused" : "Shared controls"));
-                if (!Host || !link.Steam || started)
-                    GUI.Label(
-                        new Rect(15, 100, 287, 52),
-                        Host ? "Share the invite privately.\nUse your normal game controls."
-                             : "Use your normal drag and edit controls.\nRight-click for actions.    B    " +
-                                   "Wires");
-                if (GUI.Button(new Rect(14, 160, 286, 35), "Disconnect"))
-                    End("Offline");
-            }
-            GUI.DragWindow(new Rect(0, 0, 315, 27));
         }
     }
 }

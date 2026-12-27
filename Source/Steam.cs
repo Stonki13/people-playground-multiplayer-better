@@ -36,6 +36,7 @@ namespace PlayLink
         volatile bool clientConnectedEvent, clientDisconnectedEvent;
         public bool Steam { get; private set; }
         public bool InLobby => joined;
+        internal bool SteamCongested => Steam && outstanding >= 4;
         public bool InviteFriend(ulong id) => joined && Host && lobby.InviteFriend(id);
         public void Invite()
         {
@@ -198,7 +199,7 @@ namespace PlayLink
                 Packet(bytes, true);
                 return;
             }
-            if (transient && outstanding >= 5)
+            if (transient && outstanding >= 8)
                 return;
             if (!Packet(bytes, false))
             {
@@ -241,7 +242,7 @@ namespace PlayLink
             }
             if (op == 3)
                 Packet(new[] { Ack });
-            if (inbox.Count >= 256)
+            if (inbox.Count >= 512)
             {
                 Fail("Steam queue full");
                 return;
@@ -330,7 +331,7 @@ namespace PlayLink
                         return;
                     }
                 }
-                socket.Receive(160, false);
+                socket.Receive(256, false);
             }
             else
             {
@@ -366,7 +367,7 @@ namespace PlayLink
                         }
                     }
                 }
-                client.Receive(160, false);
+                client.Receive(256, false);
             }
         }
         void CloseSteam()

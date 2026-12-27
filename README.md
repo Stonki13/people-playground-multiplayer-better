@@ -1,19 +1,19 @@
 # People Playground Multiplayer Better
 
-**PlayLink 2.6** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
+**PlayLink 2.7** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
 
-**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.6.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
+**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.7.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
 ## Install once
 
-1. Download **PlayLink-Manager.exe** and click **Install**. If you have 2.4, choose **Update** once to add the manager. The ZIP contains the same manager and this guide.
+1. Download **PlayLink-Manager.exe** once and keep it anywhere you like (Desktop, Downloads, or its installed copy in `Mods\PlayLink\PlayLink-Manager.exe`). Click **Install**. The ZIP contains the same manager and this guide.
 2. Start **People Playground** normally in Steam. Your existing settings, saves and Workshop content stay in the normal game folder.
 
 ## Update or roll back
 
-Open **F4 → Manage updates** in a map or run `Mods\PlayLink\PlayLink-Manager.exe` directly. Opening the manager checks this repository's latest stable release. Click **Update** to apply it. If the game is open, click **Update on exit** and leave the manager open while you save and close the game. You can cancel before the game closes.
+**PlayLink-Manager.exe** is a permanent launcher/updater you never need to redownload manually. Keep your copy anywhere or open **F4 → Manage updates** in a map. Opening the manager checks this repository's latest stable release on GitHub. Click **Update** (or **Install**) to download the latest PlayLink release. If the game is open, click **Update on exit** and leave the manager open while you save and close the game. You can cancel before the game closes.
 
-Regular updates replace the PlayLink plugin and, when included in a release, update `PlayLink-Manager.exe` in place. The manager checks the GitHub asset size, SHA-256 digest and assembly version. It keeps one previous plugin version. Choose **Restore previous** with the game closed to switch back. If you roll back to 2.4, open the manager file directly to update again. Both players should run the same version.
+Every update replaces the PlayLink plugin and self-updates both `Mods\PlayLink\PlayLink-Manager.exe` and the permanent `PlayLink-Manager.exe` you ran (even if you moved or renamed it), cleaning up its old binary automatically on next launch. If a future People Playground update changes the game build, clicking **Update** automatically self-updates and relaunches the manager for the new build first. The manager checks the GitHub asset size, SHA-256 digest and assembly version. It keeps one previous plugin version. Choose **Restore previous** with the game closed to switch back. Both players should run the same version.
 
 The manager is unsigned. It runs only when opened and needs GitHub access for new releases. You can still use the bundled plugin offline with a compatible loader already installed or cached. **Remove mod** removes PlayLink and the loader files, leaving the manager, backup, settings and logs. Older separate game copies and shortcuts are unused.
 
@@ -31,24 +31,24 @@ If joining fails, verify the map, game version and Steam login. Disconnect befor
 
 You play as the cursor. Your local cursor stays unchanged. Your partner's cursor is mint for the host and amber for the guest. Steam sessions show the other player's Steam name. LAN uses role labels. Click rings, tool labels and edge arrows show what your partner is doing, even when your cameras differ. F4 reopens the lobby panel. Both players should use matching versions.
 
-Cursor updates run independently of the 30 Hz world stream, up to 60 Hz. On Steam (`SteamNetworkingSockets`), button transitions use reliable no-nagle messages and motion uses unreliable no-delay samples. Every sample includes the current grab target. A release, loss of focus or 450 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
+Cursor updates run independently of the 50 Hz world stream (falling back to 30 Hz when congested), up to 60 Hz. On Steam (`SteamNetworkingSockets`), button transitions use reliable no-nagle messages and motion uses unreliable no-delay samples. Every sample includes the current grab target. A release, loss of focus or 450 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
 
-The guest shows the world slightly late, by 45 to 250 ms beyond the network delay, depending on how unevenly packets arrive. That buffer keeps motion continuous on a poor connection. After a stall the guest plays the missed motion back quickly instead of teleporting. Clicks that arrive together are queued and run in order.
+The guest shows the world slightly late, by 18 to 150 ms beyond the network delay, depending on how unevenly packets arrive. That buffer keeps motion continuous on a poor connection. After a stall the guest plays the missed motion back quickly instead of teleporting. Clicks that arrive together are queued and run in order.
 
 ## Play
 
 Both players use their usual input bindings. The host simulates physics and holds the authoritative save. Guest actions can change or clear the host's whole scene.
 
-- Drag with the standard tool. Pause to move a multi-selection together. Dragging empty space selects a group. Use the normal rotate, fast and grid snap bindings while holding a body.
+- Drag with the standard tool using People Playground's native drag joint and gun recoil. Pause to move a multi-selection together. Dragging empty space selects a group. Use the normal rotate, fast and grid snap bindings while holding a body.
 - Spawn items and saved builds with Q/E. Activate, hold to fire, delete, flip, copy, paste and undo with the game's bindings. Undo acts on shared history.
-- Right-click to freeze, ignite, toggle weightlessness or change collision. Both players can resize, arrange layers, edit weather, pause, use slow motion and clear the chamber, living things or debris.
-- Select a supported wire tool in the toolbar or cycle with B. Drag to connect. Delete cuts the closest wire in wire mode. Backspace switches to drag.
+- Right-click to freeze, ignite, toggle weightlessness, change collision, delete wires, or use dynamic context options (such as making humans walk or sit). Both players can resize, arrange layers, edit weather, pause, use slow motion and clear the chamber, living things or debris.
+- Select a supported wire tool in the toolbar or cycle with B. Drag to connect. Delete cuts the closest wire in wire or drag mode. Backspace switches to drag.
 
-**Contraptions.** The host can paste a vanilla build and the guest receives its supported objects and wire geometry. Guests can select their own saved build and press Q or E. The host can leave their selection alone. PlayLink uses the host's local copy when the file matches. Otherwise it rebuilds supported vanilla parts, poses, frozen bodies and connections from a limited description. Custom settings, mod components and unsupported joints may differ or be skipped. No save files cross the network. Workshop downloads must finish before selecting them.
+**Contraptions.** The host can paste a vanilla build and the guest receives its supported objects and wire geometry. Guests can select their own saved build and press Q or E. The host can leave their selection alone. PlayLink uses the host's local copy when the file matches. Otherwise it rebuilds supported vanilla parts, poses, frozen bodies, pins, wires, and component settings through People Playground's native converter from a strict, Deflate-compressed description. Mod components and unsupported types are skipped. No raw save files cross the network. Workshop downloads must finish before selecting them.
 
-**Weapons.** The host runs gunfire, hit detection, recoil and damage. Guests receive shot events, muzzle and sound cues, impact lines, projectile sprite positions, limb state and wound updates. Wire logic and joints run on the host. The guest attaches wire ends to the bodies it is drawing. Broken bones, wounds, healing and fire are decided only by the host.
+**Weapons.** The host runs gunfire, hit detection, recoil and damage. Guests receive shot events, muzzle flash, shell casings, sound and distant-sound cues, real bullet tracers, projectile sprite positions, limb bleeding/circulation state, decals, gore, and wound updates. Wire logic and joints run on the host. The guest attaches wire ends to the bodies it is drawing. Broken bones, wounds, healing and fire are decided only by the host.
 
-**Menus and effects.** Esc opens your own menu while the session keeps running. Pause and slow motion affect both players. PlayLink shares weather and floodlight settings and relays explosion, blood impact and lightning cues. Shots and impacts follow the guest's delayed playback. Local graphics and gore settings still apply.
+**Menus and effects.** Esc opens your own menu while the session keeps running. Pause and slow motion affect both players. PlayLink shares weather and floodlight settings and relays sound effects, destructible debris, explosion, blood, gore, impact, decal and lightning cues. Shots and impacts follow the guest's delayed playback. Local graphics and gore settings still apply.
 
 ## Scope and testing
 

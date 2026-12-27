@@ -6,7 +6,7 @@ namespace PlayLink
 {
     public sealed partial class Session
     {
-        const byte Down = 1, Right = 2, Using = 4, Away = 8;
+        const byte Down = 1, Right = 2, Using = 4, Away = 8, LockAngle = 16;
         static readonly Color Mint = new Color(.2f, 1f, .77f), Amber = new Color(1f, .67f, .23f);
         Texture2D arrow, ring;
         GUIStyle caption;
@@ -16,8 +16,9 @@ namespace PlayLink
         byte buttons, previousButtons;
         float pointerDue, lastSeen, clickAt = -1, nameDue;
         Vector2 shownCursor, grabOffset;
-        float turnSpeed, grabAngle, anchorAngle, turn;
-        bool rotating;
+        float turnSpeed, grabAngle, anchorAngle, turn, rotRamp = 1f;
+        bool controlRot, remoteControlRot;
+        sbyte previousTurnDir;
         string remoteName;
         internal Vector2 RemotePosition => cursor;
         internal int RemoteHold => held;
@@ -26,7 +27,9 @@ namespace PlayLink
         void ResetPointers()
         {
             turn = turnSpeed = 0;
-            rotating = false;
+            rotRamp = 1f;
+            controlRot = remoteControlRot = false;
+            previousTurnDir = 0;
             hasRemote = false;
             incoming = outgoing = 0;
             pointerDue = next = nameDue = 0;
@@ -72,7 +75,33 @@ namespace PlayLink
                 if ((bits & Down) == 0)
                     startId = -1;
             }
-            bool edge = bits != previousButtons || previousIntent != intent || previousTool != mode;
+            sbyte turnDir = 0;
+            if (intent >= 0 && (bits & Away) == 0)
+            {
+                bool leftDown = InputSystem.Down("left"), rightDown = InputSystem.Down("right");
+                bool leftHeld = InputSystem.Held("left"), rightHeld = InputSystem.Held("right");
+                if (leftDown || rightDown)
+                    rotRamp = 1f;
+                if (leftHeld || rightHeld)
+                {
+                    rotRamp = Mathf.Min(rotRamp + Time.unscaledDeltaTime * 15f, 40f);
+                    controlRot = true;
+                }
+                int dir = (leftHeld ? 1 : 0) - (rightHeld ? 1 : 0);
+                bool fast = InputSystem.Held("fast");
+                turn = dir * (fast ? 1000f : 250f) * rotRamp * 0.1f;
+                turnDir = (sbyte)(dir * (fast ? 2 : 1));
+                if (controlRot)
+                    bits |= LockAngle;
+            }
+            else
+            {
+                rotRamp = 1f;
+                controlRot = false;
+                turn = 0;
+            }
+            bool edge = bits != previousButtons || previousIntent != intent || previousTool != mode ||
+                        turnDir != previousTurnDir;
             if (!edge && Time.unscaledTime < pointerDue)
                 return;
             float period = (bits & Away) != 0 ? .15f : 1f / 60;
@@ -82,17 +111,12 @@ namespace PlayLink
             previousButtons = bits;
             previousIntent = intent;
             previousTool = mode;
+            previousTurnDir = turnDir;
             Vector2 target = Global.main.MousePosition;
-            turn = 0;
-            if (intent >= 0)
-            {
-                turn = ((InputSystem.Held("left") ? 1 : 0) - (InputSystem.Held("right") ? 1 : 0)) *
-                       (InputSystem.Held("fast") ? 1000 : 250);
-                if (InputSystem.Held("snap"))
-                    target = Utils.Snap((Vector3)target + WorldGridOffset.Offset,
-                                        1.2136364f * UserPreferenceManager.Current.GridSnap) -
-                             WorldGridOffset.Offset;
-            }
+            if (intent >= 0 && InputSystem.Held("snap"))
+                target = Utils.Snap((Vector3)target + WorldGridOffset.Offset,
+                                    1.2136364f * UserPreferenceManager.Current.GridSnap) -
+                         WorldGridOffset.Offset;
             SendPointer(target, bits, intent, intentPart, edge);
         }
         // Reliable edges and fresh samples carry the same complete intent. Reordering cannot resurrect a
@@ -125,7 +149,7 @@ namespace PlayLink
             Vector2 point = Point(r);
             byte bits = r.ReadByte();
             int tool = r.ReadSByte(), id = r.ReadInt32(), index = r.ReadInt32();
-            var anchor = Vector2.ClampMagnitude(Point(r), 100f);
+            var anchor = Vector2.ClampMagnitude(Point(r), 50f);
             if ((bits & ~buttons & (Down | Right | Using)) != 0)
                 clickAt = Time.unscaledTime;
             if (!hasRemote || Time.unscaledTime - lastSeen > .35f || (point - cursor).sqrMagnitude > 100)
@@ -141,12 +165,16 @@ namespace PlayLink
             if ((bits & (Away | Down)) != Down || remoteTool >= 0 || !Body(id, index, out var body))
             {
                 held = -1;
+                remoteControlRot = false;
+                turnSpeed = 0;
+                ReleaseDragger();
                 return;
             }
             activeGesture = r.ReadUInt32();
             waitingForGroup = r.ReadBoolean();
             anchorAngle = Number(r);
-            turnSpeed = Mathf.Clamp(Number(r), -1000, 1000);
+            turnSpeed = Mathf.Clamp(Number(r), -4000, 4000);
+            remoteControlRot = (bits & LockAngle) != 0 || turnSpeed != 0;
             offset = anchor;
             held = id;
             part = index;
@@ -155,7 +183,12 @@ namespace PlayLink
         void AnimatePointer()
         {
             if (held >= 0 && (Time.unscaledTime - lastDrag > .45f || !Body(held, part, out _)))
+            {
                 held = -1;
+                remoteControlRot = false;
+                turnSpeed = 0;
+                ReleaseDragger();
+            }
             shownCursor = Vector2.Lerp(shownCursor, cursor, 1 - Mathf.Exp(-80 * Time.unscaledDeltaTime));
         }
 

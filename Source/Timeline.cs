@@ -10,8 +10,8 @@ namespace PlayLink
     // packets are currently delayed, keeps the motion the host actually produced.
     internal sealed class Playback
     {
-        const int Window = 120;
-        const float Least = .045f, Most = .25f;
+        const int Window = 60;
+        const float Least = .018f, Most = .15f;
         readonly float[] late = new float[Window], sorted = new float[Window];
         int count, slot;
         float offset, delay = Least, averageFrame = 1f / 60;
@@ -36,7 +36,7 @@ namespace PlayLink
             // The quickest recent packet sets the clock. Older samples expire, which covers drift and new
             // routes.
             offset = sorted[0];
-            float usual = sorted[(count - 1) * 9 / 10] - offset;
+            float usual = sorted[(count - 1) * 85 / 100] - offset;
             delay = Mathf.Clamp(usual + Least, Least, Most);
             if (Started)
                 return;
@@ -124,6 +124,8 @@ namespace PlayLink
                         continue;
                     if (body.simulated)
                         body.simulated = false;
+                    if (IsResizingLocally(body))
+                        continue;
                     var pose = Blend(from[i], to[i], t);
                     var tr = body.transform;
                     tr.SetPositionAndRotation(new Vector3(pose.x, pose.y, tr.position.z),

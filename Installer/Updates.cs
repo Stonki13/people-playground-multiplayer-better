@@ -158,6 +158,66 @@ static partial class Setup
         }
         return new SemVer(v.Major, v.Minor, v.Build);
     }
+    internal static bool HasManagerAsset(Release release)
+    {
+        return release != null && (release.assets ?? new Download[0]).Any(x => x.name == ManagerAsset);
+    }
+    internal static bool SelfNeedsUpdate(Release release)
+    {
+        if (!HasManagerAsset(release) || release.Number <= Bundled)
+            return false;
+        string self = Assembly.GetExecutingAssembly().Location;
+        if (string.IsNullOrEmpty(self) || !File.Exists(self))
+            return false;
+        var expected = new SemVer(release.Number.Major, release.Number.Minor, release.Number.Build, 0);
+        return NeedsManagerFile(self, expected, false);
+    }
+    internal static void CleanOldSelf()
+    {
+        try
+        {
+            string self = Assembly.GetExecutingAssembly().Location;
+            if (string.IsNullOrEmpty(self))
+                return;
+            string old = self + ".old";
+            if (!File.Exists(old))
+                return;
+            CheckPath(old);
+            for (int i = 0; i < 6; i++)
+            {
+                try
+                {
+                    if (!File.Exists(old))
+                        return;
+                    File.Delete(old);
+                    return;
+                }
+                catch (IOException)
+                {
+                    if (i == 5)
+                        return;
+                    Thread.Sleep(100);
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    if (i == 5)
+                        return;
+                    Thread.Sleep(100);
+                }
+            }
+        }
+        catch
+        {
+        }
+    }
+    internal static bool GameMatches(string game)
+    {
+        if (string.IsNullOrEmpty(game))
+            return false;
+        string exe = Path.Combine(game, "People Playground.exe");
+        string dll = Path.Combine(game, @"People Playground_Data\Managed\Assembly-CSharp.dll");
+        return File.Exists(exe) && File.Exists(dll) && Hash(File.ReadAllBytes(dll)) == GameHash;
+    }
     internal static SemVer Current(string game)
     {
         return ReadVersion(Path.Combine(game, Plugin));
@@ -166,9 +226,7 @@ static partial class Setup
     {
         if (Running(game))
             throw new IOException("Close People Playground before changing versions.");
-        if (!File.Exists(Path.Combine(game, "People Playground.exe")) ||
-            Hash(File.ReadAllBytes(
-                Path.Combine(game, @"People Playground_Data\Managed\Assembly-CSharp.dll"))) != GameHash)
+        if (!GameMatches(game))
             throw new IOException("Select the Steam folder for People Playground build 27681857.");
         foreach (string sub in new[] { "Mods", Mod, Mod + "plugins", Mod + "core", Marker, Plugin, Backup,
                                        Manager, Manager + ".old", Mod + "README.md", Loader, Ini })
@@ -231,57 +289,145 @@ static partial class Setup
         }
         AtomicWrite(target, File.ReadAllBytes(self));
     }
-    static void UpdateManager(string game, Release release)
+    static bool NeedsManagerFile(string path, SemVer expected, bool throwOnConflict)
     {
-        if (release == null || !(release.assets ?? new Download[0]).Any(x => x.name == ManagerAsset))
+        if (!File.Exists(path))
+            return true;
+        var local = FileVersionInfo.GetVersionInfo(path);
+        if (local.ProductName != "PlayLink")
         {
-            KeepManager(game);
-            return;
-        }
-        var target = Path.Combine(game, Manager);
-        var expected = new SemVer(release.Number.Major, release.Number.Minor, release.Number.Build, 0);
-        if (File.Exists(target))
-        {
-            var local = FileVersionInfo.GetVersionInfo(target);
-            if (local.ProductName != "PlayLink")
+            if (throwOnConflict)
                 throw new IOException("Manager file conflict. Nothing was replaced.");
-            if (new SemVer(local.FileVersion) >= expected)
-                return;
+            return false;
         }
-        var bytes = VerifyDownload(release, ManagerAsset);
-        var stage = Stage(Path.GetDirectoryName(target), bytes);
+        return new SemVer(local.FileVersion) < expected;
+    }
+    static void ReplaceManagerFile(string path, byte[] bytes, SemVer expected, bool isSelf)
+    {
+        CheckPath(path);
+        string old = path + ".old";
+        CheckPath(old);
+        if (!NeedsManagerFile(path, expected, true))
+            return;
+        string dir = Path.GetDirectoryName(path);
+        if (string.IsNullOrEmpty(dir))
+            throw new IOException("Invalid manager path.");
+        var stage = Stage(dir, bytes);
         try
         {
             var info = FileVersionInfo.GetVersionInfo(stage);
             if (info.ProductName != "PlayLink" || new SemVer(info.FileVersion) != expected)
                 throw new IOException("Manager version does not match the release.");
-            string self = Assembly.GetExecutingAssembly().Location;
-            if (String.Equals(target, self, StringComparison.OrdinalIgnoreCase))
+            if (isSelf)
             {
-                var old = target + ".old";
                 if (File.Exists(old))
                     File.Delete(old);
-                File.Move(target, old);
+                File.Move(path, old);
                 try
                 {
-                    File.Move(stage, target);
+                    File.Move(stage, path);
                 }
                 catch
                 {
-                    File.Move(old, target);
+                    if (File.Exists(old) && !File.Exists(path))
+                        File.Move(old, path);
                     throw;
                 }
             }
-            else if (File.Exists(target))
-                File.Replace(stage, target, null);
+            else if (File.Exists(path))
+                File.Replace(stage, path, null);
             else
-                File.Move(stage, target);
+                File.Move(stage, path);
         }
         finally
         {
             if (File.Exists(stage))
                 File.Delete(stage);
         }
+    }
+    static bool SameFile(string a, string b)
+    {
+        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b))
+            return false;
+        return String.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+    }
+    static void UpdateManager(string game, Release release)
+    {
+        if (!HasManagerAsset(release))
+        {
+            KeepManager(game);
+            return;
+        }
+        var target = Path.Combine(game, Manager);
+        var expected = new SemVer(release.Number.Major, release.Number.Minor, release.Number.Build, 0);
+        string self = Assembly.GetExecutingAssembly().Location;
+        bool samePath = SameFile(target, self);
+        bool targetNeeds = NeedsManagerFile(target, expected, true);
+        bool selfNeeds = !samePath && !string.IsNullOrEmpty(self) && File.Exists(self) &&
+                         NeedsManagerFile(self, expected, false);
+        if (!targetNeeds && !selfNeeds)
+            return;
+        var bytes = VerifyDownload(release, ManagerAsset);
+        if (targetNeeds)
+            ReplaceManagerFile(target, bytes, expected, samePath);
+        if (selfNeeds)
+        {
+            try
+            {
+                ReplaceManagerFile(self, bytes, expected, true);
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+            catch (IOException)
+            {
+            }
+        }
+    }
+    internal static bool SelfUpdateOnly(Release release, string game)
+    {
+        if (!HasManagerAsset(release) || release.Number <= Bundled)
+            return false;
+        string self = Assembly.GetExecutingAssembly().Location;
+        if (string.IsNullOrEmpty(self) || !File.Exists(self))
+            return false;
+        var expected = new SemVer(release.Number.Major, release.Number.Minor, release.Number.Build, 0);
+        if (!NeedsManagerFile(self, expected, false))
+            return false;
+        bool updated = false;
+        Exclusive(delegate {
+            var bytes = VerifyDownload(release, ManagerAsset);
+            ReplaceManagerFile(self, bytes, expected, true);
+            updated = true;
+            if (!string.IsNullOrEmpty(game))
+            {
+                try
+                {
+                    string marker = Path.Combine(game, Marker);
+                    string installedMgr = Path.Combine(game, Manager);
+                    if (!SameFile(installedMgr, self) && File.Exists(marker) &&
+                        File.ReadAllText(marker) == "PlayLink Steam mod 1")
+                        ReplaceManagerFile(installedMgr, bytes, expected, false);
+                }
+                catch
+                {
+                }
+            }
+        });
+        return updated;
+    }
+    internal static bool SelfUpdateAndRelaunch(Release release, string gameArg, bool queue)
+    {
+        if (!SelfUpdateOnly(release, gameArg))
+            return false;
+        string self = Assembly.GetExecutingAssembly().Location;
+        var args = new StringBuilder();
+        if (!string.IsNullOrEmpty(gameArg))
+            args.Append("/game=\"").Append(gameArg.TrimEnd('\\')).Append('"');
+        if (queue)
+            args.Append(args.Length > 0 ? " /queue" : "/queue");
+        Process.Start(new ProcessStartInfo(self, args.ToString()) { UseShellExecute = false });
+        return true;
     }
     static byte[] Previous(string game)
     {

@@ -404,9 +404,11 @@ class Check
                 Assert(frame[1] == 42, "event survives backpressure");
         }
         Assert(sawCursor, "cursor bypasses physics backlog");
-        Assert(n == 5, "bounded outstanding frames");
+        Assert(n == 8, "bounded outstanding frames");
+        Assert(host.SteamCongested, "congestion reported when outstanding frames high");
         SteamClient.SteamId = 1;
         host.Pump();
+        Assert(!host.SteamCongested, "congestion clears after ACKs");
         host.Send(new byte[] { 3, 50 }, true);
         SteamClient.SteamId = 2;
         client.Pump();
