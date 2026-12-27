@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.1.1.0")]
+[assembly:System.Reflection.AssemblyVersion("3.1.2.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.1.1")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.1.2")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -650,6 +650,7 @@ namespace PlayLink
                     itemFxDue = 0f;
                     WatchFxStates();
                     WatchItemParticles();
+                    SendAllGoreStringsTo();
                 }
                 catch (Exception e)
                 {

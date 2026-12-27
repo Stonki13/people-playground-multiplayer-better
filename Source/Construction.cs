@@ -233,6 +233,16 @@ namespace PlayLink
                     }
                 }
             }
+            if (fixedWallEndpoints.Count > wires.Count + 16)
+            {
+                List<FixedJointWireBehaviour> stale = null;
+                foreach (var fw in fixedWallEndpoints.Keys)
+                    if (!fw)
+                        (stale ?? (stale = new List<FixedJointWireBehaviour>())).Add(fw);
+                if (stale != null)
+                    for (int i = 0; i < stale.Count; i++)
+                        fixedWallEndpoints.Remove(stale[i]);
+            }
         }
 
         // Send the attachment in body space. The sampled path preserves sag and shape,
@@ -261,6 +271,42 @@ namespace PlayLink
         }
         readonly Dictionary<int, PathSample> paths = new Dictionary<int, PathSample>();
         readonly Dictionary<Rigidbody2D, Attachment> bodyRefs = new Dictionary<Rigidbody2D, Attachment>();
+        readonly Dictionary<FixedJointWireBehaviour, Vector2> fixedWallEndpoints =
+            new Dictionary<FixedJointWireBehaviour, Vector2>();
+
+        static void BeforeFixedWireUpdate(FixedJointWireBehaviour __instance)
+        {
+            if (!Online || IsReplica || !__instance || !__instance.untypedJoint ||
+                __instance.untypedJoint.connectedBody)
+                return;
+            if (!Main.fixedWallEndpoints.TryGetValue(__instance, out Vector2 wallWorld))
+            {
+                Main.fixedWallEndpoints[__instance] =
+                    __instance.transform.TransformPoint(__instance.localRenderEndpoint);
+            }
+            else
+            {
+                __instance.localRenderEndpoint = __instance.transform.InverseTransformPoint(wallWorld);
+            }
+        }
+
+        static void AfterFixedWireFlip(FixedJointWireBehaviour __instance, Vector3 __0)
+        {
+            if (!Online || IsReplica || !__instance)
+                return;
+            if (Main.fixedWallEndpoints.TryGetValue(__instance, out Vector2 w))
+            {
+                w.x = __0.x - (w.x - __0.x);
+                Main.fixedWallEndpoints[__instance] = w;
+                __instance.localRenderEndpoint = __instance.transform.InverseTransformPoint(w);
+            }
+        }
+
+        static void AfterWireDestroy(WireBehaviour __instance)
+        {
+            if (Main && __instance is FixedJointWireBehaviour fw)
+                Main.fixedWallEndpoints.Remove(fw);
+        }
 
         void WriteAttachment(BinaryWriter w, Rigidbody2D body, Vector2 local)
         {
@@ -670,25 +716,57 @@ namespace PlayLink
                 w.Write(color.a);
                 w.Write(Finite(line.widthMultiplier, 2f));
                 var joint = p.Value.untypedJoint;
+                bool fixedWall = false;
+                Vector2 fixedWallWorld = Vector2.zero;
                 if (joint)
                 {
                     WriteAttachment(w, joint.attachedRigidbody, joint.anchor);
                     if (p.Value is FixedJointWireBehaviour fixedWire)
-                        WriteAttachment(w,
-                                        joint.connectedBody ? joint.connectedBody : joint.attachedRigidbody,
-                                        fixedWire.localRenderEndpoint);
+                    {
+                        if (joint.connectedBody)
+                        {
+                            WriteAttachment(w, joint.connectedBody, fixedWire.localRenderEndpoint);
+                        }
+                        else
+                        {
+                            fixedWall = true;
+                            if (!fixedWallEndpoints.TryGetValue(fixedWire, out fixedWallWorld))
+                            {
+                                fixedWallWorld =
+                                    fixedWire.transform.TransformPoint(fixedWire.localRenderEndpoint);
+                                fixedWallEndpoints[fixedWire] = fixedWallWorld;
+                            }
+                            else
+                            {
+                                fixedWire.localRenderEndpoint =
+                                    fixedWire.transform.InverseTransformPoint(fixedWallWorld);
+                            }
+                            WriteAttachment(w, null, Vector2.zero);
+                        }
+                    }
                     else
+                    {
                         WriteAttachment(w, joint.connectedBody, joint.connectedAnchor);
+                    }
                 }
                 else
                 {
                     w.Write(0);
                     w.Write(0);
                 }
-                for (int i = 0; i < n; i++)
+                if (fixedWall && joint.attachedRigidbody)
                 {
-                    var v = line.GetPosition(i * (line.positionCount - 1) / (n - 1));
-                    Point(w, line.useWorldSpace ? v : line.transform.TransformPoint(v));
+                    Vector2 worldA = joint.attachedRigidbody.transform.TransformPoint(joint.anchor);
+                    for (int i = 0; i < n; i++)
+                        Point(w, Vector2.Lerp(worldA, fixedWallWorld, n > 1 ? (float)i / (n - 1) : 1f));
+                }
+                else
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        var v = line.GetPosition(i * (line.positionCount - 1) / (n - 1));
+                        Point(w, line.useWorldSpace ? v : line.transform.TransformPoint(v));
+                    }
                 }
             }
 
@@ -1297,6 +1375,16 @@ namespace PlayLink
                 }
                 var method = AccessTools.Method(toolType, "OnJointCreate");
                 method.Invoke(tool, isFixed ? new object[] { joint, world } : new object[] { joint });
+                if (isFixed && !to)
+                {
+                    var addedFixed = from.GetComponents<FixedJointWireBehaviour>();
+                    for (int i = 0; i < addedFixed.Length; i++)
+                        if (addedFixed[i] && addedFixed[i].untypedJoint == joint)
+                        {
+                            fixedWallEndpoints[addedFixed[i]] = world;
+                            break;
+                        }
+                }
                 if (isSpring && distance > 0 && joint is SpringJoint2D spring)
                 {
                     spring.distance = Mathf.Clamp(distance, .001f, 128);
@@ -1704,6 +1792,7 @@ namespace PlayLink
             beltLines.Clear();
             beltPaths.Clear();
             bodyRefs.Clear();
+            fixedWallEndpoints.Clear();
             hits.Clear();
             resizingBodies.Clear();
             contextWire = 0;

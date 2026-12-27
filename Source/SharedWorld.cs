@@ -100,6 +100,13 @@ namespace PlayLink
 
             patch.Patch(AccessTools.Method(typeof(WeatherLightningBehaviour), "Update"),
                         prefix: new HarmonyMethod(typeof(Session), nameof(LocalTools)));
+            PatchIfFound(patch, AccessTools.Method(typeof(FixedJointWireBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeFixedWireUpdate)));
+            PatchIfFound(patch, AccessTools.Method(typeof(FixedJointWireBehaviour), "OnFlip",
+                                                   new[] { typeof(Vector3) }),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterFixedWireFlip)));
+            PatchIfFound(patch, AccessTools.Method(typeof(WireBehaviour), "OnDestroy"),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterWireDestroy)));
             PatchEffects(patch);
         }
         static bool LocalTools() => !IsReplica;

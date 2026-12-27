@@ -259,15 +259,57 @@ public partial class Lab
         if (!host)
             Global.main.TogglePaused();
         yield return Wait(baseT + 2.1);
+        hotfixDragTarget = new Vector2(0, 9);
+        hotfixDragReleased = false;
         hotfixDragStart = baseT + 2.1;
         if (!host)
             Call("Command", idA, 0, (Vector2)Root(idA).transform.position, "grab");
         yield return Wait(baseT + 4.3);
+        // Drag wall-anchored FixedCableTool body up while still paused and verify endpoint 1 stays pinned at (-2, 6).
+        hotfixDragTarget = new Vector2(-6, 9);
+        hotfixDragReleased = false;
+        hotfixDragStart = baseT + 4.3;
+        if (!host)
+            Call("Command", idWall, 0, (Vector2)Root(idWall).transform.position, "grab");
+        yield return Wait(baseT + 6.5);
         if (!host)
             Global.main.TogglePaused();
-        yield return Wait(baseT + 5.5);
+        yield return Wait(baseT + 7.7);
         float stretchDist = Vector2.Distance(Root(idA).transform.position, new Vector2(0, 9));
         bool stretchStay = stretchDist < 0.35f;
+        float wallMovedDist = Vector2.Distance(Root(idWall).transform.position, new Vector2(-6, 9));
+        float wallEndErr = 999f;
+        if (host)
+        {
+            var fw = Root(idWall).GetComponentInChildren<FixedJointWireBehaviour>(true);
+            if (fw && fw.lineRenderer && fw.lineRenderer.positionCount >= 2)
+            {
+                Vector3 end1 = fw.lineRenderer.GetPosition(fw.lineRenderer.positionCount - 1);
+                if (!fw.lineRenderer.useWorldSpace)
+                    end1 = fw.lineRenderer.transform.TransformPoint(end1);
+                wallEndErr = Vector2.Distance(end1, new Vector2(-2, 6));
+            }
+        }
+        else
+        {
+            var guestLines = (Dictionary<int, LineRenderer>)Field("lines");
+            Vector2 wallBodyPos = Root(idWall).transform.position;
+            float bestStart = 999f;
+            foreach (var lr in guestLines.Values)
+            {
+                if (!lr || lr.positionCount < 2)
+                    continue;
+                Vector2 p0 = lr.GetPosition(0);
+                Vector2 p1 = lr.GetPosition(lr.positionCount - 1);
+                float d0 = Vector2.Distance(p0, wallBodyPos);
+                if (d0 < bestStart && d0 < 1.0f)
+                {
+                    bestStart = d0;
+                    wallEndErr = Vector2.Distance(p1, new Vector2(-2, 6));
+                }
+            }
+        }
+        bool wallPinOK = wallMovedDist < 0.35f && wallEndErr < 0.15f;
         int hotWires = (int)Prop("WireCount");
         if (host)
         {
@@ -279,9 +321,9 @@ public partial class Lab
         {
             Global.main.ToggleSlowmotion();
         }
-        yield return Wait(baseT + 6.5);
+        yield return Wait(baseT + 8.7);
         var slowXs = new List<float>();
-        while (clock < baseT + 7.7)
+        while (clock < baseT + 9.9)
         {
             yield return new WaitForEndOfFrame();
             if (Root(idSlow))
@@ -300,14 +342,140 @@ public partial class Lab
         }
         float slowRatio = slowXs.Count > 1 ? (float)slowMoving / (slowXs.Count - 1) : 0f;
         bool slowSmooth = slowDx > 0.3f && slowRatio >= 0.45f && slowMaxJump < 0.08f;
+        // GoreStringBehaviour sync check (create + destroy)
+        int goreHumanId = -1;
+        if (host)
+        {
+            var humanAsset = CatalogBehaviour.Main.GetSpawnable("Human");
+            var hgo = (GameObject)Call("Create", humanAsset, new Vector2(12, 8), false);
+            foreach (var rb in hgo.GetComponentsInChildren<Rigidbody2D>(true))
+            {
+                rb.bodyType = RigidbodyType2D.Kinematic;
+                rb.velocity = Vector2.zero;
+            }
+        }
+        double goreSpawnDeadline = baseT + 11.4;
+        while (Items.Count < 5 && clock < goreSpawnDeadline)
+            yield return null;
+        var allIds = Items.Keys.Cast<int>().OrderByDescending(id => id).ToArray();
+        if (allIds.Length > 0 && Root(allIds[0]) && Root(allIds[0]).GetComponent<PersonBehaviour>())
+            goreHumanId = allIds[0];
+        bool goreCreated = false, goreDestroyed = false;
+        int goreIdx = -1, goreLinesCount = -1;
+        var goreLinesFi = AccessTools.Field(typeof(GoreStringBehaviour), "lines");
+        var goreDataFi = AccessTools.Field(typeof(GoreStringBehaviour), "lineData");
+        GoreStringBehaviour targetGs = null;
+        if (goreHumanId > 0)
+        {
+            var list = Root(goreHumanId).GetComponentsInChildren<GoreStringBehaviour>(true);
+            for (int i = 0; i < list.Length; i++)
+                if (list[i] && list[i].Other && list[i].GetComponent<Rigidbody2D>())
+                {
+                    targetGs = list[i];
+                    goreIdx = i;
+                    break;
+                }
+        }
+        yield return Wait(baseT + 11.6);
+        if (host && targetGs)
+            targetGs.CreateJoint();
+        yield return Wait(baseT + 12.6);
+        if (targetGs)
+        {
+            var lObj = goreLinesFi?.GetValue(targetGs);
+            var dArr = goreDataFi?.GetValue(targetGs) as Array;
+            goreLinesCount = dArr != null ? dArr.Length : -1;
+            goreCreated = targetGs.Joint != null && lObj != null && goreLinesCount >= 5;
+        }
+        if (host && targetGs)
+            targetGs.DestroyJoint();
+        yield return Wait(baseT + 13.6);
+        if (targetGs)
+            goreDestroyed = targetGs.Joint == null && goreLinesFi?.GetValue(targetGs) == null;
+        bool goreOK = goreCreated && goreDestroyed;
+        // Turn slow motion back off so BoatMotorBehaviour's CosmeticRotationBehaviour spins up normally.
+        if (!host && Global.main.SlowMotion)
+            Global.main.ToggleSlowmotion();
+        // Flipped LaserBehaviour direction & BoatMotorBehaviour spin checks
+        if (host)
+        {
+            var laserAsset = Find(p => p.GetComponent<LaserBehaviour>() && !p.GetComponent<LaserBehaviour>().Attachment);
+            var lgo = (GameObject)Call("Create", laserAsset, new Vector2(4, 10), true);
+            foreach (var rb in lgo.GetComponentsInChildren<Rigidbody2D>(true))
+            {
+                rb.bodyType = RigidbodyType2D.Kinematic;
+                rb.velocity = Vector2.zero;
+            }
+            var motorAsset = Find(p => p.GetComponent<BoatMotorBehaviour>());
+            var mgo = (GameObject)Call("Create", motorAsset, new Vector2(8, 10), false);
+            foreach (var rb in mgo.GetComponentsInChildren<Rigidbody2D>(true))
+            {
+                rb.bodyType = RigidbodyType2D.Kinematic;
+                rb.velocity = Vector2.zero;
+            }
+        }
+        double lmDeadline = baseT + 15.2;
+        while (Items.Count < 7 && clock < lmDeadline)
+            yield return null;
+        LaserBehaviour testLaser = null;
+        BoatMotorBehaviour testMotor = null;
+        foreach (var item in Items.Values)
+        {
+            var rootObj = Get<GameObject>(item, "root");
+            if (!rootObj)
+                continue;
+            if (!testLaser)
+            {
+                var lb = rootObj.GetComponentInChildren<LaserBehaviour>(true);
+                if (lb && !lb.Attachment)
+                    testLaser = lb;
+            }
+            if (!testMotor)
+                testMotor = rootObj.GetComponentInChildren<BoatMotorBehaviour>(true);
+        }
+        yield return Wait(baseT + 15.4);
+        if (host)
+        {
+            if (testLaser)
+                testLaser.SendMessage("Use", new ActivationPropagation(true, 0),
+                                      SendMessageOptions.DontRequireReceiver);
+            if (testMotor)
+                testMotor.SendMessage("Use", new ActivationPropagation(true, 0),
+                                      SendMessageOptions.DontRequireReceiver);
+        }
+        yield return Wait(baseT + 16.8);
+        bool laserOK = false, motorOK = false;
+        float laserDx = 0f, motorSpeed = 0f;
+        if (testLaser && testLaser.LineRenderer && testLaser.LineRenderer.enabled &&
+            testLaser.LineRenderer.positionCount >= 2)
+        {
+            Vector3 p0 = testLaser.LineRenderer.GetPosition(0);
+            Vector3 p1 = testLaser.LineRenderer.GetPosition(testLaser.LineRenderer.positionCount - 1);
+            if (!testLaser.LineRenderer.useWorldSpace)
+            {
+                p0 = testLaser.LineRenderer.transform.TransformPoint(p0);
+                p1 = testLaser.LineRenderer.transform.TransformPoint(p1);
+            }
+            laserDx = p1.x - p0.x;
+            laserOK = laserDx < -0.5f;
+        }
+        if (testMotor && testMotor.CosmeticRotation)
+        {
+            motorSpeed = testMotor.CosmeticRotation.CurrentSpeed;
+            motorOK = testMotor.CosmeticRotation.ShouldRotate && Mathf.Abs(motorSpeed) > 10f;
+        }
         Log.Log(string.Format(
             System.Globalization.CultureInfo.InvariantCulture,
-            "LAB hotfix wallStay={0} stretchStay={1} slowSmooth={2} wallDist={3:0.000} wallShift={11:0.000} " +
+            "LAB hotfix wallStay={0} stretchStay={1} slowSmooth={2} wallPinOK={17} goreOK={18} " +
+                "laserOK={25} motorOK={26} laserDx={27:0.000} motorSpeed={28:0.000} " +
+                "wallDist={3:0.000} wallShift={11:0.000} wallMovedDist={19:0.000} wallEndErr={20:0.000} " +
+                "goreIdx={21} goreLines={22} goreCreated={23} goreDestroyed={24} " +
                 "wallStart=({12:0.000},{13:0.000}) wallNow=({14:0.000},{15:0.000}){16} stretchDist={4:0.000} " +
                 "wires={5} slowDx={6:0.000} slowRatio={7:0.000} slowMaxJump={8:0.000} slowSamples={9} ts={10:0.000}",
             wallStay, stretchStay, slowSmooth, wallDist, stretchDist, hotWires, slowDx, slowRatio,
             slowMaxJump, slowXs.Count, Time.timeScale, wallShift, wallStart.x, wallStart.y, wallNow.x,
-            wallNow.y, fjDiag));
-        yield return Wait(baseT + 8.0);
+            wallNow.y, fjDiag, wallPinOK, goreOK, wallMovedDist, wallEndErr, goreIdx, goreLinesCount,
+            goreCreated, goreDestroyed, laserOK, motorOK, laserDx, motorSpeed));
+        yield return Wait(baseT + 17.2);
     }
 }

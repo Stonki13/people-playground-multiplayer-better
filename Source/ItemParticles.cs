@@ -48,6 +48,7 @@ namespace PlayLink
         const byte ItemFxNukeShockwave = 64;
         const byte ItemFxExhaust = 65;
         const byte ItemFxDeviceVisual = 66;
+        const byte ItemFxGoreString = 67;
 
         // Sub-types for ItemFxMisc (kind 44)
         const byte MiscTankShot = 0;
@@ -98,6 +99,8 @@ namespace PlayLink
             new Dictionary<JavelinBehaviour, float>();
         readonly Dictionary<LaserBehaviour, float> laserLastLengths =
             new Dictionary<LaserBehaviour, float>();
+        readonly Dictionary<LaserBehaviour, Vector3[]> laserHostPoints =
+            new Dictionary<LaserBehaviour, Vector3[]>();
         static readonly System.Reflection.FieldInfo
             javelinCoroThisField = AccessTools.Field(
                 AccessTools.EnumeratorMoveNext(AccessTools.Method(typeof(JavelinMissileBehaviour), "TakeOff"))
@@ -131,6 +134,13 @@ namespace PlayLink
         static RayCannonBehaviour activeRayCannon;
         static Vector2 activeRayCannonPos;
         static bool activeRayCannonHit;
+        static readonly System.Reflection.FieldInfo goreLinesField =
+            AccessTools.Field(typeof(GoreStringBehaviour), "lines");
+        readonly Dictionary<GoreStringBehaviour, int> hostGoreSeeds =
+            new Dictionary<GoreStringBehaviour, int>();
+        static bool goreRandomSaved;
+        static UnityEngine.Random.State goreSavedState;
+
         static readonly System.Reflection.FieldInfo
             rocketSeedField = AccessTools.Field(typeof(LaunchedRocketBehaviour), "Seed"),
             rocketFField = AccessTools.Field(typeof(LaunchedRocketBehaviour), "f"),
@@ -383,7 +393,118 @@ namespace PlayLink
             PatchIfFound(patch, AccessTools.Method(typeof(ScherbewerferBehaviour), "Launch"),
                          prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
 
+            // Gore strings (dismembered limb tissue strands)
+            PatchIfFound(patch, AccessTools.Method(typeof(GoreStringBehaviour), "CreateJoint"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeGoreStringCreate)),
+                         finalizer: new HarmonyMethod(typeof(Session), nameof(FinalizeGoreStringCreate)));
+            PatchIfFound(patch, AccessTools.Method(typeof(GoreStringBehaviour), "DestroyJoint"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeGoreStringDestroy)));
+            PatchIfFound(patch, AccessTools.Method(typeof(GoreStringBehaviour), "TryPlaySnapSound"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+
             PatchSpecialWeapons(patch);
+        }
+
+        static bool BeforeGoreStringCreate(GoreStringBehaviour __instance)
+        {
+            if (!Online || !__instance)
+                return true;
+            if (IsReplica)
+                return Main.applying;
+            if (Main.Host && !__instance.Joint && __instance.Other &&
+                __instance.GetComponent<Rigidbody2D>() &&
+                Main.TryLocateChildComponent(__instance, out int id, out int index))
+            {
+                int seed = unchecked(Time.frameCount * 73856093 ^ id * 19349663 ^ index * 83492791);
+                if (seed == 0)
+                    seed = 1;
+                Main.hostGoreSeeds[__instance] = seed;
+                goreSavedState = UnityEngine.Random.state;
+                goreRandomSaved = true;
+                UnityEngine.Random.InitState(seed);
+                Main.Send(DebrisFx, w =>
+                {
+                    w.Write(Finite(Time.unscaledTime, 1e9f));
+                    w.Write(ItemFxGoreString);
+                    w.Write(id);
+                    w.Write(index);
+                    w.Write(true);
+                    w.Write(seed);
+                });
+            }
+            return true;
+        }
+
+        static Exception FinalizeGoreStringCreate(Exception __exception)
+        {
+            if (goreRandomSaved)
+            {
+                goreRandomSaved = false;
+                UnityEngine.Random.state = goreSavedState;
+            }
+            return __exception;
+        }
+
+        static bool BeforeGoreStringDestroy(GoreStringBehaviour __instance)
+        {
+            if (Online && Main.Host && __instance)
+            {
+                bool hadActive = __instance.Joint ||
+                                 goreLinesField?.GetValue(__instance) != null ||
+                                 Main.hostGoreSeeds.ContainsKey(__instance);
+                Main.hostGoreSeeds.Remove(__instance);
+                if (hadActive && Main.TryLocateChildComponent(__instance, out int id, out int index))
+                {
+                    Main.Send(DebrisFx, w =>
+                    {
+                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                        w.Write(ItemFxGoreString);
+                        w.Write(id);
+                        w.Write(index);
+                        w.Write(false);
+                        w.Write(0);
+                    });
+                }
+            }
+            return true;
+        }
+
+        void SendAllGoreStringsTo()
+        {
+            if (!Host || !started)
+                return;
+            foreach (var pair in items)
+            {
+                int id = pair.Key;
+                var x = pair.Value;
+                if (!x.root)
+                    continue;
+                var strings = x.root.GetComponentsInChildren<GoreStringBehaviour>(true);
+                for (int i = 0; i < strings.Length; i++)
+                {
+                    var gs = strings[i];
+                    if (!gs || !gs.Joint || !gs.Other)
+                        continue;
+                    if (!hostGoreSeeds.TryGetValue(gs, out int seed))
+                    {
+                        seed = unchecked(id * 19349663 ^ i * 83492791);
+                        if (seed == 0)
+                            seed = 1;
+                        hostGoreSeeds[gs] = seed;
+                    }
+                    int idx = i;
+                    int sendSeed = seed;
+                    Send(DebrisFx, w =>
+                    {
+                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                        w.Write(ItemFxGoreString);
+                        w.Write(id);
+                        w.Write(idx);
+                        w.Write(true);
+                        w.Write(sendSeed);
+                    });
+                }
+            }
         }
 
         static bool BlockReplicaOnly() => !IsReplica;
@@ -1999,6 +2120,7 @@ namespace PlayLink
             beamFlashes.Clear();
             javelinLastLengths.Clear();
             laserLastLengths.Clear();
+            laserHostPoints.Clear();
             hostRocketIds.Clear();
             foreach (var go in replicaRockets.Values)
                 if (go)
@@ -2014,6 +2136,8 @@ namespace PlayLink
             activeRocketObj = null;
             activeRayCannon = null;
             activeRayCannonHit = false;
+            hostGoreSeeds.Clear();
+            goreRandomSaved = false;
             ClearSpecialWeapons();
         }
 
@@ -2063,7 +2187,8 @@ namespace PlayLink
                     if (!j || !j.Laser || !j.Laser.enabled || !j.RayStart)
                         continue;
                     Vector2 origin = j.RayStart.position;
-                    Vector2 dir = j.RayStart.right;
+                    Vector2 dir = j.RayStart.TransformVector(Vector3.right);
+                    dir = dir.sqrMagnitude > 1e-6f ? dir.normalized : (Vector2)j.RayStart.right;
                     float dist = 100f;
                     var hit = Physics2D.Raycast(origin, dir, dist, j.LayerMask);
                     if (hit.collider)
@@ -2084,14 +2209,30 @@ namespace PlayLink
                     if (!l || !l.Activated || !l.LineRenderer || !l.LineRenderer.enabled)
                         continue;
                     Vector2 origin = l.transform.TransformPoint(l.barrelPosition);
-                    Vector2 dir = l.transform.TransformDirection(l.barrelDirection).normalized;
-                    float dist = Mathf.Max(0.1f, l.Range);
-                    var hit = Physics2D.Raycast(origin, dir, dist, l.LayersToHit);
+                    Vector2 dir = (Vector2)l.transform.TransformDirection(l.barrelDirection) *
+                                  (l.transform.lossyScale.x < 0f ? -1f : 1f);
+                    if (dir.sqrMagnitude > 1e-6f)
+                        dir.Normalize();
+                    if (laserHostPoints.TryGetValue(l, out var pts) && pts != null && pts.Length >= 3)
+                    {
+                        pts[0] = origin;
+                        l.LineRenderer.useWorldSpace = true;
+                        l.LineRenderer.positionCount = pts.Length;
+                        l.LineRenderer.SetPositions(pts);
+                        Vector3 endPt = pts[pts.Length - 1];
+                        if (l.ImpactParticles)
+                            l.ImpactParticles.transform.position = endPt;
+                        if (l.SmokeParticles)
+                            l.SmokeParticles.transform.position = endPt;
+                        continue;
+                    }
+                    float maxDist = Mathf.Max(0.1f, l.Range);
+                    if (laserLastLengths.TryGetValue(l, out float hostLen))
+                        maxDist = Mathf.Clamp(hostLen, 0.05f, maxDist);
+                    float dist = maxDist;
+                    var hit = Physics2D.Raycast(origin, dir, maxDist, l.LayersToHit);
                     if (hit.collider)
                         dist = hit.distance;
-                    else if (laserLastLengths.TryGetValue(l, out float prevLen))
-                        dist = Mathf.Clamp(prevLen, 0.2f, l.Range);
-                    laserLastLengths[l] = dist;
                     Vector2 end = origin + dir * dist;
                     l.LineRenderer.useWorldSpace = true;
                     l.LineRenderer.positionCount = 2;
@@ -2612,6 +2753,45 @@ namespace PlayLink
             else if (kind >= ItemFxArchelixShot && kind <= ItemFxDeviceVisual)
             {
                 ReadSpecialWeaponFx(time, kind, id, index, r);
+            }
+            else if (kind == ItemFxGoreString)
+            {
+                bool create = r.ReadBoolean();
+                int seed = r.ReadInt32();
+                QueueFx(time, () =>
+                {
+                    if (!items.TryGetValue(id, out var x))
+                        return;
+                    var gs = FindChildComponent<GoreStringBehaviour>(x, index);
+                    if (!gs)
+                        return;
+                    if (create)
+                    {
+                        if (UserPreferenceManager.Current.GorelessMode ||
+                            !UserPreferenceManager.Current.DismembermentLooseTissue)
+                            return;
+                        if (!gs.Joint && gs.Other && gs.GetComponent<Rigidbody2D>())
+                        {
+                            var prevState = UnityEngine.Random.state;
+                            bool prevApplying = applying;
+                            UnityEngine.Random.InitState(seed);
+                            applying = true;
+                            try
+                            {
+                                gs.CreateJoint();
+                            }
+                            finally
+                            {
+                                applying = prevApplying;
+                                UnityEngine.Random.state = prevState;
+                            }
+                        }
+                    }
+                    else if (gs.Joint || goreLinesField?.GetValue(gs) != null)
+                    {
+                        gs.DestroyJoint();
+                    }
+                });
             }
             else if (kind == ItemFxGenericState)
             {
@@ -3229,6 +3409,36 @@ namespace PlayLink
         readonly Dictionary<ChainsawBehaviour, ChainsawWatch> hostChainsaws =
             new Dictionary<ChainsawBehaviour, ChainsawWatch>();
 
+        sealed class CosmeticRotWatch
+        {
+            public bool shouldRotate;
+            public float speedTarget;
+            public float dampening;
+            public float lastSent;
+        }
+        sealed class ReplicaCosmeticRot
+        {
+            public bool shouldRotate;
+            public float speedTarget;
+            public float dampening;
+        }
+        readonly Dictionary<CosmeticRotationBehaviour, CosmeticRotWatch> hostCosmeticRots =
+            new Dictionary<CosmeticRotationBehaviour, CosmeticRotWatch>();
+        readonly Dictionary<CosmeticRotationBehaviour, ReplicaCosmeticRot> replicaCosmeticRots =
+            new Dictionary<CosmeticRotationBehaviour, ReplicaCosmeticRot>();
+
+        static bool BeforeCosmeticRotationUpdate(CosmeticRotationBehaviour __instance)
+        {
+            if (IsReplica && __instance &&
+                Main.replicaCosmeticRots.TryGetValue(__instance, out var st))
+            {
+                __instance.ShouldRotate = st.shouldRotate;
+                __instance.RotationSpeedTarget = st.speedTarget;
+                __instance.Dampening = st.dampening;
+            }
+            return true;
+        }
+
         sealed class TvWatch
         {
             public bool activated;
@@ -3349,6 +3559,14 @@ namespace PlayLink
                 if (!specialLateDriver)
                     specialLateDriver = gameObject.AddComponent<SpecialFxLateDriver>();
             }
+
+            // Cosmetic rotation (BoatMotor, Fan, Centrifuge, Hovercar)
+            PatchIfFound(patch, AccessTools.Method(typeof(CosmeticRotationBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeCosmeticRotationUpdate)));
+            PatchIfFound(patch, AccessTools.Method(typeof(BoatMotorBehaviour), "FixedUpdate"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(FanBehaviour), "FixedUpdate"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
 
             // 1. ArchelixCasterBehaviour & ArchelixCasterBoltBehaviour
             PatchIfFound(patch, AccessTools.Method(typeof(ArchelixCasterBehaviour), "Use",
@@ -4902,6 +5120,48 @@ namespace PlayLink
                                    w.Write(pitch);
                                });
             }
+
+            // 8h. CosmeticRotationBehaviour (BoatMotor, Fan, Centrifuge, Hovercar)
+            var rots = root.GetComponentsInChildren<CosmeticRotationBehaviour>(true);
+            for (int i = 0; i < rots.Length; i++)
+            {
+                var cr = rots[i];
+                if (!cr)
+                    continue;
+                bool rotOn = cr.ShouldRotate;
+                float spd = Finite(cr.RotationSpeedTarget, 50000f);
+                float damp = Finite(cr.Dampening, 100f);
+                if (!hostCosmeticRots.TryGetValue(cr, out var st))
+                {
+                    st = new CosmeticRotWatch { shouldRotate = rotOn, speedTarget = spd, dampening = damp };
+                    hostCosmeticRots[cr] = st;
+                    if (!rotOn)
+                        continue;
+                }
+                bool changed = rotOn != st.shouldRotate ||
+                               Mathf.Abs(spd - st.speedTarget) >= 5f ||
+                               (spd == 0f && st.speedTarget != 0f) ||
+                               Mathf.Abs(damp - st.dampening) >= 0.08f ||
+                               (forceFirst && rotOn);
+                if (!changed)
+                    continue;
+                st.shouldRotate = rotOn;
+                st.speedTarget = spd;
+                st.dampening = damp;
+                st.lastSent = now;
+                int idx = i;
+                Send(DebrisFx, w =>
+                               {
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(ItemFxDeviceVisual);
+                                   w.Write(id);
+                                   w.Write(idx);
+                                   w.Write((byte)4); // cosmetic rotation
+                                   w.Write(rotOn);
+                                   w.Write(spd);
+                                   w.Write(damp);
+                               });
+            }
         }
 
         // ---- Guest per-frame visual update (bolts) ----
@@ -5373,10 +5633,12 @@ namespace PlayLink
             hostTvs.Clear();
             hostJukeboxes.Clear();
             hostRadios.Clear();
+            hostCosmeticRots.Clear();
             replicaPhysGuns.Clear();
             replicaWormStaffs.Clear();
             replicaTempRays.Clear();
             replicaChainsaws.Clear();
+            replicaCosmeticRots.Clear();
             replicaJukeboxChaos.Clear();
             cachedReactorArcs = null;
             cachedReactorArcCount = -1;
@@ -6299,6 +6561,31 @@ namespace PlayLink
                         {
                             src.Stop();
                         }
+                    });
+                }
+                else if (sub == 4) // CosmeticRotationBehaviour
+                {
+                    bool rotOn = r.ReadBoolean();
+                    float spd = Number(r, 50000f);
+                    float damp = Number(r, 100f);
+                    QueueFx(time, () =>
+                    {
+                        if (!items.TryGetValue(id, out var x))
+                            return;
+                        var cr = FindChildComponent<CosmeticRotationBehaviour>(x, index);
+                        if (!cr)
+                            return;
+                        if (!replicaCosmeticRots.TryGetValue(cr, out var st))
+                        {
+                            st = new ReplicaCosmeticRot();
+                            replicaCosmeticRots[cr] = st;
+                        }
+                        st.shouldRotate = rotOn;
+                        st.speedTarget = spd;
+                        st.dampening = damp;
+                        cr.ShouldRotate = rotOn;
+                        cr.RotationSpeedTarget = spd;
+                        cr.Dampening = damp;
                     });
                 }
             }

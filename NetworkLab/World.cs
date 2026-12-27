@@ -19,6 +19,7 @@ public partial class Lab
     static int human;
     static bool hotfixDragReleased;
     static double hotfixDragStart = -1;
+    static Vector2 hotfixDragTarget = new Vector2(0, 9);
     static Vector2 grabbed;
     static IDictionary Items => (IDictionary)Field("items");
     static T Get<T>(object item, string name) => (T)AccessTools.Field(item.GetType(), name).GetValue(item);
@@ -65,7 +66,7 @@ public partial class Lab
             if (Time.unscaledTime >= next && (int)Field("intent") > 0)
             {
                 next = Time.unscaledTime + 1f / 60;
-                Call("SendPointer", new Vector2(0, 9), (byte)1, (int)Field("intent"), 0, false);
+                Call("SendPointer", hotfixDragTarget, (byte)1, (int)Field("intent"), 0, false);
             }
             return false;
         }
@@ -73,7 +74,7 @@ public partial class Lab
         {
             hotfixDragReleased = true;
             AccessTools.Field(st, "intent").SetValue(s, -1);
-            Call("SendPointer", new Vector2(0, 9), (byte)0, -1, 0, true);
+            Call("SendPointer", hotfixDragTarget, (byte)0, -1, 0, true);
             return false;
         }
         if (!host && ((t >= 56 && t < 58) || (t >= 60 && t < 62)))

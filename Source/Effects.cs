@@ -35,6 +35,8 @@ namespace PlayLink
             public Color color;
             public Vector2 p0, p1;
             public bool hasBeam;
+            public int ptCount;
+            public int ptHash;
             public float lastSent;
         }
         readonly Dictionary<Component, FxToggleState> fxStates = new Dictionary<Component, FxToggleState>();
@@ -1231,15 +1233,34 @@ namespace PlayLink
                         continue;
                     bool on = l.Activated && l.enabled;
                     Vector2 p0 = Vector2.zero, p1 = Vector2.zero;
+                    Vector2[] beamPts = null;
+                    int ptHash = 0;
                     bool hasBeam = on && l.LineRenderer && l.LineRenderer.positionCount >= 2;
                     if (hasBeam)
                     {
-                        p0 = l.LineRenderer.GetPosition(0);
-                        p1 = l.LineRenderer.GetPosition(l.LineRenderer.positionCount - 1);
+                        int n = Math.Min(l.LineRenderer.positionCount, 32);
+                        beamPts = new Vector2[n];
+                        bool ws = l.LineRenderer.useWorldSpace;
+                        Transform lt = l.LineRenderer.transform;
+                        int h = n;
+                        for (int k = 0; k < n; k++)
+                        {
+                            Vector3 raw = l.LineRenderer.GetPosition(k);
+                            Vector2 wp = ws ? (Vector2)raw : (Vector2)lt.TransformPoint(raw);
+                            beamPts[k] = wp;
+                            h = unchecked(h * 397 ^ Mathf.RoundToInt(wp.x * 20f));
+                            h = unchecked(h * 397 ^ Mathf.RoundToInt(wp.y * 20f));
+                        }
+                        ptHash = h;
+                        p0 = beamPts[0];
+                        p1 = beamPts[n - 1];
                     }
+                    Color beamColor = on && l.LineRenderer ? l.LineRenderer.startColor : l.UserSetColour;
+                    int ptCount = beamPts != null ? beamPts.Length : 0;
                     bool changed = !fxStates.TryGetValue(l, out var prev) || prev.on != on ||
-                                   prev.color != l.UserSetColour ||
-                                   (on && ((p0 - prev.p0).sqrMagnitude > 0.0025f ||
+                                   prev.color != beamColor || prev.ptCount != ptCount ||
+                                   (on && (prev.ptHash != ptHash ||
+                                           (p0 - prev.p0).sqrMagnitude > 0.0025f ||
                                            (p1 - prev.p1).sqrMagnitude > 0.0025f) &&
                                     now - prev.lastSent >= 0.05f);
                     if (changed)
@@ -1247,13 +1268,15 @@ namespace PlayLink
                         fxStates[l] = new FxToggleState
                         {
                             on = on,
-                            color = l.UserSetColour,
+                            color = beamColor,
                             p0 = p0,
                             p1 = p1,
                             hasBeam = hasBeam,
+                            ptCount = ptCount,
+                            ptHash = ptHash,
                             lastSent = now
                         };
-                        SendToggleFx(0, id, i, on, l.UserSetColour, hasBeam, p0, p1);
+                        SendToggleFx(0, id, i, on, beamColor, hasBeam, beamPts);
                     }
                 }
 
@@ -1306,11 +1329,11 @@ namespace PlayLink
             if (fxStates.TryGetValue(c, out var prev) && prev.on == on && prev.color == col)
                 return;
             fxStates[c] = new FxToggleState { on = on, color = col, lastSent = now };
-            SendToggleFx(subKind, id, index, on, col, false, Vector2.zero, Vector2.zero);
+            SendToggleFx(subKind, id, index, on, col, false, null);
         }
 
-        void SendToggleFx(byte subKind, int id, int index, bool on, Color col, bool hasBeam, Vector2 p0,
-                          Vector2 p1)
+        void SendToggleFx(byte subKind, int id, int index, bool on, Color col, bool hasBeam,
+                          Vector2[] beamPts)
         {
             Send(DebrisFx, w =>
                            {
@@ -1320,15 +1343,18 @@ namespace PlayLink
                                w.Write(index);
                                w.Write(subKind);
                                w.Write(on);
-                               w.Write(Finite(col.r, 2f));
-                               w.Write(Finite(col.g, 2f));
-                               w.Write(Finite(col.b, 2f));
+                               w.Write(Finite(col.r, 50f));
+                               w.Write(Finite(col.g, 50f));
+                               w.Write(Finite(col.b, 50f));
                                w.Write(Finite(col.a, 2f));
-                               w.Write(hasBeam);
-                               if (hasBeam)
+                               bool sendPts = hasBeam && beamPts != null && beamPts.Length >= 2;
+                               w.Write(sendPts);
+                               if (sendPts)
                                {
-                                   Point(w, p0);
-                                   Point(w, p1);
+                                   int cnt = Math.Min(beamPts.Length, 32);
+                                   w.Write((byte)cnt);
+                                   for (int k = 0; k < cnt; k++)
+                                       Point(w, beamPts[k]);
                                }
                            });
         }
@@ -2217,11 +2243,19 @@ namespace PlayLink
             {
                 byte subKind = r.ReadByte();
                 bool on = r.ReadBoolean();
-                var col = new Color(Number(r, 2f), Number(r, 2f), Number(r, 2f), Number(r, 2f));
+                var col = new Color(Number(r, 50f), Number(r, 50f), Number(r, 50f), Number(r, 2f));
                 bool hasBeam = r.ReadBoolean();
-                Vector2 p0 = hasBeam ? Point(r) : Vector2.zero;
-                Vector2 p1 = hasBeam ? Point(r) : Vector2.zero;
-                QueueFx(time, () => ApplyToggleFx(subKind, id, index, on, col, hasBeam, p0, p1));
+                Vector2[] beamPts = null;
+                if (hasBeam)
+                {
+                    byte cnt = r.ReadByte();
+                    if (cnt > 32)
+                        return;
+                    beamPts = new Vector2[cnt];
+                    for (int k = 0; k < cnt; k++)
+                        beamPts[k] = Point(r);
+                }
+                QueueFx(time, () => ApplyToggleFx(subKind, id, index, on, col, hasBeam, beamPts));
             }
             else if (kind == 21)
             {
@@ -2287,8 +2321,8 @@ namespace PlayLink
             }
         }
 
-        void ApplyToggleFx(byte subKind, int id, int index, bool on, Color col, bool hasBeam, Vector2 p0,
-                           Vector2 p1)
+        void ApplyToggleFx(byte subKind, int id, int index, bool on, Color col, bool hasBeam,
+                           Vector2[] beamPts)
         {
             if (!items.TryGetValue(id, out var x) || !x.root || index < 0)
                 return;
@@ -2303,26 +2337,50 @@ namespace PlayLink
                     var l = lasers[index];
                     l.Activated = on;
                     l.UserSetColour = col;
+                    bool validPts = on && hasBeam && beamPts != null && beamPts.Length >= 2;
+                    Vector2 endPt = validPts ? beamPts[beamPts.Length - 1] : Vector2.zero;
                     if (l.LineRenderer)
                     {
                         l.LineRenderer.enabled = on;
-                        if (hasBeam)
+                        if (validPts)
                         {
-                            l.LineRenderer.positionCount = 2;
-                            l.LineRenderer.SetPosition(0, p0);
-                            l.LineRenderer.SetPosition(1, p1);
+                            l.LineRenderer.useWorldSpace = true;
+                            l.LineRenderer.positionCount = beamPts.Length;
+                            for (int k = 0; k < beamPts.Length; k++)
+                                l.LineRenderer.SetPosition(k, beamPts[k]);
                             l.LineRenderer.startColor = col;
                             l.LineRenderer.endColor = col;
+                            if (beamPts.Length >= 3)
+                            {
+                                var pts3 = new Vector3[beamPts.Length];
+                                for (int k = 0; k < beamPts.Length; k++)
+                                    pts3[k] = beamPts[k];
+                                laserHostPoints[l] = pts3;
+                                laserLastLengths.Remove(l);
+                            }
+                            else
+                            {
+                                laserHostPoints.Remove(l);
+                                laserLastLengths[l] = Vector2.Distance(beamPts[0], beamPts[1]);
+                            }
                         }
+                        else if (!on)
+                        {
+                            laserHostPoints.Remove(l);
+                            laserLastLengths.Remove(l);
+                        }
+                    }
+                    else if (!on)
+                    {
+                        laserHostPoints.Remove(l);
+                        laserLastLengths.Remove(l);
                     }
                     if (l.ImpactParticles)
                     {
                         if (on)
                         {
-                            if (hasBeam)
-                                l.ImpactParticles.transform.position = l.LineRenderer.useWorldSpace
-                                    ? (Vector3)p1
-                                    : l.LineRenderer.transform.TransformPoint(p1);
+                            if (validPts)
+                                l.ImpactParticles.transform.position = endPt;
                             if (!l.ImpactParticles.isPlaying)
                                 l.ImpactParticles.Play();
                         }
@@ -2333,10 +2391,8 @@ namespace PlayLink
                     {
                         if (on)
                         {
-                            if (hasBeam)
-                                l.SmokeParticles.transform.position = l.LineRenderer.useWorldSpace
-                                    ? (Vector3)p1
-                                    : l.LineRenderer.transform.TransformPoint(p1);
+                            if (validPts)
+                                l.SmokeParticles.transform.position = endPt;
                             if (!l.SmokeParticles.isPlaying)
                                 l.SmokeParticles.Play();
                         }
