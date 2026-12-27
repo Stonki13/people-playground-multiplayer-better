@@ -296,6 +296,12 @@ public partial class Lab
         yield return Wait(27.5);
         if (host && Root(human))
             Root(human).GetComponentInChildren<PhysicalBehaviour>().Ignite(true);
+        // Ballistic spread can miss. Seed one reproducible wound before testing healing.
+        if (host && Root(human))
+        {
+            var limb = Root(human).GetComponentInChildren<LimbBehaviour>();
+            limb.SkinMaterialHandler.AddDamagePoint(DamageType.Bullet, limb.transform.position, 60f);
+        }
         // Healing in the game scales wounds in place, so do the same and expect the guest to follow.
         yield return Wait(28.6);
         if (host && Root(human))

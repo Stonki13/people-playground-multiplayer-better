@@ -1,8 +1,8 @@
 # People Playground Multiplayer Better
 
-**PlayLink 2.2** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
+**PlayLink 2.3** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
 
-**[Download the installer](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Setup.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.2.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
+**[Download the installer](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Setup.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.3.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
 ## Install
 
@@ -25,7 +25,7 @@ If joining fails, verify the map, game version and Steam login. Disconnect befor
 
 ## Cursor players
 
-You play as the cursor. The host is mint and the guest is amber. Steam sessions show the other player's Steam name. LAN uses role labels. Click rings, tool labels and edge arrows show what your partner is doing, even when your cameras differ. F4 reopens the lobby panel. Both players need 2.2 because the network protocol changed.
+You play as the cursor. The host is mint and the guest is amber. Steam sessions show the other player's Steam name. LAN uses role labels. Click rings, tool labels and edge arrows show what your partner is doing, even when your cameras differ. F4 reopens the lobby panel. Both players need 2.3 because the network protocol changed.
 
 Cursor updates run independently of the 30 Hz world stream, up to 60 Hz. On Steam, button transitions use reliable messages and motion uses sequenced, disposable samples. Every sample includes the current grab target. A release, loss of focus or 450 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
 
@@ -37,7 +37,7 @@ The host uses the game's own controls, manages pause and saves the authoritative
 
 | Input | Guest action |
 | --- | --- |
-| Q / E | Spawn a catalog item in either direction |
+| Q / E | Spawn a catalog item or saved contraption in either direction |
 | Left drag | Move a body near its center |
 | F / hold F | Activate or fire, including repeated fire for automatic weapons |
 | Delete | Remove the targeted object or cut the nearest wire in wire mode |
@@ -46,9 +46,11 @@ The host uses the game's own controls, manages pause and saves the authoritative
 | Backspace | Return to drag mode |
 | F4 | Show or hide PlayLink |
 
-**Contraptions.** The host can paste a vanilla build and the guest receives its supported objects and wire geometry. For a guest paste, both players select the same saved contraption first. PlayLink checks the file hash and the host instantiates its local copy. No save files cross the network. A previously saved local build may need to be copied into the isolated game's Contraptions folder. Workshop downloads must finish before selecting them.
+**Contraptions.** The host can paste a vanilla build and the guest receives its supported objects and wire geometry. Guests can select their own saved build and press Q or E. The host can leave their selection alone. PlayLink uses the host's local copy when the file matches. Otherwise it rebuilds supported vanilla parts, poses, frozen bodies and connections from a limited description. Custom settings, mod components and unsupported joints may differ or be skipped. No save files cross the network. A previously saved local build may need to be copied into the isolated game's Contraptions folder. Workshop downloads must finish before selecting them.
 
 **Weapons.** The host runs gunfire, hit detection, recoil and damage. Guests receive shot events, muzzle and sound cues, impact lines, projectile sprite positions, limb state and wound updates. Wire logic and joints run on the host. The guest attaches wire ends to the bodies it is drawing. Broken bones, wounds, healing and fire are decided only by the host.
+
+**Menus and effects.** Esc opens your own menu while the session keeps running. The host controls pause and slow motion. PlayLink shares weather and floodlight settings and relays explosion, blood impact and lightning cues. Shots and impacts follow the guest's delayed playback. Local graphics and gore settings still apply.
 
 ## Scope and testing
 

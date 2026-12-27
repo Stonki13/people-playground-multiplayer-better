@@ -42,7 +42,7 @@ namespace PlayLink
                 (!host && (parts.Length != 2 || parts[1].Length != 32)))
                 throw new Exception("Invalid private address or invite");
             Code = ip + "/" + (host ? Guid.NewGuid().ToString("N") : parts[1]);
-            var hello = Encoding.UTF8.GetBytes("PL6|" + Code + "|" + map);
+            var hello = Encoding.UTF8.GetBytes("PL7|" + Code + "|" + map);
             if (host)
             {
                 server = new TcpListener(ip, Port);

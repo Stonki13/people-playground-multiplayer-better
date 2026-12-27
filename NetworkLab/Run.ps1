@@ -14,7 +14,7 @@ $LabRoot=(Resolve-Path $LabRoot).Path
 Write-Host "Keeping test copies and logs in $LabRoot"
 $managed=Join-Path $Game 'People Playground_Data\Managed'
 $core=Join-Path $Game 'BepInEx\core'
-$refs='mscorlib','System','System.Core','netstandard','UnityEngine','UnityEngine.CoreModule','UnityEngine.Physics2DModule','Assembly-CSharp','Assembly-CSharp-firstpass' | ForEach-Object { "/reference:$managed\$_.dll" }
+$refs='mscorlib','System','System.Core','netstandard','UnityEngine','UnityEngine.CoreModule','UnityEngine.Physics2DModule','UnityEngine.ParticleSystemModule','Assembly-CSharp','Assembly-CSharp-firstpass' | ForEach-Object { "/reference:$managed\$_.dll" }
 $refs+="/reference:$core\BepInEx.dll"
 $refs+="/reference:$core\0Harmony.dll"
 $sdk=dotnet --version
@@ -80,9 +80,15 @@ if($Scenario -contains 'world'){
         if(!$motion -or (Read-Number $motion 'jump') -gt 0.2){$problems+="Remote motion jumps in profile $k"}
     }
     if(!$wires -or (Read-Number $wires 'wires') -ne 10 -or (Read-Number $wires 'gap') -gt 0.001){$problems+='Wire ends left their bodies'}
+    if($results -notcontains 'LAB menu live=True resumed=True nativeBlocked=True spring=True'){$problems+='Guest menu, selection or spring check failed'}
+    if(!($logs['world/host'] -like 'LAB menu live=True resumed=True*')){$problems+='Host menu froze time'}
+    foreach($role in 'host','guest'){
+        if($logs["world/$role"] -notcontains 'LAB linked=True'){$problems+="Flipped paste or spring attachment failed on $role"}
+        if(!($logs["world/$role"] -like 'LAB parity parts=2 wires=1 blasts=1 env=True')){$problems+="Guest paste, blast or weather mismatch on $role"}
+    }
     $state=$results | Where-Object {$_ -like 'LAB world *'}
     if(!$state -or (Read-Number $state 'differs') -ne 0 -or (Read-Number $state 'wounds') -lt 1){$problems+='Worlds differ'}
-    else{foreach($field in 'position','angle','health','wound'){if((Read-Number $state $field) -gt $(if($field -in 'wound','health'){0.1}else{0.01})){$problems+="Worlds differ in $field"}}}
+    else{foreach($field in 'position','angle','health','wound'){if((Read-Number $state $field) -gt $(if($field -eq 'health'){0.1}else{0.01})){$problems+="Worlds differ in $field"}}}
 }
 if($problems){throw ($problems -join '; ')}
 Write-Host 'PASS two-player network lab'

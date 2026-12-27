@@ -15,12 +15,12 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("PlayLink Setup")]
 [assembly: AssemblyProduct("PlayLink")]
-[assembly: AssemblyVersion("2.2.0.0")]
-[assembly: AssemblyFileVersion("2.2.0.0")]
+[assembly: AssemblyVersion("2.3.0.0")]
+[assembly: AssemblyFileVersion("2.3.0.0")]
 
 static class Setup
 {
-    public const string Version = "2.2.0";
+    public const string Version = "2.3.0";
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\PlayLink";
     static readonly string[] Payload = { "PlayLink.dll", "Launch.ps1", "README.md" };
     static readonly string[] Personal = { "Contraptions", "Mods", "stats", "config.json" };

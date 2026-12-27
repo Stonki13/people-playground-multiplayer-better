@@ -10,7 +10,7 @@ using BepInEx;
 
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "2.2.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "2.3.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -88,6 +88,7 @@ namespace PlayLink
             Steamworks.SteamMatchmaking.OnLobbyInvite += Offered;
             Application.runInBackground = true;
             var patch = new Harmony("playlink.coop");
+            PatchWorld(patch);
             patch.Patch(AccessTools.Method(typeof(CatalogBehaviour), "Spawn",
                                            new[] { typeof(SpawnableAsset), typeof(bool) }),
                         prefix: new HarmonyMethod(typeof(Session), nameof(Intercept)));
@@ -168,6 +169,7 @@ namespace PlayLink
         }
         void End(string message)
         {
+            LeaveWorld();
             repairs = 0;
             ResetPointers();
             ClearExtras();
@@ -324,7 +326,7 @@ namespace PlayLink
             w.Write(Time.unscaledTime);
             WriteWires(w);
             WriteMissiles(w);
-            w.Write(Global.main.Paused);
+            WriteWorld(w);
             w.Write(items.Count);
             foreach (var pair in items)
             {
@@ -347,6 +349,7 @@ namespace PlayLink
                     w.Write(b.transform.localScale.y);
                     w.Write(p ? p.Charge : 0f);
                     w.Write(p ? p.BurnProgress : 0f);
+                    w.Write(p ? p.BurnIntensity : 0f);
                     w.Write(p ? p.Temperature : 0f);
                     var limb = x.limbs[i];
                     w.Write(limb ? limb.Health : 0f);
@@ -360,7 +363,7 @@ namespace PlayLink
             var frame = BeginFrame(r);
             ReadWires(r);
             ReadMissiles(r, frame);
-            remotePaused = r.ReadBoolean();
+            ReadWorld(r);
             int n = r.ReadInt32();
             if (n != items.Count)
                 throw new IOException("World changed");
@@ -393,7 +396,7 @@ namespace PlayLink
                     var p = Point(r);
                     float angle = Number(r);
                     float sx = Number(r), sy = Number(r), charge = Number(r, 1e15f);
-                    float burn = Number(r), temp = Number(r, 1e12f);
+                    float burn = Number(r), intensity = Number(r), temp = Number(r, 1e12f);
                     float health = Number(r, float.MaxValue);
                     byte flags = r.ReadByte();
                     var pose = new Vector3(p.x, p.y, angle);
@@ -431,6 +434,7 @@ namespace PlayLink
                         }
                         if ((flags & 1) == 0 && phys.OnFire)
                             phys.Extinguish();
+                        phys.BurnIntensity = intensity;
                     }
                     var limb = x.limbs[i];
                     if (limb)
@@ -458,6 +462,11 @@ namespace PlayLink
                     if (op == State)
                     {
                         Apply(r);
+                        return;
+                    }
+                    if (op >= Blast && op <= Bolt)
+                    {
+                        ReadEffect(op, r);
                         return;
                     }
                     if (op == Notice)
@@ -709,6 +718,7 @@ namespace PlayLink
                 if (!started)
                 {
                     started = true;
+                    EnterWorld();
                     show = false;
                 }
                 for (int i = 0; i < 80 && link.Receive(out var frame); i++)
@@ -717,6 +727,7 @@ namespace PlayLink
                     ProcessActions();
                 if (Guest)
                     Controls();
+                WeatherEffects();
                 TickPointer();
                 AnimatePointer();
                 if (!Host || Time.unscaledTime < next)
@@ -742,6 +753,7 @@ namespace PlayLink
             {
                 RenderWorld();
                 RenderWires();
+                DrawEffects();
                 WirePreview();
             }
         }

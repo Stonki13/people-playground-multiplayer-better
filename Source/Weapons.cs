@@ -29,6 +29,7 @@ namespace PlayLink
                 Main.shots++;
                 Main.Send(Shot, w =>
                                 {
+                                    w.Write(Time.unscaledTime);
                                     w.Write(pair.Key);
                                     w.Write(index);
                                     Point(w, __instance.BarrelPosition);
@@ -59,6 +60,7 @@ namespace PlayLink
                         impacts++;
                         Send(Impact, w =>
                                      {
+                                         w.Write(Time.unscaledTime);
                                          Point(w, gun.BarrelPosition);
                                          Point(w, p.Position);
                                      });
@@ -138,17 +140,25 @@ namespace PlayLink
             if (op == Impact)
             {
                 impacts++;
-                var line = NewLine("Impact");
-                line.startColor = new Color(1, .74f, .25f);
-                line.endColor = new Color(1, .55f, .13f, .3f);
-                line.widthMultiplier = .025f;
-                line.positionCount = 2;
-                line.SetPosition(0, Point(r));
-                line.SetPosition(1, Point(r));
-                Destroy(line.gameObject, .055f);
+                float stamp = Number(r, 1e9f);
+                var from = Point(r);
+                var to = Point(r);
+                QueueFx(stamp, () =>
+                               {
+                                   var line = NewLine("Impact");
+                                   line.startColor = new Color(1, .74f, .25f);
+                                   line.endColor = new Color(1, .55f, .13f, .3f);
+                                   line.widthMultiplier = .025f;
+                                   line.positionCount = 2;
+                                   line.SetPosition(0, from);
+                                   line.SetPosition(1, to);
+                                   Destroy(line.gameObject, .055f);
+                               });
                 return;
             }
-            var x = items[r.ReadInt32()];
+            float firedAt = op == Shot ? Number(r, 1e9f) : 0;
+            if (!items.TryGetValue(r.ReadInt32(), out var x))
+                return;
             int i = r.ReadInt32();
             if (op == Damage)
             {
@@ -177,21 +187,34 @@ namespace PlayLink
                 shots++;
                 var p = Point(r);
                 var d = Point(r);
-                var audio =
-                    AccessTools.Field(typeof(FirearmBehaviour), "audioSource").GetValue(gun) as AudioSource;
-                if (!gun.Muted && audio && gun.ShotSounds?.Length > 0)
-                    audio.PlayOneShot(gun.ShotSounds[0]);
-                var flash =
-                    AccessTools.Field(typeof(FirearmBehaviour), "flash").GetValue(gun) as ParticleSystem;
-                if (flash)
-                {
-                    flash.transform.position = p;
-                    flash.transform.right = d;
-                    flash.Play();
-                }
-                else if (gun.MuzzleFlashEffectOverride)
-                    Instantiate(gun.MuzzleFlashEffectOverride, (Vector3)p, gun.transform.rotation)
-                        .transform.right = d;
+                QueueFx(firedAt,
+                        () =>
+                        {
+                            if (!gun)
+                                return;
+                            var audio = AccessTools.Field(typeof(FirearmBehaviour), "audioSource")
+                                            .GetValue(gun) as AudioSource;
+                            if (!gun.Muted && gun.ShotSounds?.Length > 0)
+                            {
+                                var sound =
+                                    gun.ShotSounds[UnityEngine.Random.Range(0, gun.ShotSounds.Length)];
+                                if (sound && audio && audio.isActiveAndEnabled)
+                                    audio.PlayOneShot(sound);
+                                else if (sound)
+                                    AudioSource.PlayClipAtPoint(sound, p, gun.ShotVolume);
+                            }
+                            var flash = AccessTools.Field(typeof(FirearmBehaviour), "flash")
+                                            .GetValue(gun) as ParticleSystem;
+                            if (flash)
+                            {
+                                flash.transform.position = p;
+                                flash.transform.right = d;
+                                flash.Play();
+                            }
+                            else if (gun.MuzzleFlashEffectOverride)
+                                Instantiate(gun.MuzzleFlashEffectOverride, (Vector3)p, gun.transform.rotation)
+                                    .transform.right = d;
+                        });
                 return;
             }
             var launcher = x.launchers[i];
@@ -242,8 +265,10 @@ namespace PlayLink
                     var p = points[i];
                     hash = (hash * 397) ^ p.x.GetHashCode();
                     hash = (hash * 397) ^ p.y.GetHashCode();
-                    hash = (hash * 397) ^ Mathf.RoundToInt(Mathf.Clamp(p.z, -1000, 1000) * 20);
-                    hash = (hash * 397) ^ (int)p.w;
+                    hash = (hash * 397) ^
+                           (Global.main.Paused ? p.z.GetHashCode()
+                                               : Mathf.RoundToInt(Mathf.Clamp(p.z, -1000, 1000) * 20));
+                    hash = (hash * 397) ^ p.w.GetHashCode();
                 }
                 return hash == 0 ? 1 : hash;
             }

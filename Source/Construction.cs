@@ -77,6 +77,10 @@ namespace PlayLink
         {
             public Attachment a, b;
             public readonly Vector2[] vertices = new Vector2[16];
+            public int samples;
+            public string style;
+            public float pulse;
+            public MaterialPropertyBlock block;
         }
         readonly Dictionary<int, PathSample> paths = new Dictionary<int, PathSample>();
         readonly Dictionary<Rigidbody2D, Attachment> bodyRefs = new Dictionary<Rigidbody2D, Attachment>();
@@ -104,16 +108,80 @@ namespace PlayLink
                 if (!line || !paths.TryGetValue(pair.Key, out var path))
                     continue;
                 int last = line.positionCount - 1;
+                int sampleLast = path.samples - 1;
                 Vector2 a = path.a.Resolve(this, path.vertices[0]),
-                        b = path.b.Resolve(this, path.vertices[last]);
+                        b = path.b.Resolve(this, path.vertices[sampleLast]);
                 line.SetPosition(0, a);
                 for (int j = 1; j < last; j++)
                 {
-                    var delta = Vector2.Lerp(a - path.vertices[0], b - path.vertices[last], (float)j / last);
-                    line.SetPosition(j, path.vertices[j] + delta);
+                    float f = (float)j / last;
+                    int lower = Math.Min((int)(f * sampleLast), sampleLast - 1);
+                    var point =
+                        Vector2.Lerp(path.vertices[lower], path.vertices[lower + 1], f * sampleLast - lower);
+                    line.SetPosition(
+                        j, point + Vector2.Lerp(a - path.vertices[0], b - path.vertices[sampleLast], f));
                 }
                 line.SetPosition(last, b);
             }
+        }
+        readonly Dictionary<string, Material> styles = new Dictionary<string, Material>();
+        MaterialPropertyBlock wireProperties;
+        Material WireStyle(string name)
+        {
+            if (name.Length == 0 || name.Length > 64 ||
+                name.Any(c => !char.IsLetterOrDigit(c) && c != ' ' && c != '_' && c != '-'))
+                return lineMaterial;
+            if (!styles.TryGetValue(name, out var mat) && styles.Count < 64)
+                styles[name] = mat = Resources.Load<Material>("Materials/" + name);
+            return mat ? mat : lineMaterial;
+        }
+        void WriteStyle(BinaryWriter w, WireBehaviour wire, LineRenderer line)
+        {
+            string name = line.sharedMaterial ? line.sharedMaterial.name.Replace(" (Instance)", "") : "";
+            if (wire is SpringCableBehaviour && name.Length == 0)
+                name = "SpringCable";
+            w.Write(name);
+            w.Write((byte)line.textureMode);
+            w.Write((byte)Math.Min(12, line.numCapVertices));
+            w.Write((byte)Math.Min(128, line.positionCount));
+            var logic = wire as UseWireBehaviour;
+            w.Write((bool)logic);
+            if (!logic)
+                return;
+            w.Write(logic.Color.r);
+            w.Write(logic.Color.g);
+            w.Write(logic.Color.b);
+            if (wireProperties == null)
+                wireProperties = new MaterialPropertyBlock();
+            line.GetPropertyBlock(wireProperties);
+            w.Write(wireProperties.GetFloat("_Timestamp"));
+        }
+        void ReadStyle(BinaryReader r, LineRenderer line, PathSample path, int samples)
+        {
+            string name = r.ReadString();
+            int texture = r.ReadByte(), caps = r.ReadByte(), segments = r.ReadByte();
+            if (path.style != name)
+            {
+                line.sharedMaterial = WireStyle(name);
+                line.alignment = LineAlignment.TransformZ;
+                line.SetPropertyBlock(null);
+                path.style = name;
+            }
+            line.textureMode = (LineTextureMode)Math.Min(texture, 3);
+            line.numCapVertices = Math.Min(12, caps);
+            line.positionCount = line.textureMode == LineTextureMode.RepeatPerSegment
+                                     ? Mathf.Clamp(segments, samples, 128)
+                                     : samples;
+            if (!r.ReadBoolean())
+                return;
+            if (path.block == null)
+                path.block = new MaterialPropertyBlock();
+            path.block.SetColor("_GlowColour", new Color(Number(r), Number(r), Number(r)));
+            float stamp = Number(r, 1e9f);
+            if (stamp > 0 && stamp != path.pulse)
+                path.block.SetFloat("_Timestamp", Time.timeSinceLevelLoad);
+            path.pulse = stamp;
+            line.SetPropertyBlock(path.block);
         }
         void WriteWires(BinaryWriter w)
         {
@@ -140,8 +208,7 @@ namespace PlayLink
                 int n = Math.Min(line.positionCount, 16);
                 w.Write((byte)n);
                 Color32 color = line.startColor;
-                if (p.Value is UseWireBehaviour logic)
-                    color = logic.Color;
+                WriteStyle(w, p.Value, line);
                 w.Write(color.r);
                 w.Write(color.g);
                 w.Write(color.b);
@@ -184,12 +251,13 @@ namespace PlayLink
                 if (!lines.TryGetValue(id, out var line))
                     lines[id] = line = NewLine("Remote wire");
                 stale.Remove(id);
-                line.positionCount = n;
+                if (!paths.TryGetValue(id, out var path))
+                    paths[id] = path = new PathSample();
+                path.samples = n;
+                ReadStyle(r, line, path, n);
                 line.startColor = line.endColor =
                     new Color32(r.ReadByte(), r.ReadByte(), r.ReadByte(), r.ReadByte());
                 line.widthMultiplier = Mathf.Clamp(Number(r), .015f, 2);
-                if (!paths.TryGetValue(id, out var path))
-                    paths[id] = path = new PathSample();
                 path.a = ReadAttachment(r);
                 path.b = ReadAttachment(r);
                 for (int j = 0; j < n; j++)
@@ -237,6 +305,11 @@ namespace PlayLink
                 return;
             if (!to && (kind == 3 || kind == 4 || kind >= 6))
                 return;
+            Attach(kind, from, anchor, to, end);
+        }
+        void Attach(int kind, Rigidbody2D from, Vector2 anchor, Rigidbody2D to, Vector2 end,
+                    float distance = 0, float strength = 2)
+        {
             var toolObject = new GameObject("PlayLink wire tool");
             AnchoredJoint2D joint = null;
             try
@@ -258,7 +331,7 @@ namespace PlayLink
                 if (joint is DistanceJoint2D d)
                 {
                     d.autoConfigureDistance = false;
-                    d.distance = length;
+                    d.distance = distance > 0 ? Mathf.Clamp(distance, .001f, 128) : length;
                     d.maxDistanceOnly = true;
                 }
                 if (joint is SpringJoint2D s)
@@ -269,6 +342,14 @@ namespace PlayLink
                 }
                 var method = AccessTools.Method(Tools[kind], "OnJointCreate");
                 method.Invoke(tool, kind == 2 ? new object[] { joint, world } : new object[] { joint });
+                if (kind == 5 && distance > 0 && joint is SpringJoint2D spring)
+                {
+                    spring.distance = Mathf.Clamp(distance, .001f, 128);
+                    var cables = from.GetComponents<SpringCableBehaviour>();
+                    foreach (var cable in cables)
+                        if (cable.typedJoint == spring)
+                            cable.SpringStrength = Mathf.Clamp(strength, 0, 100);
+                }
                 refresh = 0;
             }
             catch (Exception e)
@@ -323,6 +404,20 @@ namespace PlayLink
                 preview.startColor = preview.endColor = new Color(.2f, 1f, .77f, .9f);
             }
             preview.enabled = true;
+            if (mode == 5)
+            {
+                preview.sharedMaterial = WireStyle("SpringCable");
+                preview.startColor = preview.endColor = Color.white;
+                preview.widthMultiplier = .2f;
+                preview.textureMode = LineTextureMode.Tile;
+            }
+            else
+            {
+                preview.sharedMaterial = lineMaterial;
+                preview.widthMultiplier = .035f;
+                preview.startColor = preview.endColor = new Color(.2f, 1f, .77f, .9f);
+                preview.textureMode = LineTextureMode.Stretch;
+            }
             preview.SetPosition(0, from.transform.TransformPoint(startAnchor));
             preview.SetPosition(1, Global.main.MousePosition);
         }
@@ -347,67 +442,9 @@ namespace PlayLink
                 startId = -1;
             }
         }
-        static string SelectedHash()
-        {
-            var meta = CatalogBehaviour.Main.SelectedContraptionMetaData;
-            if (meta == null || !File.Exists(meta.PathToDataFile))
-                return "";
-            using (var file = File.OpenRead(meta.PathToDataFile)) using (
-                var hash = SHA256.Create()) return Convert.ToBase64String(hash.ComputeHash(file));
-        }
-        static bool InterceptPaste(Contraption __0, bool __1)
-        {
-            if (!Main || !Main.Guest)
-                return true;
-            if (!Main.started)
-                return false;
-            try
-            {
-                string hash = SelectedHash();
-                if (hash == "")
-                {
-                    NotificationControllerBehaviour.Show("Select a saved contraption first");
-                    return false;
-                }
-                Main.Send(Paste, w =>
-                                 {
-                                     w.Write(hash);
-                                     Point(w, Global.main.MousePosition);
-                                     w.Write(__1);
-                                 });
-            }
-            catch (Exception e)
-            {
-                Main.Logger.LogWarning(e);
-            }
-            return false;
-        }
         void Tell(string text)
         {
             Send(Notice, w => w.Write(text));
-        }
-        void PasteSelected(BinaryReader r)
-        {
-            string hash = r.ReadString();
-            var pos = Point(r);
-            bool flip = r.ReadBoolean();
-            var local = CatalogBehaviour.Main.SelectedContraption;
-            if (local == null || hash.Length != 44 || hash != SelectedHash())
-            {
-                Tell("Host must select the same saved contraption");
-                return;
-            }
-            if (local.ObjectStates.Length + items.Count > 256)
-            {
-                Tell("Contraption exceeds 256 objects");
-                return;
-            }
-            if (local.ObjectStates.Any(o => !Lookup(o.SpawnableAssetName)))
-            {
-                Tell("Unsupported catalog item in contraption");
-                return;
-            }
-            ObjectStateConverter.Convert(local.ObjectStates, pos, flip);
         }
         void ClearExtras()
         {

@@ -225,6 +225,7 @@ public partial class Lab : BaseUnityPlugin
         if (world)
         {
             yield return World();
+            yield return Parity();
             Log.Log("LAB finished");
             yield return new WaitForSecondsRealtime(.7f);
             Application.Quit();
