@@ -12,14 +12,38 @@ namespace PlayLink
         const byte ImpactFx = 28, BleedPoint = 29, DismemberFx = 30, DecalFx = 31, DebrisFx = 34;
         int blasts, bloodHits, bolts;
         bool lit;
-        float effectsDue, fxDue, thunderDue, decalCacheDue;
-        int effectBudget, fxBudget;
+        float effectsDue, fxDue, decalDue, thunderDue, decalCacheDue;
+        int effectBudget, fxBudget, decalBudget, fxSeedCounter;
         readonly Queue<KeyValuePair<float, Action>> pendingFx = new Queue<KeyValuePair<float, Action>>();
         readonly Dictionary<string, DecalDescriptor> decalCache =
             new Dictionary<string, DecalDescriptor>(StringComparer.Ordinal);
         readonly Dictionary<long, float> recentDecals = new Dictionary<long, float>();
-        static readonly System.Reflection.FieldInfo balloonPoppedField =
-            AccessTools.Field(typeof(BalloonBehaviour), "popped");
+        DecalControllerBehaviour[] mapDecals;
+        readonly Dictionary<DecalControllerBehaviour, int> mapDecalIndex =
+            new Dictionary<DecalControllerBehaviour, int>();
+        string mapDecalsId;
+        static readonly System.Reflection.FieldInfo
+            balloonPoppedField = AccessTools.Field(typeof(BalloonBehaviour), "popped"),
+            decalPositionsField = AccessTools.Field(typeof(DecalControllerBehaviour), "localDecalPositions");
+
+        struct FxSeedState
+        {
+            public bool seeded;
+            public UnityEngine.Random.State prevState;
+            public int seed;
+            public byte extra;
+            public int prevCount;
+        }
+
+        int NextFxSeed()
+        {
+            unchecked
+            {
+                int n = ++fxSeedCounter;
+                int s = (n * 73856093) ^ (Time.frameCount * 19349663) ^ 0x5A17D3;
+                return s == 0 ? 1 : s;
+            }
+        }
 
         static bool IsEffectOp(byte op) =>
             (op >= Blast && op <= Bolt) || (op >= ImpactFx && op <= DecalFx) || op == DebrisFx;
@@ -41,18 +65,25 @@ namespace PlayLink
             // Real blood, gore, impacts, and decals
             patch.Patch(AccessTools.Method(typeof(PhysicalBehaviour), "CreateImpactEffect",
                                            new[] { typeof(Vector2), typeof(Vector2), typeof(float) }),
+                        prefix: new HarmonyMethod(typeof(Session), nameof(BeforeImpactEffect)),
                         postfix: new HarmonyMethod(typeof(Session), nameof(OnImpactEffect)));
             patch.Patch(AccessTools.Method(typeof(CirculationBehaviour), "CreateBleedingParticle",
                                            new[] { typeof(Vector2), typeof(Vector2), typeof(float), typeof(bool) }),
                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeBleedingParticle)),
                         postfix: new HarmonyMethod(typeof(Session), nameof(OnBleedingParticle)));
             patch.Patch(AccessTools.Method(typeof(CirculationBehaviour), "CreateDismembermentBloodParticle"),
+                        prefix: new HarmonyMethod(typeof(Session), nameof(BeforeDismembermentBlood)),
                         postfix: new HarmonyMethod(typeof(Session), nameof(OnDismembermentBlood)));
             patch.Patch(AccessTools.Method(typeof(LimbBehaviour), "Crush"),
-                        prefix: new HarmonyMethod(typeof(Session), nameof(OnLimbCrush)));
+                        prefix: new HarmonyMethod(typeof(Session), nameof(OnLimbCrush)),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(AfterLimbCrush)));
             patch.Patch(AccessTools.Method(typeof(PhysicalBehaviour), "Decal",
                                            new[] { typeof(DecalInstruction) }),
-                        postfix: new HarmonyMethod(typeof(Session), nameof(OnPhysicalDecal)));
+                        prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaDecal)));
+            patch.Patch(AccessTools.Method(typeof(DecalControllerBehaviour), "Decal",
+                                           new[] { typeof(DecalInstruction) }),
+                        prefix: new HarmonyMethod(typeof(Session), nameof(BeforeDecalController)),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(AfterDecalController)));
 
             // Destructible debris & shattering props
             patch.Patch(AccessTools.Method(typeof(DestroyableBehaviour), "Break", new[] { typeof(Vector2) }),
@@ -94,6 +125,60 @@ namespace PlayLink
                 fxBudget = 40;
             }
             return fxBudget-- > 0;
+        }
+
+        bool DecalBudget()
+        {
+            if (Time.unscaledTime >= decalDue)
+            {
+                decalDue = Time.unscaledTime + .1f;
+                decalBudget = 64;
+            }
+            return decalBudget-- > 0;
+        }
+
+        static string TransformPath(Transform t)
+        {
+            if (!t)
+                return "";
+            var stack = new List<string>(8);
+            for (var cur = t; cur != null; cur = cur.parent)
+                stack.Add(cur.name);
+            stack.Reverse();
+            return string.Join("/", stack.ToArray());
+        }
+
+        void EnsureMapDecals()
+        {
+            string current = MapLoaderBehaviour.CurrentMap ? MapLoaderBehaviour.CurrentMap.UniqueIdentity : null;
+            if (string.IsNullOrEmpty(current) || (mapDecalsId == current && mapDecals != null))
+                return;
+            mapDecalsId = current;
+            mapDecalIndex.Clear();
+            var all = UnityEngine.Object.FindObjectsOfType<DecalControllerBehaviour>();
+            var list = new List<KeyValuePair<string, DecalControllerBehaviour>>();
+            for (int i = 0; i < all.Length; i++)
+            {
+                var c = all[i];
+                if (!c || c.GetComponentInParent<SerialiseInstructions>() ||
+                    c.GetComponentInParent<DebrisComponent>() || ids.ContainsKey(c.transform.root.gameObject))
+                    continue;
+                var pos = c.transform.position;
+                string desc = c.DecalDescriptor ? c.DecalDescriptor.name : "";
+                string sortKey = TransformPath(c.transform) + "|" +
+                                 Mathf.RoundToInt(pos.x * 100f).ToString(
+                                     System.Globalization.CultureInfo.InvariantCulture) + "|" +
+                                 Mathf.RoundToInt(pos.y * 100f).ToString(
+                                     System.Globalization.CultureInfo.InvariantCulture) + "|" + desc;
+                list.Add(new KeyValuePair<string, DecalControllerBehaviour>(sortKey, c));
+            }
+            list.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
+            mapDecals = new DecalControllerBehaviour[list.Count];
+            for (int i = 0; i < list.Count; i++)
+            {
+                mapDecals[i] = list[i].Value;
+                mapDecalIndex[list[i].Value] = i;
+            }
         }
 
         bool TryLocatePart(PhysicalBehaviour phys, out int id, out int index)
@@ -295,8 +380,25 @@ namespace PlayLink
             bloodHits++;
         }
 
-        static void OnImpactEffect(PhysicalBehaviour __instance, Vector2 __0, Vector2 __1, float __2)
+        static void BeforeImpactEffect(PhysicalBehaviour __instance, Vector2 __0, Vector2 __1, float __2,
+                                       out FxSeedState __state)
         {
+            __state = default;
+            if (!Online || !Main.Host || Main.applying || !__instance)
+                return;
+            if (__1.sqrMagnitude <= float.Epsilon || float.IsNaN(__2))
+                return;
+            __state.prevState = UnityEngine.Random.state;
+            __state.seed = Main.NextFxSeed();
+            __state.seeded = true;
+            UnityEngine.Random.InitState(__state.seed);
+        }
+
+        static void OnImpactEffect(PhysicalBehaviour __instance, Vector2 __0, Vector2 __1, float __2,
+                                   FxSeedState __state)
+        {
+            if (__state.seeded)
+                UnityEngine.Random.state = __state.prevState;
             if (!Online || !Main.Host || Main.applying || !__instance)
                 return;
             if (__1.sqrMagnitude <= float.Epsilon || float.IsNaN(__2))
@@ -306,28 +408,39 @@ namespace PlayLink
             if (!Main.FxBudget())
                 return;
             float size = Mathf.Clamp(__2, 0.05f, 10f);
+            int seed = __state.seeded ? __state.seed : Main.NextFxSeed();
             Main.Send(ImpactFx, w =>
                                 {
-                                    w.Write(Time.unscaledTime);
+                                    w.Write(Finite(Time.unscaledTime, 1e9f));
                                     w.Write(id);
                                     w.Write(index);
                                     Point(w, __0);
                                     Point(w, __1);
-                                    w.Write(size);
+                                    w.Write(Finite(size, 20f));
+                                    w.Write(seed);
                                 });
         }
 
-        static void BeforeBleedingParticle(CirculationBehaviour __instance, out byte __state)
+        static void BeforeBleedingParticle(CirculationBehaviour __instance, out FxSeedState __state)
         {
-            __state = __instance ? __instance.BleedingPointCount : (byte)255;
+            __state = default;
+            __state.extra = __instance ? __instance.BleedingPointCount : (byte)255;
+            if (!Online || !Main.Host || Main.applying || !__instance || !__instance.Limb)
+                return;
+            __state.prevState = UnityEngine.Random.state;
+            __state.seed = Main.NextFxSeed();
+            __state.seeded = true;
+            UnityEngine.Random.InitState(__state.seed);
         }
 
         static void OnBleedingParticle(CirculationBehaviour __instance, Vector2 __0, Vector2 __1,
-                                       float __2, bool __3, byte __state)
+                                       float __2, bool __3, FxSeedState __state)
         {
+            if (__state.seeded)
+                UnityEngine.Random.state = __state.prevState;
             if (!Online || !Main.Host || Main.applying || !__instance || !__instance.Limb)
                 return;
-            if (__instance.BleedingPointCount <= __state)
+            if (__instance.BleedingPointCount <= __state.extra)
                 return;
             if (!Main.TryLocateLimb(__instance.Limb, out int id, out int index))
                 return;
@@ -337,37 +450,57 @@ namespace PlayLink
             Vector2 localPos = t.InverseTransformPoint(__0);
             Vector2 localDir = t.InverseTransformDirection(__1);
             float laminarity = Mathf.Clamp(__2, 0f, 10f);
+            int seed = __state.seeded ? __state.seed : Main.NextFxSeed();
             Main.Send(BleedPoint, w =>
                                   {
-                                      w.Write(Time.unscaledTime);
+                                      w.Write(Finite(Time.unscaledTime, 1e9f));
                                       w.Write(id);
                                       w.Write(index);
                                       Point(w, localPos);
                                       Point(w, localDir);
-                                      w.Write(laminarity);
+                                      w.Write(Finite(laminarity, 20f));
                                       w.Write(__3);
+                                      w.Write(seed);
                                   });
         }
 
-        static void OnDismembermentBlood(CirculationBehaviour __instance)
+        static void BeforeDismembermentBlood(CirculationBehaviour __instance, out FxSeedState __state)
         {
+            __state = default;
+            if (!Online || !Main.Host || Main.applying || !__instance || !__instance.Limb)
+                return;
+            if (__instance.Limb.IsAndroid || !__instance.Limb.HasJoint)
+                return;
+            __state.prevState = UnityEngine.Random.state;
+            __state.seed = Main.NextFxSeed();
+            __state.seeded = true;
+            UnityEngine.Random.InitState(__state.seed);
+        }
+
+        static void OnDismembermentBlood(CirculationBehaviour __instance, FxSeedState __state)
+        {
+            if (__state.seeded)
+                UnityEngine.Random.state = __state.prevState;
             if (!Online || !Main.Host || Main.applying || !__instance || !__instance.Limb)
                 return;
             if (__instance.Limb.IsAndroid || !__instance.Limb.HasJoint)
                 return;
             if (!Main.TryLocateLimb(__instance.Limb, out int id, out int index))
                 return;
+            int seed = __state.seeded ? __state.seed : Main.NextFxSeed();
             Main.Send(DismemberFx, w =>
                                    {
-                                       w.Write(Time.unscaledTime);
+                                       w.Write(Finite(Time.unscaledTime, 1e9f));
                                        w.Write(id);
                                        w.Write(index);
                                        w.Write((byte)0);
+                                       w.Write(seed);
                                    });
         }
 
-        static bool OnLimbCrush(LimbBehaviour __instance)
+        static bool OnLimbCrush(LimbBehaviour __instance, out FxSeedState __state)
         {
+            __state = default;
             if (IsReplica)
                 return Main.applying;
             if (!Online || !Main.Host || Main.applying || !__instance || !__instance.PhysicalBehaviour)
@@ -376,51 +509,120 @@ namespace PlayLink
                 return true;
             if (!Main.TryLocateLimb(__instance, out int id, out int index))
                 return true;
+            __state.prevState = UnityEngine.Random.state;
+            __state.seed = Main.NextFxSeed();
+            __state.seeded = true;
+            UnityEngine.Random.InitState(__state.seed);
             Vector2 worldPos = __instance.transform.position;
+            int seed = __state.seed;
             Main.Send(DismemberFx, w =>
                                    {
-                                       w.Write(Time.unscaledTime);
+                                       w.Write(Finite(Time.unscaledTime, 1e9f));
                                        w.Write(id);
                                        w.Write(index);
                                        w.Write((byte)1);
                                        Point(w, worldPos);
+                                       w.Write(seed);
                                    });
             return true;
         }
 
-        static void OnPhysicalDecal(PhysicalBehaviour __instance, DecalInstruction __0)
+        static void AfterLimbCrush(FxSeedState __state)
         {
-            if (!Online || !Main.Host || Main.applying || !__instance || !__instance.DisplayBloodDecals)
+            if (__state.seeded)
+                UnityEngine.Random.state = __state.prevState;
+        }
+
+        static bool BlockReplicaDecal() => !IsReplica || Main.applying;
+
+        static bool BeforeDecalController(DecalControllerBehaviour __instance, DecalInstruction __0,
+                                          out FxSeedState __state)
+        {
+            __state = default;
+            if (IsReplica)
+                return Main.applying;
+            if (!Online || !Main.Host || Main.applying || !__instance || !__0.type ||
+                string.IsNullOrEmpty(__0.type.name))
+                return true;
+            if (!UserPreferenceManager.Current.Decals || __instance.DecalDescriptor != __0.type)
+                return true;
+            var list = decalPositionsField?.GetValue(__instance) as List<Vector2>;
+            __state.prevCount = list != null ? list.Count : -1;
+            __state.prevState = UnityEngine.Random.state;
+            __state.seed = Main.NextFxSeed();
+            __state.seeded = true;
+            UnityEngine.Random.InitState(__state.seed);
+            return true;
+        }
+
+        static void AfterDecalController(DecalControllerBehaviour __instance, DecalInstruction __0,
+                                         FxSeedState __state)
+        {
+            if (!__state.seeded)
                 return;
-            if (!__0.type || string.IsNullOrEmpty(__0.type.name))
+            UnityEngine.Random.state = __state.prevState;
+            if (!Online || !Main.Host || Main.applying || !__instance || !__0.type ||
+                string.IsNullOrEmpty(__0.type.name))
                 return;
-            if (!Main.TryLocatePart(__instance, out int id, out int index))
+            var list = decalPositionsField?.GetValue(__instance) as List<Vector2>;
+            if (list != null && __state.prevCount >= 0 && list.Count <= __state.prevCount)
                 return;
-            long key = ((long)id << 16) | (uint)(index & 0xFFFF);
+
+            byte targetKind;
+            int idOrMapIdx, partIdx;
+            Vector2 localPos;
+            var phys = __instance.GetComponent<PhysicalBehaviour>();
+            if (phys && Main.TryLocatePart(phys, out int id, out int idx))
+            {
+                if (!phys.DisplayBloodDecals)
+                    return;
+                targetKind = 0;
+                idOrMapIdx = id;
+                partIdx = idx;
+                localPos = phys.transform.InverseTransformPoint(__0.globalPosition);
+            }
+            else
+            {
+                Main.EnsureMapDecals();
+                if (!Main.mapDecalIndex.TryGetValue(__instance, out int mapIdx))
+                    return;
+                targetKind = 1;
+                idOrMapIdx = mapIdx;
+                partIdx = 0;
+                localPos = __instance.transform.InverseTransformPoint(__0.globalPosition);
+            }
+
+            int qx = Mathf.RoundToInt(Finite(localPos.x, 10000f) * 20f);
+            int qy = Mathf.RoundToInt(Finite(localPos.y, 10000f) * 20f);
+            long key = ((long)targetKind << 60) ^ ((long)(idOrMapIdx & 0xFFFFF) << 40) ^
+                       ((long)(partIdx & 0xFFF) << 28) ^ ((long)(qx & 0x3FFF) << 14) ^ (uint)(qy & 0x3FFF);
             float now = Time.unscaledTime;
-            if (Main.recentDecals.TryGetValue(key, out float last) && now - last < 0.04f)
+            if (Main.recentDecals.TryGetValue(key, out float last) && now - last < 0.01f)
                 return;
-            if (!Main.FxBudget())
+            if (!Main.DecalBudget())
                 return;
-            if (Main.recentDecals.Count > 256)
+            if (Main.recentDecals.Count > 512)
                 Main.recentDecals.Clear();
             Main.recentDecals[key] = now;
-            Vector2 localPos = __instance.transform.InverseTransformPoint(__0.globalPosition);
-            float size = Mathf.Clamp(__0.size, 0.05f, 10f);
+
+            float size = Mathf.Clamp(Finite(__0.size, 10f), 0.05f, 10f);
             Color color = __0.colourMultiplier;
             string name = __0.type.name;
+            int seed = __state.seed;
             Main.Send(DecalFx, w =>
                                {
-                                   w.Write(now);
-                                   w.Write(id);
-                                   w.Write(index);
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(targetKind);
+                                   w.Write(idOrMapIdx);
+                                   w.Write(partIdx);
                                    w.Write(name);
                                    Point(w, localPos);
                                    w.Write(size);
-                                   w.Write(color.r);
-                                   w.Write(color.g);
-                                   w.Write(color.b);
-                                   w.Write(color.a);
+                                   w.Write(Finite(color.r, 2f));
+                                   w.Write(Finite(color.g, 2f));
+                                   w.Write(Finite(color.b, 2f));
+                                   w.Write(Finite(color.a, 2f));
+                                   w.Write(seed);
                                });
         }
 
@@ -635,8 +837,11 @@ namespace PlayLink
             pendingFx.Clear();
             recentDecals.Clear();
             decalCache.Clear();
-            blasts = bloodHits = bolts = effectBudget = fxBudget = 0;
-            effectsDue = fxDue = thunderDue = decalCacheDue = 0;
+            mapDecals = null;
+            mapDecalIndex.Clear();
+            mapDecalsId = null;
+            blasts = bloodHits = bolts = effectBudget = fxBudget = decalBudget = fxSeedCounter = 0;
+            effectsDue = fxDue = decalDue = thunderDue = decalCacheDue = 0;
             lit = false;
         }
 
@@ -693,12 +898,20 @@ namespace PlayLink
                             if (!limb || !limb.Person || !limb.Person.PoolableImpactEffect ||
                                 !PoolGenerator.Instance)
                                 return;
-                            var fx =
-                                PoolGenerator.Instance.RequestPrefab(limb.Person.PoolableImpactEffect, point);
-                            if (fx)
+                            applying = true;
+                            try
                             {
-                                fx.transform.right = dir;
-                                bloodHits++;
+                                var fx = PoolGenerator.Instance.RequestPrefab(
+                                    limb.Person.PoolableImpactEffect, point);
+                                if (fx)
+                                {
+                                    fx.transform.right = dir;
+                                    bloodHits++;
+                                }
+                            }
+                            finally
+                            {
+                                applying = false;
                             }
                         });
             }
@@ -737,6 +950,7 @@ namespace PlayLink
                 var pos = Point(r);
                 var dir = Point(r);
                 float size = Number(r, 20f);
+                int seed = r.ReadInt32();
                 QueueFx(time, () =>
                               {
                                   if (!items.TryGetValue(id, out var x) || index < 0 || index >= x.parts.Length)
@@ -747,6 +961,8 @@ namespace PlayLink
                                   if (phys.Properties.ShotImpact.CompareTag("Poolable") &&
                                       !PoolGenerator.Instance)
                                       return;
+                                  var prevState = UnityEngine.Random.state;
+                                  UnityEngine.Random.InitState(seed);
                                   applying = true;
                                   try
                                   {
@@ -755,6 +971,7 @@ namespace PlayLink
                                   finally
                                   {
                                       applying = false;
+                                      UnityEngine.Random.state = prevState;
                                   }
                               });
             }
@@ -765,6 +982,7 @@ namespace PlayLink
                 var localDir = Point(r);
                 float laminarity = Number(r, 20f);
                 bool makeSound = r.ReadBoolean();
+                int seed = r.ReadInt32();
                 QueueFx(time, () =>
                               {
                                   if (!items.TryGetValue(id, out var x) || index < 0 || index >= x.limbs.Length)
@@ -775,6 +993,8 @@ namespace PlayLink
                                       return;
                                   Vector2 worldPos = circ.transform.TransformPoint(localPos);
                                   Vector2 worldDir = circ.transform.TransformDirection(localDir);
+                                  var prevState = UnityEngine.Random.state;
+                                  UnityEngine.Random.InitState(seed);
                                   applying = true;
                                   try
                                   {
@@ -783,6 +1003,7 @@ namespace PlayLink
                                   finally
                                   {
                                       applying = false;
+                                      UnityEngine.Random.state = prevState;
                                   }
                               });
             }
@@ -791,6 +1012,7 @@ namespace PlayLink
                 int id = r.ReadInt32(), index = r.ReadInt32();
                 byte kind = r.ReadByte();
                 Vector2 worldPos = kind == 1 ? Point(r) : Vector2.zero;
+                int seed = r.ReadInt32();
                 QueueFx(time, () =>
                               {
                                   if (!items.TryGetValue(id, out var x) || index < 0 || index >= x.limbs.Length)
@@ -807,6 +1029,8 @@ namespace PlayLink
                                       for (int i = 0; i < existing.Length; i++)
                                           if (existing[i] && existing[i].PushingTo == circ)
                                               return;
+                                      var prevState = UnityEngine.Random.state;
+                                      UnityEngine.Random.InitState(seed);
                                       applying = true;
                                       try
                                       {
@@ -815,6 +1039,7 @@ namespace PlayLink
                                       finally
                                       {
                                           applying = false;
+                                          UnityEngine.Random.state = prevState;
                                       }
                                   }
                                   else if (kind == 1)
@@ -823,50 +1048,93 @@ namespace PlayLink
                                           return;
                                       if (!limb.Person || !limb.Person.BloodExplosionPrefab)
                                           return;
-                                      var fx = Instantiate(limb.Person.BloodExplosionPrefab,
-                                                           (Vector3)worldPos, Quaternion.identity);
-                                      if (fx && !limb.IsAndroid && limb.CirculationBehaviour)
+                                      var prevState = UnityEngine.Random.state;
+                                      UnityEngine.Random.InitState(seed);
+                                      applying = true;
+                                      try
                                       {
-                                          var beh = fx.GetComponentInChildren<BloodExplosionBehaviour>();
-                                          if (beh)
-                                              beh.SetColor(limb.CirculationBehaviour.GetComputedColor(
-                                                  limb.GetOriginalBloodType().Color));
+                                          var fx = Instantiate(limb.Person.BloodExplosionPrefab,
+                                                               (Vector3)worldPos, Quaternion.identity);
+                                          if (fx && !limb.IsAndroid && limb.CirculationBehaviour)
+                                          {
+                                              var beh = fx.GetComponentInChildren<BloodExplosionBehaviour>();
+                                              if (beh)
+                                                  beh.SetColor(limb.CirculationBehaviour.GetComputedColor(
+                                                      limb.GetOriginalBloodType().Color));
+                                          }
+                                      }
+                                      finally
+                                      {
+                                          applying = false;
+                                          UnityEngine.Random.state = prevState;
                                       }
                                   }
                               });
             }
             else if (op == DecalFx)
             {
-                int id = r.ReadInt32(), index = r.ReadInt32();
+                byte targetKind = r.ReadByte();
+                int idOrMapIdx = r.ReadInt32(), partIdx = r.ReadInt32();
                 string descName = r.ReadString();
                 if (descName.Length > 160)
-                    throw new IOException();
+                    return;
                 var localPos = Point(r);
                 float size = Number(r, 20f);
                 var color = new Color(Number(r, 2f), Number(r, 2f), Number(r, 2f), Number(r, 2f));
+                int seed = r.ReadInt32();
                 QueueFx(time, () =>
                               {
                                   if (!UserPreferenceManager.Current.Decals)
                                       return;
-                                  if (!items.TryGetValue(id, out var x) || index < 0 || index >= x.parts.Length)
-                                      return;
-                                  var phys = x.parts[index];
-                                  if (!phys || !phys.DisplayBloodDecals)
-                                      return;
                                   var desc = ResolveDecal(descName);
                                   if (!desc)
                                       return;
-                                  Vector2 worldPos = phys.transform.TransformPoint(localPos);
-                                  var instruction = new DecalInstruction(desc, worldPos, color, size);
-                                  applying = true;
-                                  try
+                                  if (targetKind == 0)
                                   {
-                                      phys.gameObject.SendMessage("Decal", instruction,
-                                                                  SendMessageOptions.DontRequireReceiver);
+                                      if (!items.TryGetValue(idOrMapIdx, out var x) || partIdx < 0 ||
+                                          partIdx >= x.parts.Length)
+                                          return;
+                                      var phys = x.parts[partIdx];
+                                      if (!phys || !phys.DisplayBloodDecals)
+                                          return;
+                                      Vector2 worldPos = phys.transform.TransformPoint(localPos);
+                                      var instruction = new DecalInstruction(desc, worldPos, color, size);
+                                      var prevState = UnityEngine.Random.state;
+                                      UnityEngine.Random.InitState(seed);
+                                      applying = true;
+                                      try
+                                      {
+                                          phys.gameObject.SendMessage("Decal", instruction,
+                                                                      SendMessageOptions.DontRequireReceiver);
+                                      }
+                                      finally
+                                      {
+                                          applying = false;
+                                          UnityEngine.Random.state = prevState;
+                                      }
                                   }
-                                  finally
+                                  else if (targetKind == 1)
                                   {
-                                      applying = false;
+                                      EnsureMapDecals();
+                                      if (mapDecals == null || idOrMapIdx < 0 || idOrMapIdx >= mapDecals.Length)
+                                          return;
+                                      var ctrl = mapDecals[idOrMapIdx];
+                                      if (!ctrl)
+                                          return;
+                                      Vector2 worldPos = ctrl.transform.TransformPoint(localPos);
+                                      var instruction = new DecalInstruction(desc, worldPos, color, size);
+                                      var prevState = UnityEngine.Random.state;
+                                      UnityEngine.Random.InitState(seed);
+                                      applying = true;
+                                      try
+                                      {
+                                          ctrl.Decal(instruction);
+                                      }
+                                      finally
+                                      {
+                                          applying = false;
+                                          UnityEngine.Random.state = prevState;
+                                      }
                                   }
                               });
             }

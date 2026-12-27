@@ -13,7 +13,19 @@ namespace PlayLink
         const byte Shot = 8, Launch = 9, Impact = 10, Damage = 11, Repeat = 12;
         internal int shots, impacts;
         float repeatAt, nextAuto;
-        bool bulletHitThisEmit;
+        sealed class EmitTracker
+        {
+            public BallisticsEmitter emitter;
+            public Vector2 dir;
+            public LineRenderer tracer;
+            public bool hit;
+        }
+        EmitTracker activeEmit;
+        readonly Dictionary<BallisticsEmitter, FirearmBehaviour> trackedEmitters =
+            new Dictionary<BallisticsEmitter, FirearmBehaviour>();
+        readonly Dictionary<BallisticsEmitter, List<EmitTracker>> pendingEmits =
+            new Dictionary<BallisticsEmitter, List<EmitTracker>>();
+        readonly Dictionary<GameObject, int> tracerGen = new Dictionary<GameObject, int>();
         readonly Dictionary<int, GameObject> missiles = new Dictionary<int, GameObject>();
         readonly Dictionary<FirearmBehaviour,
                             UnityEngine.Events.UnityAction<BallisticsEmitter.CallbackParams>> hits =
@@ -24,7 +36,8 @@ namespace PlayLink
             gunAudioField = AccessTools.Field(typeof(FirearmBehaviour), "audioSource"),
             gunFlashField = AccessTools.Field(typeof(FirearmBehaviour), "flash"),
             gunMuzzleField = AccessTools.Field(typeof(FirearmBehaviour), "muzzleTransform"),
-            gunCasingField = AccessTools.Field(typeof(FirearmBehaviour), "bulletCasing");
+            gunCasingField = AccessTools.Field(typeof(FirearmBehaviour), "bulletCasing"),
+            emitterTracersField = AccessTools.Field(typeof(BallisticsEmitter), "tracers");
 
         void PatchWeapons(Harmony patch)
         {
@@ -32,33 +45,96 @@ namespace PlayLink
                                            new[] { typeof(Vector2), typeof(Vector2) }),
                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeBallisticEmit)),
                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterBallisticEmit)));
+            var createTracer = AccessTools.Method(typeof(BallisticsEmitter), "CreateTracer",
+                                                  new[] { typeof(Vector2), typeof(Vector2) });
+            if (createTracer != null)
+                patch.Patch(createTracer,
+                            postfix: new HarmonyMethod(typeof(Session), nameof(AfterCreateTracer)));
         }
 
-        static void BeforeBallisticEmit()
+        static bool BeforeBallisticEmit(BallisticsEmitter __instance, Vector2 __0, Vector2 __1)
         {
-            if (Online && Main.Host)
-                Main.bulletHitThisEmit = false;
+            if (!HostDecides())
+                return false;
+            if (Online && Main.Host && !Main.applying && __instance != null &&
+                Main.trackedEmitters.TryGetValue(__instance, out var gun) && gun)
+            {
+                Vector2 dir = __1.sqrMagnitude > 1e-6f ? __1.normalized : Vector2.right;
+                Main.activeEmit = new EmitTracker { emitter = __instance, dir = dir };
+            }
+            else if (Main)
+            {
+                Main.activeEmit = null;
+            }
+            return true;
         }
 
-        static void AfterBallisticEmit(BallisticsEmitter __instance, Vector2 __0, Vector2 __1)
+        static void AfterCreateTracer(BallisticsEmitter __instance, LineRenderer __result)
         {
-            if (!Online || !Main.Host || Main.applying || Main.bulletHitThisEmit || __instance == null)
+            if (!Online || !Main.Host || !__result)
                 return;
-            if (!Main.FxBudget())
+            var tracker = Main.activeEmit;
+            if (tracker != null && tracker.emitter == __instance)
+                tracker.tracer = __result;
+        }
+
+        static void AfterBallisticEmit(BallisticsEmitter __instance)
+        {
+            if (!Main)
                 return;
-            Vector2 dir = __1.sqrMagnitude > 1e-6f ? __1.normalized : Vector2.right;
-            float maxDist = Mathf.Min(__instance.MaxTotalDistance, 60f);
-            var hit = Physics2D.Raycast(__0, dir, maxDist, __instance.LayersToHit);
-            Vector2 to = hit.transform ? hit.point : __0 + dir * maxDist;
+            var tracker = Main.activeEmit;
+            Main.activeEmit = null;
+            if (!Online || !Main.Host || Main.applying || tracker == null || tracker.emitter != __instance ||
+                tracker.hit || !tracker.tracer)
+                return;
+            Vector2 start = tracker.tracer.transform.position;
+            Vector2 end = tracker.tracer.transform.TransformPoint(tracker.tracer.GetPosition(1));
             float width = Mathf.Clamp(__instance.TracerWidth, 0.004f, 1f);
-            Main.Send(Impact, w =>
-                              {
-                                  w.Write(Time.unscaledTime);
-                                  Point(w, __0);
-                                  Point(w, to);
-                                  w.Write(width);
-                                  w.Write(false); // flying/miss tracer: do not increment impacts
-                              });
+            if (!Main.pendingEmits.TryGetValue(__instance, out var list))
+                Main.pendingEmits[__instance] = list = new List<EmitTracker>();
+            if (list.Count < 32)
+                list.Add(tracker);
+            Main.StartCoroutine(Main.CaptureMissTracer(tracker, start, end, width));
+        }
+
+        IEnumerator CaptureMissTracer(EmitTracker tracker, Vector2 start, Vector2 initialEnd, float width)
+        {
+            var session = link;
+            yield return null;
+            if (pendingEmits.TryGetValue(tracker.emitter, out var list))
+            {
+                list.Remove(tracker);
+                if (list.Count == 0)
+                    pendingEmits.Remove(tracker.emitter);
+            }
+            if (link != session || !Host || !started || tracker.hit)
+                yield break;
+            Vector2 end = initialEnd;
+            if (tracker.tracer && tracker.tracer.gameObject.activeInHierarchy)
+            {
+                var activeTracers =
+                    emitterTracersField?.GetValue(tracker.emitter) as HashSet<LineRenderer>;
+                if (activeTracers == null || activeTracers.Contains(tracker.tracer))
+                    end = tracker.tracer.transform.TransformPoint(tracker.tracer.GetPosition(1));
+            }
+            if ((end - start).sqrMagnitude <= 1e-6f || !FxBudget())
+                yield break;
+            Send(Impact, w =>
+                         {
+                             w.Write(Finite(Time.unscaledTime, 1e9f));
+                             Point(w, start);
+                             Point(w, end);
+                             w.Write(Finite(width, 2f));
+                             w.Write(false); // miss/flying tracer: do not increment impacts
+                         });
+        }
+
+        void ClearWeapons()
+        {
+            activeEmit = null;
+            trackedEmitters.Clear();
+            pendingEmits.Clear();
+            tracerGen.Clear();
         }
 
         static void Fired(FirearmBehaviour __instance)
@@ -99,23 +175,35 @@ namespace PlayLink
                 {
                     if (!gun || gun.BallisticsEmitter == null || hits.ContainsKey(gun))
                         continue;
+                    var emitter = gun.BallisticsEmitter;
+                    trackedEmitters[emitter] = gun;
                     UnityEngine.Events.UnityAction<BallisticsEmitter.CallbackParams> hit = p =>
                     {
                         if (!Host || !started || !gun)
                             return;
-                        bulletHitThisEmit = true;
+                        if (activeEmit != null && activeEmit.emitter == emitter)
+                            activeEmit.hit = true;
+                        else if (pendingEmits.TryGetValue(emitter, out var pending))
+                        {
+                            for (int k = 0; k < pending.Count; k++)
+                                if (!pending[k].hit)
+                                {
+                                    pending[k].hit = true;
+                                    break;
+                                }
+                        }
                         impacts++;
-                        float width = Mathf.Clamp(gun.BallisticsEmitter.TracerWidth, 0.004f, 1f);
+                        float width = Mathf.Clamp(emitter.TracerWidth, 0.004f, 1f);
                         Send(Impact, w =>
                                      {
-                                         w.Write(Time.unscaledTime);
+                                         w.Write(Finite(Time.unscaledTime, 1e9f));
                                          Point(w, gun.BarrelPosition);
                                          Point(w, p.Position);
-                                         w.Write(width);
+                                         w.Write(Finite(width, 2f));
                                          w.Write(true);
                                      });
                     };
-                    gun.BallisticsEmitter.BulletEntryEvent.AddListener(hit);
+                    emitter.BulletEntryEvent.AddListener(hit);
                     hits[gun] = hit;
                 }
         }
@@ -129,7 +217,11 @@ namespace PlayLink
                 if (hits.TryGetValue(gun, out var hit))
                 {
                     if (gun && gun.BallisticsEmitter != null)
+                    {
                         gun.BallisticsEmitter.BulletEntryEvent.RemoveListener(hit);
+                        trackedEmitters.Remove(gun.BallisticsEmitter);
+                        pendingEmits.Remove(gun.BallisticsEmitter);
+                    }
                     hits.Remove(gun);
                 }
         }
@@ -165,7 +257,7 @@ namespace PlayLink
             {
                 w.Write(pair.Key);
                 Point(w, pair.Value.transform.position);
-                w.Write(pair.Value.transform.eulerAngles.z);
+                w.Write(Finite(pair.Value.transform.eulerAngles.z, 360f));
             }
         }
 
@@ -208,6 +300,8 @@ namespace PlayLink
                 return;
             }
             Vector2 dir = delta / dist;
+            int gen = tracerGen.TryGetValue(go, out int cur) ? cur + 1 : 1;
+            tracerGen[go] = gen;
             tracer.enabled = true;
             tracer.widthMultiplier = Mathf.Clamp(width, 0.004f, 1f);
             tracer.transform.position = from;
@@ -215,27 +309,29 @@ namespace PlayLink
             if (isHit || dist <= 8f)
             {
                 tracer.SetPosition(1, Vector3.right * dist);
-                StartCoroutine(ReturnTracerAfter(go, 0.045f));
+                StartCoroutine(ReturnTracerAfter(go, gen, 0.045f));
             }
             else
             {
-                StartCoroutine(AnimateTracer(go, tracer, from, dir, dist));
+                StartCoroutine(AnimateTracer(go, gen, tracer, from, dir, dist));
             }
         }
 
-        IEnumerator ReturnTracerAfter(GameObject go, float delay)
+        IEnumerator ReturnTracerAfter(GameObject go, int gen, float delay)
         {
             yield return new WaitForSecondsRealtime(delay);
-            if (go && BulletTracerPool.Instance)
+            if (go && BulletTracerPool.Instance && tracerGen.TryGetValue(go, out int cur) && cur == gen)
                 BulletTracerPool.Instance.Return(go);
         }
 
-        IEnumerator AnimateTracer(GameObject go, LineRenderer tracer, Vector2 start, Vector2 dir, float dist)
+        IEnumerator AnimateTracer(GameObject go, int gen, LineRenderer tracer, Vector2 start, Vector2 dir,
+                                  float dist)
         {
             float traveled = 0f;
             float speed = Mathf.Max(140f, dist / 0.12f);
             float segLen = Mathf.Min(6.5f, dist);
-            while (traveled < dist && go && tracer && go.activeSelf)
+            while (traveled < dist && go && tracer && go.activeSelf &&
+                   tracerGen.TryGetValue(go, out int cur) && cur == gen)
             {
                 float len = Mathf.Min(segLen, dist - traveled);
                 tracer.transform.position = start + dir * traveled;
@@ -244,7 +340,8 @@ namespace PlayLink
                 yield return null;
                 traveled += speed * Mathf.Max(Time.unscaledDeltaTime, 0.008f);
             }
-            if (go && BulletTracerPool.Instance)
+            if (go && BulletTracerPool.Instance && tracerGen.TryGetValue(go, out int endCur) &&
+                endCur == gen)
                 BulletTracerPool.Instance.Return(go);
         }
 
@@ -268,13 +365,15 @@ namespace PlayLink
             int i = r.ReadInt32();
             if (op == Damage)
             {
+                if (i < 0 || i >= x.limbs.Length)
+                    return;
                 var limb = x.limbs[i];
                 int count = r.ReadByte();
                 if (!limb || !limb.SkinMaterialHandler)
                     return;
                 var skin = limb.SkinMaterialHandler;
                 if (count > skin.damagePoints.Length)
-                    throw new IOException();
+                    return;
                 skin.currentDamagePointCount = count;
                 for (int j = 0; j < count; j++)
                 {
@@ -287,6 +386,8 @@ namespace PlayLink
             }
             if (op == Shot)
             {
+                if (i < 0 || i >= x.guns.Length)
+                    return;
                 var gun = x.guns[i];
                 if (!gun)
                     return;
@@ -386,6 +487,8 @@ namespace PlayLink
                         });
                 return;
             }
+            if (i < 0 || i >= x.launchers.Length)
+                return;
             var launcher = x.launchers[i];
             int id = r.ReadInt32();
             Vector2 pos = Point(r);
@@ -418,7 +521,7 @@ namespace PlayLink
         {
             if (Time.unscaledTime < woundsDue)
                 return;
-            woundsDue = Time.unscaledTime + .25f;
+            woundsDue = Time.unscaledTime + .08f;
             foreach (var pair in items)
                 Wounds(pair.Key, pair.Value);
         }
@@ -466,10 +569,10 @@ namespace PlayLink
                                  for (int j = 0; j < count; j++)
                                  {
                                      var v = skin.damagePoints[j];
-                                     w.Write(v.x);
-                                     w.Write(v.y);
-                                     w.Write(v.z);
-                                     w.Write(v.w);
+                                     w.Write(Finite(v.x));
+                                     w.Write(Finite(v.y));
+                                     w.Write(Finite(v.z));
+                                     w.Write(Finite(v.w));
                                  }
                              });
             }

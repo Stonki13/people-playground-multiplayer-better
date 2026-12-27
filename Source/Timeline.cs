@@ -77,7 +77,7 @@ namespace PlayLink
             // Unscaled time keeps running while the host is paused or in slow motion.
             float time = Number(r, 1e9f);
             if (timeline.Count > 0 && time < timeline[timeline.Count - 1].time)
-                throw new InvalidDataException();
+                return null;
             var frame = new Frame { time = time };
             timeline.Add(frame);
             playback.Arrived(time, Time.unscaledTime);
@@ -117,7 +117,7 @@ namespace PlayLink
                 if (!a.poses.TryGetValue(pair.Key, out var from))
                     from = to;
                 var bodies = pair.Value.bodies;
-                for (int i = 0; i < bodies.Length; i++)
+                for (int i = 0; i < bodies.Length && i < from.Length && i < to.Length; i++)
                 {
                     var body = bodies[i];
                     if (!body)

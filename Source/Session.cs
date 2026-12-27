@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("2.7.0.0")]
+[assembly:System.Reflection.AssemblyVersion("2.7.1.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "2.7.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "2.7.1")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -33,7 +33,7 @@ namespace PlayLink
         }
         readonly Dictionary<int, Item> items = new Dictionary<int, Item>();
         readonly Dictionary<GameObject, int> ids = new Dictionary<GameObject, int>();
-        int serial, held = -1, part;
+        int serial, held = -1, part, consecutiveStateErrors;
         Vector2 cursor, offset;
         float next, lastDrag;
         readonly Queue<byte[]> commands = new Queue<byte[]>();
@@ -64,7 +64,19 @@ namespace PlayLink
                 return;
             }
             for (int i = 0; i < 16 && commands.Count > 0; i++)
-                Read(commands.Dequeue());
+            {
+                var cmd = commands.Dequeue();
+                try
+                {
+                    Read(cmd);
+                }
+                catch (Exception e)
+                {
+                    Logger.LogWarning("PlayLink skipped bad host action op=" +
+                                      (cmd != null && cmd.Length > 0 ? cmd[0].ToString() : "?") + ": " +
+                                      e.Message);
+                }
+            }
             if (commands.Count == 0)
                 warnedBusy = false;
         }
@@ -101,9 +113,14 @@ namespace PlayLink
             patch.Patch(AccessTools.Method(typeof(CatalogBehaviour), "Spawn",
                                            new[] { typeof(Contraption), typeof(bool) }),
                         prefix: new HarmonyMethod(typeof(Session), nameof(InterceptPaste)));
-            patch.Patch(AccessTools.Method(typeof(FirearmBehaviour), "Shoot"),
-                        postfix: new HarmonyMethod(typeof(Session), nameof(Fired)));
             var passive = new HarmonyMethod(typeof(Session), nameof(HostDecides));
+            patch.Patch(AccessTools.Method(typeof(FirearmBehaviour), "Shoot"),
+                        prefix: passive,
+                        postfix: new HarmonyMethod(typeof(Session), nameof(Fired)));
+            var shootContinuous = AccessTools.Method(typeof(FirearmBehaviour), "ShootContinuous");
+            if (shootContinuous != null)
+                patch.Patch(shootContinuous, prefix: passive);
+            patch.Patch(AccessTools.Method(typeof(ProjectileLauncherBehaviour), "Launch"), prefix: passive);
             patch.Patch(AccessTools.Method(typeof(LimbBehaviour), "BreakBone"), prefix: passive);
             patch.Patch(AccessTools.Method(typeof(SkinMaterialHandler), "InternalAddDamagePoint"),
                         prefix: passive);
@@ -175,30 +192,118 @@ namespace PlayLink
         }
         void End(string message)
         {
-            LeaveWorld();
+            try
+            {
+                LeaveWorld();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink End LeaveWorld: " + e.Message);
+            }
             repairs = 0;
-            ReleaseDragger();
-            ResetPointers();
+            try
+            {
+                ReleaseDragger();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink End ReleaseDragger: " + e.Message);
+            }
+            try
+            {
+                ResetPointers();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink End ResetPointers: " + e.Message);
+            }
             dragGroup.Clear();
             gesture = activeGesture = groupGesture = 0;
-            ClearExtras();
-            ClearAudio();
-            if (Guest)
-                foreach (var x in items.Values)
-                    if (x.root)
-                        Erase(x.root);
-            link?.Dispose();
+            try
+            {
+                ClearExtras();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink End ClearExtras: " + e.Message);
+            }
+            try
+            {
+                ClearWeapons();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink End ClearWeapons: " + e.Message);
+            }
+            try
+            {
+                ClearAudio();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink End ClearAudio: " + e.Message);
+            }
+            try
+            {
+                if (Guest)
+                    foreach (var x in items.Values)
+                        if (x.root)
+                            Erase(x.root);
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink End Erase: " + e.Message);
+            }
+            try
+            {
+                link?.Dispose();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink End Dispose: " + e.Message);
+            }
             link = null;
             friends = null;
             items.Clear();
             ids.Clear();
             started = false;
             clearingAll = false;
+            applying = false;
+            consecutiveStateErrors = 0;
             held = -1;
             serial = 0;
             commands.Clear();
             ClearTimeline();
             warnedBusy = false;
+            try
+            {
+                SelectionController.Main?.ClearSelection();
+                if (SelectionBoxBehaviour.Main)
+                    SelectionBoxBehaviour.Main.Hide();
+                var tools = FindObjectOfType<ToolControllerBehaviour>();
+                if (tools)
+                {
+                    AccessTools.Field(typeof(ToolControllerBehaviour), "isSelecting")?.SetValue(tools, false);
+                    AccessTools.Field(typeof(ToolControllerBehaviour), "isCurrentlyHolding")
+                        ?.SetValue(tools, false);
+                    if (tools.CurrentTool)
+                        tools.CurrentTool.ActiveSingleSelected = null;
+                }
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink End Tools: " + e.Message);
+            }
+            try
+            {
+                if (blocked && Global.main)
+                    Global.main.RemoveUiBlocker();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink End UiBlocker: " + e.Message);
+            }
+            blocked = false;
             status = message;
         }
         void OnDestroy()
@@ -213,17 +318,19 @@ namespace PlayLink
             CatalogBehaviour.SpawnedGameObjects.Remove(root);
             Destroy(root);
         }
+        static float Finite(float v, float max = 100000f) =>
+            float.IsNaN(v) || float.IsInfinity(v) ? 0f : Mathf.Clamp(v, -max, max);
         static void Point(BinaryWriter w, Vector2 p)
         {
-            w.Write(p.x);
-            w.Write(p.y);
+            w.Write(Finite(p.x));
+            w.Write(Finite(p.y));
         }
         static float Number(BinaryReader r, float max = 100000)
         {
             float v = r.ReadSingle();
-            if (!(Math.Abs(v) <= max))
-                throw new InvalidDataException();
-            return v;
+            if (float.IsNaN(v) || float.IsInfinity(v))
+                return 0f;
+            return Mathf.Clamp(v, -max, max);
         }
         static Vector2 Point(BinaryReader r) => new Vector2(Number(r), Number(r));
         void Send(byte type, Action<BinaryWriter> payload, bool transient = false)
@@ -308,9 +415,9 @@ namespace PlayLink
                                 w.Write(serial);
                                 w.Write(a.name);
                                 Point(w, root.transform.position);
-                                w.Write(root.transform.localScale.x);
-                                w.Write(root.transform.localScale.y);
-                                w.Write(root.transform.eulerAngles.z);
+                                w.Write(Finite(root.transform.localScale.x));
+                                w.Write(Finite(root.transform.localScale.y));
+                                w.Write(Finite(root.transform.eulerAngles.z, 360f));
                                 w.Write(x.bodies.Length);
                             });
             }
@@ -328,7 +435,8 @@ namespace PlayLink
             replica.transform.rotation = Quaternion.Euler(0, 0, angle);
             var x = Track(id, replica);
             if (x.bodies.Length != old.bodies.Length)
-                throw new IOException("Prefab changed");
+                Logger.LogWarning("PlayLink restored item " + id + " with body count " + x.bodies.Length +
+                                  " (was " + old.bodies.Length + ")");
             repairs++;
             Send(Repair, w => w.Write(id));
             return x;
@@ -342,37 +450,45 @@ namespace PlayLink
         }
         void Snapshot(BinaryWriter w)
         {
-            w.Write(Time.unscaledTime);
+            w.Write(Finite(Time.unscaledTime, 1e9f));
             WriteWires(w);
             WriteMissiles(w);
             WriteWorld(w);
-            w.Write(items.Count);
+            int liveCount = 0;
+            foreach (var pair in items)
+                if (pair.Value.root)
+                    liveCount++;
+            w.Write(liveCount);
             foreach (var pair in items)
             {
-                w.Write(pair.Key);
                 var x = pair.Value;
+                if (!x.root)
+                    continue;
+                w.Write(pair.Key);
                 var root = x.root.transform;
                 Point(w, root.position);
                 Point(w, root.localScale);
-                w.Write(root.eulerAngles.z);
-                for (int i = 0; i < x.bodies.Length; i++)
+                w.Write(Finite(root.eulerAngles.z, 360f));
+                int bodyCount = Math.Min(x.bodies.Length, ushort.MaxValue);
+                w.Write((ushort)bodyCount);
+                for (int i = 0; i < bodyCount; i++)
                 {
                     var b = x.bodies[i];
                     w.Write((bool)b);
                     if (!b)
                         continue;
                     Point(w, b.position);
-                    w.Write(Mathf.Repeat(b.rotation, 360));
+                    w.Write(Finite(Mathf.Repeat(b.rotation, 360f), 360f));
                     var p = x.parts[i];
-                    w.Write(b.transform.localScale.x);
-                    w.Write(b.transform.localScale.y);
-                    w.Write(p ? p.Charge : 0f);
-                    w.Write(p ? p.BurnProgress : 0f);
-                    w.Write(p ? p.BurnIntensity : 0f);
-                    w.Write(p ? p.Temperature : 0f);
+                    w.Write(Finite(b.transform.localScale.x));
+                    w.Write(Finite(b.transform.localScale.y));
+                    w.Write(Finite(p ? p.Charge : 0f, 1e15f));
+                    w.Write(Finite(p ? p.BurnProgress : 0f));
+                    w.Write(Finite(p ? p.BurnIntensity : 0f));
+                    w.Write(Finite(p ? p.Temperature : 0f, 1e12f));
                     var limb = x.limbs[i];
                     var circ = limb ? limb.CirculationBehaviour : null;
-                    w.Write(limb ? limb.Health : 0f);
+                    w.Write(Finite(limb ? limb.Health : 0f, 1e12f));
                     w.Write((byte)((p && p.OnFire ? 1 : 0) | (limb && limb.Broken ? 2 : 0) |
                                    (limb && limb.IsDismembered ? 4 : 0) | (p && p.isDisintegrated ? 8 : 0) |
                                    (p && p.GetComponent<FreezeBehaviour>() ? 16 : 0) |
@@ -381,7 +497,9 @@ namespace PlayLink
                                    (circ ? 128 : 0)));
                     if (circ)
                     {
-                        w.Write(Quantize(circ.BleedingRate, 25f));
+                        byte bleedByte = circ.ScaledLiquidAmount <= 0.05f ? (byte)0
+                                                                          : Quantize(circ.BleedingRate, 25f);
+                        w.Write(bleedByte);
                         w.Write(Quantize(circ.BloodFlow, 100f));
                     }
                 }
@@ -390,23 +508,41 @@ namespace PlayLink
         void Apply(BinaryReader r)
         {
             var frame = BeginFrame(r);
+            if (frame == null)
+                return;
             ReadWires(r);
             ReadMissiles(r, frame);
             ReadWorld(r);
             int n = r.ReadInt32();
-            if (n != items.Count)
-                throw new IOException("World changed");
             if (n == 0)
                 clearingAll = false;
+            if (n != items.Count)
+            {
+                timeline.Remove(frame);
+                if (++consecutiveStateErrors >= 15)
+                    throw new IOException("World changed");
+                Logger.LogWarning("PlayLink skipped transient snapshot count mismatch (host=" + n +
+                                  ", local=" + items.Count + ", " + consecutiveStateErrors + "/15)");
+                return;
+            }
             for (int j = 0; j < n; j++)
             {
                 int id = r.ReadInt32();
-                var x = items[id];
                 Vector2 pos = Point(r), scale = Point(r);
                 float facing = Number(r);
+                int sentBodies = r.ReadUInt16();
+                if (!items.TryGetValue(id, out var x))
+                {
+                    timeline.Remove(frame);
+                    if (++consecutiveStateErrors >= 15)
+                        throw new IOException("Missing item " + id);
+                    Logger.LogWarning("PlayLink skipped transient snapshot missing id=" + id + " (" +
+                                      consecutiveStateErrors + "/15)");
+                    return;
+                }
                 if (clearingAll && !x.root)
                 {
-                    for (int i = 0; i < x.bodies.Length; i++)
+                    for (int i = 0; i < sentBodies; i++)
                     {
                         if (!r.ReadBoolean())
                             continue;
@@ -438,14 +574,16 @@ namespace PlayLink
                                                 Quaternion.Euler(0, 0, facing));
                 }
                 var poses = frame.poses[id] = new Vector3[x.bodies.Length];
-                for (int i = 0; i < x.bodies.Length; i++)
+                for (int i = 0; i < sentBodies; i++)
                 {
-                    var b = x.bodies[i];
                     if (!r.ReadBoolean())
                     {
-                        x.removed[i] = true;
-                        if (b)
-                            Destroy(b.gameObject);
+                        if (i < x.bodies.Length)
+                        {
+                            x.removed[i] = true;
+                            if (x.bodies[i])
+                                Destroy(x.bodies[i].gameObject);
+                        }
                         continue;
                     }
                     var p = Point(r);
@@ -461,6 +599,9 @@ namespace PlayLink
                         bleedByte = r.ReadByte();
                         flowByte = r.ReadByte();
                     }
+                    if (i >= x.bodies.Length)
+                        continue;
+                    var b = x.bodies[i];
                     var pose = new Vector3(p.x, p.y, angle);
                     poses[i] = pose;
                     if (!b)
@@ -526,6 +667,7 @@ namespace PlayLink
                 }
                 x.first = false;
             }
+            consecutiveStateErrors = 0;
         }
         void Read(byte[] data)
         {
@@ -620,8 +762,10 @@ namespace PlayLink
                     replica.transform.localScale = new Vector3(sx, sy, replica.transform.localScale.z);
                     replica.transform.rotation = Quaternion.Euler(0, 0, angle);
                     var item = Track(id, replica);
-                    if (item.bodies.Length != r.ReadInt32())
-                        throw new IOException("Prefab mismatch");
+                    int sentBodyCount = r.ReadInt32();
+                    if (item.bodies.Length != sentBodyCount)
+                        Logger.LogWarning("PlayLink body count diff for " + a.name + ": local=" +
+                                          item.bodies.Length + " host=" + sentBodyCount);
                     return;
                 }
                 if (op == Repair)
@@ -797,7 +941,36 @@ namespace PlayLink
                     show = false;
                 }
                 for (int i = 0; i < 256 && link.Receive(out var frame); i++)
-                    Incoming(frame);
+                {
+                    if (frame == null || frame.Length == 0)
+                        continue;
+                    byte op = frame[0];
+                    if (op == Spawn || op == Remove || op == State)
+                    {
+                        try
+                        {
+                            Incoming(frame);
+                        }
+                        catch (Exception e)
+                        {
+                            if (++consecutiveStateErrors >= 15)
+                                throw;
+                            Logger.LogWarning("PlayLink transient state error op=" + op + " (" +
+                                              consecutiveStateErrors + "/15): " + e.Message);
+                        }
+                    }
+                    else
+                    {
+                        try
+                        {
+                            Incoming(frame);
+                        }
+                        catch (Exception e)
+                        {
+                            Logger.LogWarning("PlayLink skipped bad packet op=" + op + ": " + e.Message);
+                        }
+                    }
+                }
                 if (Host)
                 {
                     ProcessActions();
