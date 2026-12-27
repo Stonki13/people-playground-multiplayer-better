@@ -1,8 +1,8 @@
 # People Playground Multiplayer Better
 
-**PlayLink 2.10** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, drive vehicles, build connections and spawn items in the same scene.
+**PlayLink 3.0** is an unofficial up-to-12-player co-op mod for People Playground on Windows x64. One player hosts the physics simulation. Up to 11 friends can join, drag objects, fire weapons, drive vehicles, build connections, use shared Workshop mods, and spawn items in the same scene.
 
-**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.10.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
+**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-3.0.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
 ## Install once
 
@@ -21,15 +21,15 @@ The manager is unsigned. It runs only when opened and needs GitHub access for ne
 
 1. Both players need People Playground **1.28.81**, Steam build **27681857**, their own Steam accounts, and the same PlayLink version.
 2. Start People Playground from Steam on both PCs — stay right in the **Main Menu** (no need to pick a map beforehand!).
-3. On the host PC, click **PlayLink Co-op • F4** in the top-right corner of the Main Menu (or press **F4**) and click **Host Co-op Lobby**. Use **Invite Steam Friend** or **Steam Overlay**.
-4. The guest accepts in Steam (or clicks **Accept Steam Invite** in the PlayLink panel). Once connected, the host clicks **Play** in the Main Menu and chooses any map — the guest automatically loads into the exact same map!
-5. You can also switch maps anytime during a session (or host/join directly from inside a map) — the lobby stays connected across map loads and the guest automatically follows the host. Steam sessions use **SteamNetworkingSockets** with Steam Datagram Relay (SDR) so friends connect without a VPN or port forwarding. A private lobby ID alone may be insufficient without an invite.
+3. On the host PC, click **PlayLink Co-op • F4** in the top-right corner of the Main Menu (or press **F4**) and click **Host Co-op Lobby**. Use **Invite Steam Friend** or **Steam Overlay**. Up to 11 friends can join the same lobby.
+4. Guests accept in Steam (or click **Accept Steam Invite** in the PlayLink panel). While waiting in the Main Menu, guests can freely open Settings, Controls, Mods, etc., and see everyone's cursors moving around. The host picks the map — all guests automatically load into the exact same map!
+5. You can also switch maps anytime during a session (or host/join directly from inside a map) — the lobby stays connected across map loads and guests automatically follow the host. Late joiners sync the full live world automatically without interrupting players already in the map. Steam sessions use **SteamNetworkingSockets** with Steam Datagram Relay (SDR) so friends connect without a VPN or port forwarding. A private lobby ID alone may be insufficient without an invite.
 
-If joining fails, verify the game version, PlayLink version and Steam login. For two players on a trusted local network, **Switch to LAN** on both machines from the Main Menu and share the host's clipboard invite privately. LAN uses unencrypted TCP on port 28172.
+If joining fails, verify the game version, PlayLink version and Steam login. For local networks, **Switch to LAN** on all machines from the Main Menu and share the host's clipboard invite privately. LAN uses unencrypted TCP on port 28172.
 
 ## Cursor players
 
-You play as the cursor. Your local cursor stays unchanged. Your partner's cursor is mint for the host and amber for the guest. Steam sessions show the other player's Steam name. LAN uses role labels. Click rings, tool labels and edge arrows show what your partner is doing, even when your cameras differ. F4 reopens the lobby panel. Both players should use matching versions.
+You play as the cursor. Your local cursor stays unchanged. Every connected player gets a distinct cursor color with their Steam name (LAN uses role labels) in **both the Main Menu and in-game**. Click rings, tool labels and edge arrows show what each player is doing, even when your cameras differ. F4 reopens the lobby panel. All players should use matching versions.
 
 Cursor updates run independently of the world stream (up to 120 Hz on LAN, 65 Hz on Steam, falling back to 30 Hz when congested), up to 133 Hz while actively dragging. On Steam (`SteamNetworkingSockets`), button transitions use reliable no-nagle messages and motion uses unreliable no-delay samples. Every sample includes the current grab target. A release, loss of focus or 450 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
 
@@ -43,6 +43,8 @@ Both players use their usual input bindings. The host simulates physics and hold
 - Spawn items and saved builds with Q/E. Activate, hold to fire, delete, flip, copy, paste and undo with the game's bindings. Undo acts on shared history.
 - Right-click to freeze, ignite, toggle weightlessness, change collision, delete wires, or use dynamic context options (such as making humans walk or sit). Both players can resize, arrange layers, edit weather, pause, use slow motion and clear the chamber, living things or debris.
 - Select a supported wire tool in the toolbar or cycle with B. Drag to connect. Delete cuts the closest wire in wire or drag mode. Backspace switches to drag.
+- **Host permissions.** In the F4 panel, the host can toggle guest permissions live (`Spawn`, `Contraptions`, `Pause`, `SlowMo`, `Clear`, `Delete`, `Explosives`, `Environment`, `Wires`, `Vehicles`, `Context Actions`) or kick players. Denied actions send a targeted notice only to the requesting guest.
+- **Workshop mods.** The active mod list syncs between host and guests so everyone can compare matching/missing mods in the F4 **Mods** tab. Modded items (including items with custom `InstantiateOverride`) work when players share the mod.
 
 **Contraptions.** The host can paste a vanilla build and the guest receives its supported objects and wire geometry. Guests can select their own saved build and press Q or E. The host can leave their selection alone. PlayLink uses the host's local copy when the file matches. Otherwise it rebuilds supported vanilla parts, poses, frozen bodies, pins, wires, and component settings through People Playground's native converter from a strict, Deflate-compressed description. Mod components and unsupported types are skipped. No raw save files cross the network. Workshop downloads must finish before selecting them.
 
@@ -57,7 +59,7 @@ Both players use their usual input bindings. The host simulates physics and hold
 - Tested with two local game processes: spawning, dragging, deletion, gunfire and impacts, ten wire types, cutting and flipped contraption pastes. The Steam login and private lobby were tested live.
 - `NetworkLab` repeats those sessions with simulated round trips of about 80, 180 and 300 ms, jitter, 2 to 12% packet loss and 670 ms outages. It then pauses the host and compares every body, limb, wound, flame, wire and shot count on both sides.
 - A two-account internet session remains unverified. The lab and the in-memory transport tests do not exercise Valve's network.
-- Play with trusted friends. They can remove objects and change your scene. Back up important contraptions. A Steam lobby is private and limited to two members.
+- Play with trusted friends. Unless restricted by host permissions, guests can remove objects and change your scene. Back up important contraptions. A Steam lobby is private and supports up to 12 members.
 
 ## Installation details
 

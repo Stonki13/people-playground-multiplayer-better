@@ -20,15 +20,17 @@ namespace PlayLink
             new Dictionary<DrivableBehaviour, byte>();
         readonly Dictionary<DrivableBehaviour, byte> pendingDriveUp =
             new Dictionary<DrivableBehaviour, byte>();
-        byte guestDriveHeld, guestSentDriveHeld;
+        byte guestSentDriveHeld;
         bool suppressDriveSync;
         static bool inGuestDriveTick;
         static DrivableBehaviour activeGuestDrivable;
+        static PeerState activeGuestDrivePeer;
         struct DriveScope
         {
             public bool active, mouse;
             public bool prevIn;
             public DrivableBehaviour prevDriv;
+            public PeerState prevPeer;
             public Vector3 prevMouse;
         }
         static readonly FieldInfo carDrivableField = AccessTools.Field(typeof(CarBehaviour), "Drivable"),
@@ -189,15 +191,32 @@ namespace PlayLink
         bool HostIsDriving(DrivableBehaviour d) =>
             d && Global.main && Global.main.DrivableManager != null &&
             Global.main.DrivableManager.IsDriving(d);
+        PeerState PeerForDrivable(DrivableBehaviour d)
+        {
+            if (!d)
+                return null;
+            foreach (var p in peers.Values)
+                if (p.driving.Contains(d))
+                    return p;
+            return null;
+        }
+        bool AnyGuestDriving(DrivableBehaviour d) => PeerForDrivable(d) != null;
+        bool AnyGuestDrivingAny()
+        {
+            foreach (var p in peers.Values)
+                if (p.driving.Count > 0)
+                    return true;
+            return false;
+        }
         static int DriveBit(string actionKey) => Array.IndexOf(driveActions, actionKey);
         static void GuestIsDriving(DrivableBehaviour __instance, ref bool __result)
         {
-            if (!__result && Online && Main.Host && Main.guestDriving.Contains(__instance))
+            if (!__result && Online && Main.Host && Main.AnyGuestDriving(__instance))
                 __result = true;
         }
         static void GuestShouldRespond(DrivableBehaviour __instance, ref bool __result)
         {
-            if (!__result && Online && Main.Host && Main.guestDriving.Contains(__instance) &&
+            if (!__result && Online && Main.Host && Main.AnyGuestDriving(__instance) &&
                 !Main.HostIsDriving(__instance))
                 __result = true;
         }
@@ -206,7 +225,8 @@ namespace PlayLink
             if (!inGuestDriveTick)
                 return true;
             int bit = DriveBit(__instance.ActionKey);
-            __result = bit >= 0 && (Main.guestDriveHeld & (1 << bit)) != 0;
+            __result = bit >= 0 && activeGuestDrivePeer != null &&
+                       (activeGuestDrivePeer.driveHeld & (1 << bit)) != 0;
             return false;
         }
         static bool GuestDriveIsPressed(ref DrivableInput __instance, ref bool __result)
@@ -214,8 +234,8 @@ namespace PlayLink
             if (!inGuestDriveTick)
                 return true;
             int bit = DriveBit(__instance.ActionKey);
-            if (bit < 0 || !activeGuestDrivable ||
-                !Main.pendingDriveDown.TryGetValue(activeGuestDrivable, out byte mask))
+            if (bit < 0 || !activeGuestDrivable || activeGuestDrivePeer == null ||
+                !activeGuestDrivePeer.pendingDriveDown.TryGetValue(activeGuestDrivable, out byte mask))
             {
                 __result = false;
                 return false;
@@ -226,7 +246,7 @@ namespace PlayLink
                 __result = false;
                 return false;
             }
-            Main.pendingDriveDown[activeGuestDrivable] = (byte)(mask & ~flag);
+            activeGuestDrivePeer.pendingDriveDown[activeGuestDrivable] = (byte)(mask & ~flag);
             __result = true;
             return false;
         }
@@ -235,8 +255,8 @@ namespace PlayLink
             if (!inGuestDriveTick)
                 return true;
             int bit = DriveBit(__instance.ActionKey);
-            if (bit < 0 || !activeGuestDrivable ||
-                !Main.pendingDriveUp.TryGetValue(activeGuestDrivable, out byte mask))
+            if (bit < 0 || !activeGuestDrivable || activeGuestDrivePeer == null ||
+                !activeGuestDrivePeer.pendingDriveUp.TryGetValue(activeGuestDrivable, out byte mask))
             {
                 __result = false;
                 return false;
@@ -247,7 +267,7 @@ namespace PlayLink
                 __result = false;
                 return false;
             }
-            Main.pendingDriveUp[activeGuestDrivable] = (byte)(mask & ~flag);
+            activeGuestDrivePeer.pendingDriveUp[activeGuestDrivable] = (byte)(mask & ~flag);
             __result = true;
             return false;
         }
@@ -258,21 +278,27 @@ namespace PlayLink
         static void EnterDriveScopeInternal(object __instance, bool aim, out DriveScope state)
         {
             state = default;
-            if (!Online || !Main.Host || Main.guestDriving.Count == 0)
+            if (!Online || !Main.Host || !Main.AnyGuestDrivingAny())
                 return;
             var d = ExtractDrivable(__instance);
-            if (!d || !Main.guestDriving.Contains(d) || Main.HostIsDriving(d))
+            if (!d || Main.HostIsDriving(d))
+                return;
+            var driver = Main.PeerForDrivable(d);
+            if (driver == null)
                 return;
             state.active = true;
             state.prevIn = inGuestDriveTick;
             state.prevDriv = activeGuestDrivable;
+            state.prevPeer = activeGuestDrivePeer;
             inGuestDriveTick = true;
             activeGuestDrivable = d;
+            activeGuestDrivePeer = driver;
             if (aim && Global.main && Main.hasRemote)
             {
                 state.mouse = true;
                 state.prevMouse = Global.main.MousePosition;
-                Global.main.MousePosition = new Vector3(Main.cursor.x, Main.cursor.y, state.prevMouse.z);
+                Vector2 aimPos = Main.GetPeerCursor(driver.id);
+                Global.main.MousePosition = new Vector3(aimPos.x, aimPos.y, state.prevMouse.z);
             }
         }
         static Exception ExitDriveScope(DriveScope __state, Exception __exception)
@@ -283,6 +309,7 @@ namespace PlayLink
                     Global.main.MousePosition = __state.prevMouse;
                 inGuestDriveTick = __state.prevIn;
                 activeGuestDrivable = __state.prevDriv;
+                activeGuestDrivePeer = __state.prevPeer;
             }
             return __exception;
         }
@@ -366,15 +393,24 @@ namespace PlayLink
                             w.Write(upMask);
                         });
         }
-        void ApplyDrive(BinaryReader r)
+        void ApplyDrive(BinaryReader r) => ApplyDrive(activePeerId, r);
+        void ApplyDrive(int peerId, BinaryReader r)
         {
+            var peer = GetPeer(peerId);
             byte sub = r.ReadByte();
             if (sub == 0)
             {
                 int count = r.ReadUInt16();
                 if (count > 128)
                     throw new IOException();
+                if (count > 0 && !HasPerm(HostPerms.AllowVehicles))
+                {
+                    DenyGuest(peerId, "Vehicles");
+                    ReleasePeerDrive(peerId);
+                    return;
+                }
                 var nextSet = new HashSet<DrivableBehaviour>();
+                int firstItem = -1, firstPart = -1;
                 for (int i = 0; i < count; i++)
                 {
                     int id = r.ReadInt32(), index = r.ReadInt32();
@@ -383,10 +419,19 @@ namespace PlayLink
                     var d = body.GetComponent<DrivableBehaviour>() ??
                             body.GetComponentInParent<DrivableBehaviour>();
                     if (d)
+                    {
                         nextSet.Add(d);
+                        if (firstItem < 0)
+                        {
+                            firstItem = id;
+                            firstPart = index;
+                        }
+                    }
                 }
+                peer.drivingItemId = firstItem;
+                peer.drivingPart = firstPart;
                 List<DrivableBehaviour> removed = null;
-                foreach (var d in guestDriving)
+                foreach (var d in peer.driving)
                     if (!d || !nextSet.Contains(d))
                         (removed ?? (removed = new List<DrivableBehaviour>())).Add(d);
                 if (removed != null)
@@ -394,52 +439,88 @@ namespace PlayLink
                     for (int i = 0; i < removed.Count; i++)
                     {
                         var d = removed[i];
-                        guestDriving.Remove(d);
-                        pendingDriveDown.Remove(d);
-                        pendingDriveUp.Remove(d);
-                        if (d && !HostIsDriving(d))
+                        peer.driving.Remove(d);
+                        peer.pendingDriveDown.Remove(d);
+                        peer.pendingDriveUp.Remove(d);
+                        if (d && !HostIsDriving(d) && !AnyGuestDriving(d))
                             d.OnDriveEnd?.Invoke();
                     }
                 }
                 foreach (var d in nextSet)
                 {
-                    if (!guestDriving.Add(d))
+                    bool alreadyDriven = HostIsDriving(d) || AnyGuestDriving(d);
+                    if (!peer.driving.Add(d))
                         continue;
-                    if (!HostIsDriving(d))
+                    if (!alreadyDriven)
                         d.OnDriveStart?.Invoke();
                 }
-                if (guestDriving.Count == 0)
+                if (peer.driving.Count == 0)
                 {
-                    guestDriveHeld = 0;
-                    pendingDriveDown.Clear();
-                    pendingDriveUp.Clear();
+                    peer.driveHeld = 0;
+                    peer.pendingDriveDown.Clear();
+                    peer.pendingDriveUp.Clear();
+                    peer.drivingItemId = -1;
+                    peer.drivingPart = -1;
                 }
                 return;
             }
             if (sub == 1)
             {
+                if (!HasPerm(HostPerms.AllowVehicles))
+                {
+                    ReleasePeerDrive(peerId);
+                    return;
+                }
                 byte heldMask = r.ReadByte();
                 byte downMask = r.ReadByte();
                 byte upMask = r.BaseStream.Position < r.BaseStream.Length ? r.ReadByte() : (byte)0;
-                guestDriveHeld = heldMask;
+                peer.driveHeld = heldMask;
                 if (downMask != 0 || upMask != 0)
                 {
-                    foreach (var d in guestDriving)
+                    foreach (var d in peer.driving)
                     {
                         if (!d)
                             continue;
                         if (downMask != 0)
                         {
-                            pendingDriveDown.TryGetValue(d, out byte curDown);
-                            pendingDriveDown[d] = (byte)(curDown | downMask);
+                            peer.pendingDriveDown.TryGetValue(d, out byte curDown);
+                            peer.pendingDriveDown[d] = (byte)(curDown | downMask);
                         }
                         if (upMask != 0)
                         {
-                            pendingDriveUp.TryGetValue(d, out byte curUp);
-                            pendingDriveUp[d] = (byte)(curUp | upMask);
+                            peer.pendingDriveUp.TryGetValue(d, out byte curUp);
+                            peer.pendingDriveUp[d] = (byte)(curUp | upMask);
                         }
                     }
                 }
+            }
+        }
+        void ReleasePeerDrive(int peerId)
+        {
+            if (!peers.TryGetValue(peerId, out var peer) || peer.driving.Count == 0)
+            {
+                if (peer != null)
+                {
+                    peer.driveHeld = 0;
+                    peer.drivingItemId = -1;
+                    peer.drivingPart = -1;
+                    peer.pendingDriveDown.Clear();
+                    peer.pendingDriveUp.Clear();
+                }
+                return;
+            }
+            var prev = peer.driving.ToArray();
+            peer.driving.Clear();
+            peer.driveHeld = 0;
+            peer.drivingItemId = -1;
+            peer.drivingPart = -1;
+            peer.pendingDriveDown.Clear();
+            peer.pendingDriveUp.Clear();
+            for (int i = 0; i < prev.Length; i++)
+            {
+                var d = prev[i];
+                if (d && !HostIsDriving(d) && !AnyGuestDriving(d))
+                    d.OnDriveEnd?.Invoke();
             }
         }
         void ResetGuestDrive()
@@ -457,19 +538,34 @@ namespace PlayLink
                 }
             }
             guestSentDriveHeld = 0;
-            guestDriveHeld = 0;
             inGuestDriveTick = false;
             activeGuestDrivable = null;
+            activeGuestDrivePeer = null;
             pendingDriveDown.Clear();
             pendingDriveUp.Clear();
-            if (guestDriving.Count > 0)
+            guestDriving.Clear();
+            foreach (var peer in peers.Values)
             {
-                var prev = guestDriving.ToArray();
-                guestDriving.Clear();
+                if (peer.driving.Count == 0)
+                {
+                    peer.driveHeld = 0;
+                    peer.drivingItemId = -1;
+                    peer.drivingPart = -1;
+                    peer.pendingDriveDown.Clear();
+                    peer.pendingDriveUp.Clear();
+                    continue;
+                }
+                var prev = peer.driving.ToArray();
+                peer.driving.Clear();
+                peer.driveHeld = 0;
+                peer.drivingItemId = -1;
+                peer.drivingPart = -1;
+                peer.pendingDriveDown.Clear();
+                peer.pendingDriveUp.Clear();
                 for (int i = 0; i < prev.Length; i++)
                 {
                     var d = prev[i];
-                    if (d && !HostIsDriving(d))
+                    if (d && !HostIsDriving(d) && !AnyGuestDriving(d))
                         d.OnDriveEnd?.Invoke();
                 }
             }
@@ -810,20 +906,42 @@ namespace PlayLink
                                   }
                           });
         }
-        void ReadGroup(BinaryReader r)
+        void ReadGroup(BinaryReader r) => ReadGroup(activePeerId > 0 ? activePeerId : 1, r);
+        void ReadGroup(int peerId, BinaryReader r)
         {
-            groupGesture = r.ReadUInt32();
+            uint g = r.ReadUInt32();
+            var peer = GetPeer(peerId);
+            peer.groupGesture = g;
+            peer.dragGroup.Clear();
+            groupGesture = g;
             dragGroup.Clear();
             for (int i = 0; i < 2048 && r.BaseStream.Position < r.BaseStream.Length; i++)
             {
                 if (Body(r.ReadInt32(), r.ReadInt32(), out var b) &&
                     b.TryGetComponent<PhysicalBehaviour>(out var p) && p.Selectable &&
                     !p.isDisintegrated && !b.GetComponentInChildren<Undraggable>())
+                {
+                    peer.dragGroup.Add(b);
                     dragGroup.Add(b);
+                }
             }
         }
         void MoveGroup(Rigidbody2D primary, Vector2 goal, float rotation)
         {
+            PeerState owner = null;
+            foreach (var p in peers.Values)
+            {
+                if (p.dragGroup.Contains(primary))
+                {
+                    owner = p;
+                    break;
+                }
+            }
+            if (owner != null)
+            {
+                MoveGroup(owner.id, primary, goal, rotation);
+                return;
+            }
             if (groupGesture != activeGesture || !dragGroup.Contains(primary))
                 return;
             var q = Quaternion.Euler(0, 0, rotation);
@@ -835,6 +953,32 @@ namespace PlayLink
                     continue;
                 var parent = b.transform.parent;
                 if (parent && dragGroup.Contains(parent.GetComponentInParent<Rigidbody2D>()))
+                    continue;
+                Vector2 nextPos = goal + (Vector2)(q * (b.position - primary.position));
+                float nextAngle = b.rotation + rotation;
+                b.position = nextPos;
+                b.rotation = nextAngle;
+                // Paused physics does not advance interpolation. Update the host renderer as well.
+                b.transform.SetPositionAndRotation(new Vector3(nextPos.x, nextPos.y, b.transform.position.z),
+                                                  Quaternion.Euler(0, 0, nextAngle));
+            }
+        }
+        internal bool HasGroupForPeer(int peerId, uint gesture) =>
+            peers.TryGetValue(peerId, out var peer) && peer.groupGesture == gesture &&
+            peer.dragGroup.Count > 0;
+        void MoveGroup(int peerId, Rigidbody2D primary, Vector2 goal, float rotation)
+        {
+            if (!peers.TryGetValue(peerId, out var peer) || !peer.dragGroup.Contains(primary))
+                return;
+            var q = Quaternion.Euler(0, 0, rotation);
+            foreach (var b in peer.dragGroup)
+            {
+                if (!b || b == primary)
+                    continue;
+                if (b.TryGetComponent<PhysicalBehaviour>(out var bp) && !bp.PauseDragOverride)
+                    continue;
+                var parent = b.transform.parent;
+                if (parent && peer.dragGroup.Contains(parent.GetComponentInParent<Rigidbody2D>()))
                     continue;
                 Vector2 nextPos = goal + (Vector2)(q * (b.position - primary.position));
                 float nextAngle = b.rotation + rotation;
@@ -974,8 +1118,10 @@ namespace PlayLink
             if (list.Length > 0)
                 UndoControllerBehaviour.RegisterAction(new PasteLoadAction(list, "Guest build"));
         }
-        void ApplyEdit(BinaryReader r)
+        void ApplyEdit(BinaryReader r) => ApplyEdit(activePeerId, r);
+        void ApplyEdit(int peerId, BinaryReader r)
         {
+            var peer = GetPeer(peerId);
             var kind = (ActionId)r.ReadByte();
             var point = Point(r);
             bool flip = kind == ActionId.PasteCopy && r.BaseStream.Position < r.BaseStream.Length &&
@@ -996,39 +1142,81 @@ namespace PlayLink
             }
             if (kind <= ActionId.Living)
             {
+                if (!HasPerm(HostPerms.AllowClear))
+                {
+                    DenyGuest(peerId, "Clear Map");
+                    return;
+                }
                 RunClear(kind);
                 return;
             }
             if (kind == ActionId.Pause)
             {
+                if (!HasPerm(HostPerms.AllowPause))
+                {
+                    DenyGuest(peerId, "Pause");
+                    return;
+                }
                 Global.main.TogglePaused();
+                peer.paused = Global.main.Paused;
                 return;
             }
             if (kind == ActionId.Slow)
             {
+                if (!HasPerm(HostPerms.AllowSlowMo))
+                {
+                    DenyGuest(peerId, "Slow Mo");
+                    return;
+                }
                 Global.main.ToggleSlowmotion();
+                peer.slowMo = Global.main.SlowMotion;
                 return;
             }
             if (kind == ActionId.Undo)
             {
+                if (!HasPerm(HostPerms.AllowDelete))
+                {
+                    DenyGuest(peerId, "Undo / Delete");
+                    return;
+                }
                 UndoControllerBehaviour.Undo();
                 return;
             }
             if (kind == ActionId.PasteCopy)
             {
-                if (copied != null && copied.Length + items.Count <= 256)
-                    Remember(ObjectStateConverter.Convert(copied, point, flip));
+                if (!HasPerm(HostPerms.AllowSpawn))
+                {
+                    DenyGuest(peerId, "Spawn");
+                    return;
+                }
+                var source = peer.copied ?? copied;
+                if (source != null && source.Length + items.Count <= 256)
+                    Remember(ObjectStateConverter.Convert(source, point, flip));
                 else
-                    Tell("Copy a selection in this session first or check the object limit");
+                    TellPeer(peerId, "Copy a selection in this session first or check the object limit");
                 return;
             }
             if (kind == ActionId.Copy)
-                copied = null;
+                peer.copied = null;
             if (group.Count == 0)
                 return;
             if (kind == ActionId.Copy)
             {
-                copied = ObjectStateConverter.Convert(group.Select(p => p.gameObject).ToArray(), point);
+                peer.copied = ObjectStateConverter.Convert(group.Select(p => p.gameObject).ToArray(), point);
+                copied = peer.copied;
+                return;
+            }
+            if (kind == ActionId.Delete && !HasPerm(HostPerms.AllowDelete))
+            {
+                DenyGuest(peerId, "Delete");
+                return;
+            }
+            if ((kind == ActionId.Freeze || kind == ActionId.Ignite || kind == ActionId.Weightless ||
+                 kind == ActionId.Collision || kind == ActionId.Amalgamate ||
+                 kind == ActionId.ContextOption) &&
+                !HasPerm(HostPerms.AllowContextActions))
+            {
+                DenyGuest(peerId, "Context Menu");
                 return;
             }
             // Reuse native selection operations without mutating the host's selection or opening its menu.

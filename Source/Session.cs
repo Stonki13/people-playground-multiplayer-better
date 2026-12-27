@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("2.10.0.0")]
+[assembly:System.Reflection.AssemblyVersion("3.0.0.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "2.10.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.0.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -40,57 +40,136 @@ namespace PlayLink
         readonly Queue<byte[]> commands = new Queue<byte[]>();
         readonly Dictionary<PhysicalBehaviour, float> continuousTargets =
             new Dictionary<PhysicalBehaviour, float>();
-        bool warnedBusy, fixedStepped;
-        // Preserve guest command ordering while draining immediately without artificial throttling.
-        void Incoming(byte[] frame)
+        bool fixedStepped;
+        sealed class PeerState
         {
-            byte op = frame[0];
-            if (op == KeepAlive)
-                return;
-            if (op == MapSync || op == MapReady || op == Notice)
+            public readonly int id;
+            public bool mapReady;
+            public int mapSessionId;
+            public bool paused;
+            public bool slowMo;
+            public int drivingItemId = -1;
+            public int drivingPart = -1;
+            public readonly HashSet<DrivableBehaviour> driving = new HashSet<DrivableBehaviour>();
+            public byte driveHeld;
+            public readonly Dictionary<DrivableBehaviour, byte> pendingDriveDown =
+                new Dictionary<DrivableBehaviour, byte>();
+            public readonly Dictionary<DrivableBehaviour, byte> pendingDriveUp =
+                new Dictionary<DrivableBehaviour, byte>();
+            public readonly HashSet<Rigidbody2D> dragGroup = new HashSet<Rigidbody2D>();
+            public uint groupGesture;
+            public ObjectState[] copied;
+            public readonly Queue<byte[]> commands = new Queue<byte[]>();
+            public bool warnedBusy;
+            public PeerState(int id)
             {
-                Read(frame);
-                return;
+                this.id = id;
             }
-            if (!started || !InMap)
-                return;
-            if (Host && (op == Spawn || op == Activate || op == Connect || op == Paste || op == Cut ||
-                         op == Edit || op == Remove || op == Drive))
+        }
+        readonly Dictionary<int, PeerState> peers = new Dictionary<int, PeerState>();
+        readonly HashSet<int> skippedItemIds = new HashSet<int>();
+        int activePeerId, sendOverridePeer = -1;
+        PeerState GetPeer(int peerId)
+        {
+            if (!peers.TryGetValue(peerId, out var state))
+                peers[peerId] = state = new PeerState(peerId);
+            return state;
+        }
+        void RefreshPeerMapReady()
+        {
+            bool any = false;
+            foreach (var p in peers.Values)
             {
-                if (commands.Count < 64)
-                    commands.Enqueue(frame);
-                else if (!warnedBusy)
+                if (p.mapReady)
                 {
-                    Tell("Host action queue full. Slow down.");
-                    warnedBusy = true;
+                    any = true;
+                    break;
                 }
-                return;
             }
-            Read(frame);
+            peerMapReady = any;
+        }
+        // Preserve guest command ordering while draining immediately without artificial throttling.
+        void Incoming(int fromPeerId, byte[] frame)
+        {
+            int prevPeer = activePeerId;
+            activePeerId = fromPeerId;
+            try
+            {
+                byte op = frame[0];
+                if (op == KeepAlive)
+                    return;
+                if (op == MapSync || op == MapReady || op == Notice || op == PermsSync || op == ModList ||
+                    op == PointerOp)
+                {
+                    Read(frame);
+                    return;
+                }
+                if (!started || !InMap)
+                    return;
+                if (Host && (op == Spawn || op == Activate || op == Connect || op == Paste || op == Cut ||
+                             op == Edit || op == Remove || op == Drive))
+                {
+                    var peer = GetPeer(fromPeerId);
+                    if (peer.commands.Count < 64)
+                        peer.commands.Enqueue(frame);
+                    else if (!peer.warnedBusy)
+                    {
+                        TellPeer(fromPeerId, "Host action queue full. Slow down.");
+                        peer.warnedBusy = true;
+                    }
+                    return;
+                }
+                Read(frame);
+            }
+            finally
+            {
+                activePeerId = prevPeer;
+            }
         }
         void ProcessActions()
         {
-            if (commands.Count == 0)
-            {
-                warnedBusy = false;
+            if (peers.Count == 0)
                 return;
-            }
-            for (int i = 0; i < 16 && commands.Count > 0; i++)
+            int prevPeer = activePeerId;
+            try
             {
-                var cmd = commands.Dequeue();
-                try
+                int processed = 0;
+                bool anyQueued;
+                do
                 {
-                    Read(cmd);
-                }
-                catch (Exception e)
-                {
-                    Logger.LogWarning("PlayLink skipped bad host action op=" +
-                                      (cmd != null && cmd.Length > 0 ? cmd[0].ToString() : "?") + ": " +
-                                      e.Message);
-                }
+                    anyQueued = false;
+                    foreach (var pair in peers)
+                    {
+                        var peer = pair.Value;
+                        if (peer.commands.Count == 0)
+                        {
+                            peer.warnedBusy = false;
+                            continue;
+                        }
+                        anyQueued = true;
+                        var cmd = peer.commands.Dequeue();
+                        activePeerId = peer.id;
+                        try
+                        {
+                            Read(cmd);
+                        }
+                        catch (Exception e)
+                        {
+                            Logger.LogWarning("PlayLink skipped bad host action peer=" + peer.id + " op=" +
+                                              (cmd != null && cmd.Length > 0 ? cmd[0].ToString() : "?") +
+                                              ": " + e.Message);
+                        }
+                        if (peer.commands.Count == 0)
+                            peer.warnedBusy = false;
+                        if (++processed >= 16)
+                            return;
+                    }
+                } while (anyQueued && processed < 16);
             }
-            if (commands.Count == 0)
-                warnedBusy = false;
+            finally
+            {
+                activePeerId = prevPeer;
+            }
         }
         bool started, show = false, remotePaused, blocked, clearingAll;
         bool peerMapReady, lobbyLinked;
@@ -142,6 +221,8 @@ namespace PlayLink
             }
             Application.runInBackground = true;
             var patch = new Harmony("playlink.coop");
+            PatchMainMenu(patch);
+            PatchWorkshopMods(patch);
             PatchWorld(patch);
             PatchAudio(patch);
             PatchWallBlood(patch);
@@ -220,6 +301,18 @@ namespace PlayLink
                 End(e.Message);
             }
         }
+        static string CurrentMapLabel()
+        {
+            if (!MapLoaderBehaviour.CurrentMap)
+                return null;
+            string name = MapLoaderBehaviour.CurrentMap.name;
+            if (string.IsNullOrWhiteSpace(name))
+                name = MapLoaderBehaviour.CurrentMap.UniqueIdentity;
+            if (string.IsNullOrWhiteSpace(name))
+                return "Map";
+            name = name.Trim();
+            return name.Length > 22 ? name.Substring(0, 22) : name;
+        }
         static Map FindMap(string mapId, string mapName)
         {
             if (string.IsNullOrEmpty(mapId))
@@ -240,6 +333,17 @@ namespace PlayLink
             if (link == null || !link.Ready || !Host)
                 return;
             Send(MapSync, w =>
+            {
+                w.Write(mapSessionId);
+                w.Write(activeMapId ?? "");
+                w.Write(activeMapName ?? "");
+            });
+        }
+        void SendMapSyncTo(int peerId)
+        {
+            if (link == null || !Host || peerId <= 0)
+                return;
+            SendTo(peerId, MapSync, w =>
             {
                 w.Write(mapSessionId);
                 w.Write(activeMapId ?? "");
@@ -310,7 +414,15 @@ namespace PlayLink
             catch
             {
             }
-            UnityEngine.SceneManagement.SceneManager.LoadScene(1);
+            loadingByHost = true;
+            try
+            {
+                UnityEngine.SceneManagement.SceneManager.LoadScene(1);
+            }
+            finally
+            {
+                loadingByHost = false;
+            }
         }
         internal void RejoinHostMap()
         {
@@ -341,7 +453,7 @@ namespace PlayLink
                 loadingPrevGlobal = null;
                 loadingReadyFrames = 0;
                 status = "Waiting for host to choose a map";
-                show = true;
+                Notify("Waiting for host to choose a map");
                 return;
             }
             var target = FindMap(activeMapId, activeMapName);
@@ -378,24 +490,196 @@ namespace PlayLink
             }
             LoadGuestMap(target, sessId, activeMapId, activeMapName);
         }
-        void HandleMapReady(int sessId, string mapId)
+        void HandleMapReady(int peerId, int sessId, string mapId)
         {
+            var peer = GetPeer(peerId);
             if (sessId == 0)
             {
-                if (started)
-                    ResetMapSession();
+                peer.mapReady = false;
+                peer.mapSessionId = 0;
+                OnPeerLeftDrag(peerId);
+                ReleasePeerDrive(peerId);
+                RefreshPeerMapReady();
                 return;
             }
             if (sessId == mapSessionId && mapId == activeMapId && InMap &&
                 Global.main != switchingFromGlobal)
             {
-                if (started)
-                    ResetMapSession();
-                peerMapReady = true;
-                started = true;
-                EnterWorld();
-                show = false;
+                if (!started)
+                {
+                    started = true;
+                    EnterWorld();
+                    show = false;
+                }
+                // Scan before marking peer mapReady so newly spawned items only go to already-ready peers.
+                Scan();
+                peer.mapReady = true;
+                peer.mapSessionId = sessId;
+                RefreshPeerMapReady();
+                SendFullWorldTo(peerId);
             }
+        }
+        void WriteSpawnItem(BinaryWriter w, int id, Item x)
+        {
+            w.Write(id);
+            w.Write(x.asset ? x.asset.name : "");
+            Point(w, x.root.transform.position);
+            w.Write(Finite(x.root.transform.localScale.x));
+            w.Write(Finite(x.root.transform.localScale.y));
+            w.Write(Finite(x.root.transform.eulerAngles.z, 360f));
+            w.Write(x.bodies.Length);
+        }
+        void SendAllViewsTo(int peerId)
+        {
+            using (var stream = new MemoryStream()) using (var w = new BinaryWriter(stream))
+            {
+                w.Write(Appearance);
+                foreach (var pair in items)
+                {
+                    var x = pair.Value;
+                    if (!x.root || x.views == null)
+                        continue;
+                    var views = x.views;
+                    for (int i = 0; i < views.Length; i++)
+                    {
+                        var v = views[i];
+                        var s = v.renderer;
+                        if (!s)
+                            continue;
+                        if (stream.Length > 48000)
+                        {
+                            link.SendTo(peerId, stream.ToArray(), false);
+                            stream.SetLength(0);
+                            w.Write(Appearance);
+                        }
+                        byte flags = (byte)((s.enabled && s.gameObject.activeInHierarchy ? 1 : 0) |
+                                            (s.flipX ? 2 : 0) | (s.flipY ? 4 : 0));
+                        w.Write(pair.Key);
+                        w.Write((byte)i);
+                        w.Write(flags);
+                        w.Write(s.sortingLayerID);
+                        w.Write((short)s.sortingOrder);
+                        w.Write(s.color.r);
+                        w.Write(s.color.g);
+                        w.Write(s.color.b);
+                        w.Write(s.color.a);
+                    }
+                }
+                if (stream.Length > 1)
+                    link.SendTo(peerId, stream.ToArray(), false);
+            }
+        }
+        void SendAllWoundsTo(int peerId)
+        {
+            foreach (var pair in items)
+            {
+                var x = pair.Value;
+                if (!x.root || x.limbs == null)
+                    continue;
+                for (int i = 0; i < x.limbs.Length; i++)
+                {
+                    var limb = x.limbs[i];
+                    if (!limb || !limb.SkinMaterialHandler)
+                        continue;
+                    var skin = limb.SkinMaterialHandler;
+                    int count = Math.Min(255, Math.Min(skin.currentDamagePointCount, skin.damagePoints.Length));
+                    byte acid = (byte)Mathf.Clamp(Mathf.RoundToInt(skin.AcidProgress * 255f), 0, 255);
+                    byte rot = (byte)Mathf.Clamp(Mathf.RoundToInt(skin.RottenProgress * 255f), 0, 255);
+                    if (count == 0 && acid == 0 && rot == 0)
+                        continue;
+                    SendTo(peerId, Damage, w =>
+                    {
+                        w.Write(pair.Key);
+                        w.Write(i);
+                        w.Write((byte)count);
+                        for (int j = 0; j < count; j++)
+                        {
+                            var v = skin.damagePoints[j];
+                            w.Write(Finite(v.x));
+                            w.Write(Finite(v.y));
+                            w.Write(Finite(v.z));
+                            w.Write(Finite(v.w));
+                        }
+                        w.Write(acid);
+                        w.Write(rot);
+                    });
+                }
+            }
+        }
+        void SendFullWorldTo(int peerId)
+        {
+            if (!Host || !InMap || peerId <= 0 || link == null)
+                return;
+            int prevOverride = sendOverridePeer;
+            sendOverridePeer = peerId;
+            try
+            {
+                foreach (var pair in items)
+                {
+                    var x = pair.Value;
+                    if (!x.root || !x.asset)
+                        continue;
+                    int id = pair.Key;
+                    SendTo(peerId, Spawn, w => WriteSpawnItem(w, id, x));
+                }
+                SendTo(peerId, State, Snapshot, false);
+                SendAllViewsTo(peerId);
+                SendAllWoundsTo(peerId);
+                // Snapshot/clear FX caches so active FX emit cleanly to only this late-joining peer.
+                var savedFxStates = new Dictionary<Component, FxToggleState>(fxStates);
+                var savedItemFx = new Dictionary<int, ItemFxCache>(itemFxCaches);
+                float savedFxDue = fxStateDue, savedItemDue = itemFxDue;
+                try
+                {
+                    fxStates.Clear();
+                    itemFxCaches.Clear();
+                    fxStateDue = 0f;
+                    itemFxDue = 0f;
+                    WatchFxStates();
+                    WatchItemParticles();
+                }
+                catch (Exception e)
+                {
+                    Logger.LogWarning("PlayLink SendFullWorldTo FX peer=" + peerId + ": " + e.Message);
+                }
+                finally
+                {
+                    fxStates.Clear();
+                    foreach (var kv in savedFxStates)
+                        fxStates[kv.Key] = kv.Value;
+                    itemFxCaches.Clear();
+                    foreach (var kv in savedItemFx)
+                        itemFxCaches[kv.Key] = kv.Value;
+                    fxStateDue = savedFxDue;
+                    itemFxDue = savedItemDue;
+                }
+            }
+            finally
+            {
+                sendOverridePeer = prevOverride;
+            }
+        }
+        void HandlePeerJoined(int peerId)
+        {
+            if (!Host || peerId <= 0)
+                return;
+            peers[peerId] = new PeerState(peerId);
+            SyncPermsTo(peerId);
+            SendModListTo(peerId);
+            SendMapSyncTo(peerId);
+            Notify(link.GetPeerName(peerId) + " joined");
+        }
+        void HandlePeerLeft(int peerId)
+        {
+            if (!Host || peerId <= 0)
+                return;
+            string name = link != null ? link.GetPeerName(peerId) : ("Player " + peerId);
+            OnPeerLeftDrag(peerId);
+            ReleasePeerDrive(peerId);
+            ClearPeerMods(peerId);
+            peers.Remove(peerId);
+            RefreshPeerMapReady();
+            Notify(name + " left");
         }
         void ResetMapSession()
         {
@@ -471,8 +755,20 @@ namespace PlayLink
             }
             items.Clear();
             ids.Clear();
+            skippedItemIds.Clear();
             commands.Clear();
             continuousTargets.Clear();
+            ClearMissingAssetWarnings();
+            foreach (var p in peers.Values)
+            {
+                p.mapReady = false;
+                p.mapSessionId = 0;
+                p.dragGroup.Clear();
+                p.groupGesture = 0;
+                p.copied = null;
+                p.commands.Clear();
+                p.warnedBusy = false;
+            }
             ResetGuestDrive();
             ClearTimeline();
             started = false;
@@ -482,7 +778,6 @@ namespace PlayLink
             consecutiveStateErrors = 0;
             held = -1;
             serial = 0;
-            warnedBusy = false;
             fixedStepped = false;
             try
             {
@@ -520,6 +815,12 @@ namespace PlayLink
                 Logger.LogWarning("PlayLink End Dispose: " + e.Message);
             }
             link = null;
+            peers.Clear();
+            skippedItemIds.Clear();
+            activePeerId = 0;
+            sendOverridePeer = -1;
+            ResetWorkshopMods();
+            ResetPerms();
             friends = null;
             lobbyLinked = false;
             mapSessionId = 0;
@@ -573,42 +874,68 @@ namespace PlayLink
             return Mathf.Clamp(v, -max, max);
         }
         static Vector2 Point(BinaryReader r) => new Vector2(Number(r), Number(r));
+        static bool IsLobbyOp(byte op) =>
+            op == MapSync || op == MapReady || op == KeepAlive || op == Notice || op == Move ||
+            op == PointerOp || op == PermsSync || op == ModList;
         void Send(byte type, Action<BinaryWriter> payload, bool transient = false)
         {
+            if (link == null)
+                return;
+            byte[] data;
             using (var s = new MemoryStream()) using (var w = new BinaryWriter(s))
             {
                 w.Write(type);
                 payload(w);
-                link.Send(s.ToArray(), transient);
+                data = s.ToArray();
             }
-        }
-        static SpawnableAsset Lookup(string key)
-        {
-            if (key.Length > 160)
-                return null;
-            var asset = CatalogBehaviour.Main.GetSpawnable(key);
-            return asset && asset.VisibleInCatalog && !asset.IsLocked && asset.Prefab &&
-                           asset.InstantiateOverride == null
-                       ? asset
-                       : null;
-        }
-        internal static GameObject Create(SpawnableAsset asset, Vector2 p, bool flip)
-        {
-            var root = Instantiate(asset.Prefab, (Vector3)p, Quaternion.identity);
-            if (flip)
+            if (Host && sendOverridePeer > 0)
             {
-                var scale = root.transform.localScale;
-                scale.x *= -1;
-                root.transform.localScale = scale;
+                link.SendTo(sendOverridePeer, data, transient);
+                return;
             }
-            root.name = asset.name;
-            root.AddComponent<DeregisterBehaviour>();
-            root.AddComponent<TexturePackApplier>();
-            root.AddComponent<AudioSourceTimeScaleBehaviour>();
-            root.AddComponent<SerialiseInstructions>().OriginalSpawnableAsset = asset;
-            CatalogBehaviour.SpawnedGameObjects.Add(root);
-            return root;
+            if (Host && !IsLobbyOp(type))
+            {
+                var readyPeers = link.Peers();
+                if (readyPeers.Length == 0)
+                    return;
+                bool allReady = true;
+                for (int i = 0; i < readyPeers.Length; i++)
+                {
+                    if (!peers.TryGetValue(readyPeers[i].Id, out var st) || !st.mapReady)
+                    {
+                        allReady = false;
+                        break;
+                    }
+                }
+                if (allReady)
+                {
+                    link.Send(data, transient);
+                    return;
+                }
+                for (int i = 0; i < readyPeers.Length; i++)
+                {
+                    int pid = readyPeers[i].Id;
+                    if (peers.TryGetValue(pid, out var st) && st.mapReady)
+                        link.SendTo(pid, data, transient);
+                }
+                return;
+            }
+            link.Send(data, transient);
         }
+        void SendTo(int peerId, byte type, Action<BinaryWriter> payload, bool transient = false)
+        {
+            if (link == null || peerId <= 0)
+                return;
+            using (var s = new MemoryStream()) using (var w = new BinaryWriter(s))
+            {
+                w.Write(type);
+                payload(w);
+                link.SendTo(peerId, s.ToArray(), transient);
+            }
+        }
+        static SpawnableAsset Lookup(string key) => LookupSpawnable(key);
+        internal static GameObject Create(SpawnableAsset asset, Vector2 p, bool flip) =>
+            CreateSpawnable(asset, p, flip);
         Item Track(int id, GameObject root)
         {
             var bodies = root.GetComponentsInChildren<Rigidbody2D>(true);
@@ -896,13 +1223,14 @@ namespace PlayLink
             int n = r.ReadInt32();
             if (n == 0)
                 clearingAll = false;
-            if (n != items.Count)
+            if (n != items.Count + skippedItemIds.Count)
             {
                 timeline.Remove(frame);
                 if (++consecutiveStateErrors >= 15)
                     throw new IOException("World changed");
                 Logger.LogWarning("PlayLink skipped transient snapshot count mismatch (host=" + n +
-                                  ", local=" + items.Count + ", " + consecutiveStateErrors + "/15)");
+                                  ", local=" + items.Count + ", skipped=" + skippedItemIds.Count + ", " +
+                                  consecutiveStateErrors + "/15)");
                 return;
             }
             for (int j = 0; j < n; j++)
@@ -923,6 +1251,13 @@ namespace PlayLink
                         overridePose = r.ReadSByte();
                     if ((pFlags & 8) != 0)
                         walkDir = Number(r, 100f);
+                }
+                if (skippedItemIds.Contains(id))
+                {
+                    for (int i = 0; i < sentBodies; i++)
+                        if (r.ReadBoolean())
+                            SkipBody(r);
+                    continue;
                 }
                 if (!items.TryGetValue(id, out var x))
                 {
@@ -1098,6 +1433,21 @@ namespace PlayLink
                     Notify(msg);
                     return;
                 }
+                if (op == PermsSync && Guest)
+                {
+                    ReadPerms(r);
+                    return;
+                }
+                if (op == ModList)
+                {
+                    ReadModList(activePeerId, r);
+                    return;
+                }
+                if (op == PointerOp)
+                {
+                    ReadPointerRelay(activePeerId, r);
+                    return;
+                }
                 if (op == MapSync && Guest)
                 {
                     HandleMapSync(r.ReadInt32(), r.ReadString(), r.ReadString());
@@ -1105,19 +1455,20 @@ namespace PlayLink
                 }
                 if (op == MapReady && Host)
                 {
-                    HandleMapReady(r.ReadInt32(), r.ReadString());
+                    HandleMapReady(activePeerId, r.ReadInt32(), r.ReadString());
                     return;
                 }
-                if (!started || !InMap || (Host && !peerMapReady))
+                if (!started || !InMap || (Host && (!peerMapReady ||
+                    (activePeerId > 0 && (!peers.TryGetValue(activePeerId, out var senderPeer) || !senderPeer.mapReady)))))
                     return;
                 if (Host && op == DragSet)
                 {
-                    ReadGroup(r);
+                    ReadGroup(activePeerId, r);
                     return;
                 }
                 if (Host && op == WeatherEdit)
                 {
-                    SetEnvironment(r);
+                    SetEnvironment(activePeerId, r);
                     return;
                 }
                 if (Host && (op == Arrange || op == Resize))
@@ -1127,12 +1478,12 @@ namespace PlayLink
                 }
                 if (op == Edit && Host)
                 {
-                    ApplyEdit(r);
+                    ApplyEdit(activePeerId, r);
                     return;
                 }
                 if (op == Drive && Host)
                 {
-                    ApplyDrive(r);
+                    ApplyDrive(activePeerId, r);
                     return;
                 }
                 if (op == Cleared && Guest)
@@ -1142,7 +1493,7 @@ namespace PlayLink
                 }
                 if (op == Move)
                 {
-                    ReadPointer(r);
+                    ReadPointer(activePeerId, r);
                     return;
                 }
                 if (Guest)
@@ -1180,6 +1531,7 @@ namespace PlayLink
                     int id = r.ReadInt32();
                     if (op == Remove)
                     {
+                        skippedItemIds.Remove(id);
                         if (intent == id)
                             intent = -1;
                         if (!items.TryGetValue(id, out var removed))
@@ -1194,11 +1546,17 @@ namespace PlayLink
                     if (op != Spawn || items.ContainsKey(id) || items.Count >= 256)
                         throw new IOException();
                     clearingAll = false;
-                    var a = Lookup(r.ReadString());
+                    string spawnKey = r.ReadString();
+                    var a = Lookup(spawnKey);
                     var pos = Point(r);
                     float sx = Number(r), sy = Number(r), angle = Number(r);
                     if (!a)
-                        throw new IOException("Catalog mismatch");
+                    {
+                        skippedItemIds.Add(id);
+                        WarnMissingAsset(spawnKey);
+                        return;
+                    }
+                    skippedItemIds.Remove(id);
                     var replica = Create(a, pos, false);
                     replica.transform.localScale = new Vector3(sx, sy, replica.transform.localScale.z);
                     replica.transform.rotation = Quaternion.Euler(0, 0, angle);
@@ -1221,24 +1579,42 @@ namespace PlayLink
                 }
                 if (op == Connect || op == Paste || op == Cut)
                 {
+                    if (op == Paste)
+                    {
+                        PasteSelected(activePeerId, r);
+                        return;
+                    }
+                    if (!HasPerm(HostPerms.AllowWires))
+                    {
+                        DenyGuest(activePeerId, "Wires");
+                        return;
+                    }
                     if (op == Connect)
                         BuildWire(r);
-                    else if (op == Paste)
-                        PasteSelected(r);
                     else
                         CutWire(r.ReadInt32());
                     return;
                 }
                 if (op == Spawn)
                 {
+                    if (!HasPerm(HostPerms.AllowSpawn))
+                    {
+                        DenyGuest(activePeerId, "Spawn");
+                        return;
+                    }
                     if (items.Count >= 256)
                     {
-                        Tell("Object limit reached");
+                        TellPeer(activePeerId, "Object limit reached");
                         return;
                     }
                     var asset = Lookup(r.ReadString());
                     var pos = Point(r);
                     bool flip = r.ReadBoolean();
+                    if (asset && IsExplosiveAsset(asset) && !HasPerm(HostPerms.AllowExplosives))
+                    {
+                        DenyGuest(activePeerId, "Explosives");
+                        return;
+                    }
                     if (asset)
                         UndoControllerBehaviour.RegisterAction(
                             new ObjectCreationAction(Create(asset, pos, flip)));
@@ -1281,6 +1657,11 @@ namespace PlayLink
                 }
                 else if (op == Remove)
                 {
+                    if (!HasPerm(HostPerms.AllowDelete))
+                    {
+                        DenyGuest(activePeerId, "Delete");
+                        return;
+                    }
                     var p = target.parts[index];
                     if (p && !p.Deletable)
                         return;
@@ -1419,6 +1800,14 @@ namespace PlayLink
                 End(link.Status);
                 return;
             }
+            if (Host)
+            {
+                while (link.DequeuePeerJoined(out int joinedId))
+                    HandlePeerJoined(joinedId);
+                while (link.DequeuePeerLeft(out int leftId))
+                    HandlePeerLeft(leftId);
+                SyncHostMap(false);
+            }
             if (!link.Ready)
                 return;
             try
@@ -1428,7 +1817,7 @@ namespace PlayLink
                     lobbyLinked = true;
                     friends = null;
                     keepAliveDue = Time.realtimeSinceStartup + 2f;
-                    if (!InMap)
+                    if (Host && !InMap)
                         show = true;
                     if (Host)
                         SyncHostMap(true);
@@ -1438,9 +1827,7 @@ namespace PlayLink
                     keepAliveDue = Time.realtimeSinceStartup + 2f;
                     Send(KeepAlive, _ => { });
                 }
-                if (Host)
-                    SyncHostMap(false);
-                else if (loadingMapId != null)
+                if (Guest && loadingMapId != null)
                 {
                     if (InMap && Global.main != loadingPrevGlobal &&
                         MapLoaderBehaviour.CurrentMap.UniqueIdentity == loadingMapId)
@@ -1469,14 +1856,14 @@ namespace PlayLink
                         loadingReadyFrames = 0;
                     }
                 }
-                else if (started)
+                else if (Guest && started)
                 {
                     if (!InMap || Global.main != activeGlobal ||
                         MapLoaderBehaviour.CurrentMap.UniqueIdentity != activeMapId)
                     {
                         ResetMapSession();
                         activeGlobal = null;
-                        show = true;
+                        Notify("Returned to Main Menu — waiting for host");
                         Send(MapReady, w =>
                         {
                             w.Write(0);
@@ -1484,7 +1871,7 @@ namespace PlayLink
                         });
                     }
                 }
-                for (int i = 0; i < 256 && link.Receive(out var frame); i++)
+                for (int i = 0; i < 256 && link.Receive(out int fromPeer, out var frame); i++)
                 {
                     if (frame == null || frame.Length == 0)
                         continue;
@@ -1493,7 +1880,7 @@ namespace PlayLink
                     {
                         try
                         {
-                            Incoming(frame);
+                            Incoming(fromPeer, frame);
                         }
                         catch (Exception e)
                         {
@@ -1507,7 +1894,7 @@ namespace PlayLink
                     {
                         try
                         {
-                            Incoming(frame);
+                            Incoming(fromPeer, frame);
                         }
                         catch (Exception e)
                         {
@@ -1515,7 +1902,10 @@ namespace PlayLink
                         }
                     }
                 }
-                if (!started || !InMap || (Host && !peerMapReady))
+                TickPointer();
+                AnimatePointer();
+                if (!started || !InMap || (Host && (!peerMapReady ||
+                    (activePeerId > 0 && (!peers.TryGetValue(activePeerId, out var senderPeer) || !senderPeer.mapReady)))))
                     return;
                 if (Host)
                 {
@@ -1534,10 +1924,8 @@ namespace PlayLink
                     TickGuestDrive();
                 }
                 WeatherEffects();
-                TickPointer();
                 TickAudio();
                 TickWallBlood();
-                AnimatePointer();
             }
             catch (Exception e)
             {
@@ -1599,7 +1987,6 @@ namespace PlayLink
             offerPrompt = true;
         }
         Steamworks.Friend[] friends;
-        Vector2 scroll;
         bool lan;
         void Invited(Steamworks.Data.Lobby lobby, Steamworks.SteamId sender)
         {

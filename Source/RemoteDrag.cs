@@ -1,215 +1,404 @@
+using System.Collections.Generic;
+using System.IO;
 using UnityEngine;
 
 namespace PlayLink
 {
     public sealed partial class Session
     {
-        GameObject draggerObj;
-        Rigidbody2D draggerBody, dragBody, pauseDragBody;
-        HingeJoint2D dragJoint;
-        uint dragGesture;
-        bool pauseDragNotified, pauseSnapInit;
-        float pauseTargetAngle;
+        sealed class DragSlot
+        {
+            public readonly int peerId;
+            public GameObject draggerObj;
+            public Rigidbody2D draggerBody, dragBody, pauseDragBody;
+            public HingeJoint2D dragJoint;
+            public uint dragGesture, activeGesture;
+            public bool pauseDragNotified, pauseSnapInit, waitingForGroup, remoteControlRot;
+            public float pauseTargetAngle, lastDrag, anchorAngle, turnSpeed;
+            public int held = -1, part;
+            public byte buttons;
+            public Vector2 cursor, offset;
 
-        bool CanDrag(out Rigidbody2D b)
+            public DragSlot(int peerId)
+            {
+                this.peerId = peerId;
+            }
+        }
+
+        readonly Dictionary<int, DragSlot> dragSlots = new Dictionary<int, DragSlot>();
+        readonly List<int> dragSlotKeys = new List<int>();
+
+        DragSlot GetOrCreateDragSlot(int peerId)
+        {
+            if (peerId <= 0)
+                peerId = 1;
+            if (!dragSlots.TryGetValue(peerId, out var slot))
+            {
+                slot = new DragSlot(peerId);
+                dragSlots[peerId] = slot;
+            }
+            return slot;
+        }
+
+        void RefreshDragSlotKeys()
+        {
+            dragSlotKeys.Clear();
+            foreach (var k in dragSlots.Keys)
+                dragSlotKeys.Add(k);
+            dragSlotKeys.Sort();
+        }
+
+        internal bool IsAnyPeerDragging
+        {
+            get
+            {
+                foreach (var slot in dragSlots.Values)
+                    if (slot.held >= 0)
+                        return true;
+                return false;
+            }
+        }
+
+        // Keep legacy single-peer fields synced with the lowest-peerId active drag
+        // so Session.cs, GuestTools.cs, and NetworkLab (RemoteHold / RemotePosition) work unchanged.
+        void SyncLegacyDragFields()
+        {
+            DragSlot primary = null;
+            int bestId = int.MaxValue;
+            foreach (var slot in dragSlots.Values)
+            {
+                if (slot.held >= 0 && slot.peerId < bestId)
+                {
+                    bestId = slot.peerId;
+                    primary = slot;
+                }
+            }
+            if (primary != null)
+            {
+                held = primary.held;
+                part = primary.part;
+                cursor = primary.cursor;
+                offset = primary.offset;
+                lastDrag = primary.lastDrag;
+                activeGesture = primary.activeGesture;
+                waitingForGroup = primary.waitingForGroup;
+                anchorAngle = primary.anchorAngle;
+                turnSpeed = primary.turnSpeed;
+                remoteControlRot = primary.remoteControlRot;
+            }
+            else
+            {
+                held = -1;
+                part = 0;
+                remoteControlRot = false;
+                turnSpeed = 0f;
+            }
+        }
+
+        bool IsOtherSlotHolding(int excludePeerId, Rigidbody2D b)
+        {
+            if (!b)
+                return false;
+            foreach (var slot in dragSlots.Values)
+            {
+                if (slot.peerId == excludePeerId)
+                    continue;
+                if (slot.dragBody == b || slot.pauseDragBody == b)
+                    return true;
+            }
+            return false;
+        }
+
+        bool CanDrag(DragSlot slot, out Rigidbody2D b)
         {
             b = null;
-            if (!Host || !started || held < 0 || Time.unscaledTime - lastDrag > .45f ||
-                !Body(held, part, out b) || !b || !b.gameObject.activeInHierarchy ||
+            if (!Host || !started || slot == null || slot.held < 0 ||
+                Time.unscaledTime - slot.lastDrag > .45f ||
+                !Body(slot.held, slot.part, out b) || !b || !b.gameObject.activeInHierarchy ||
                 b.GetComponentInChildren<Undraggable>())
                 return false;
             if (b.TryGetComponent<PhysicalBehaviour>(out var phys) && phys.isDisintegrated)
                 return false;
             return true;
         }
-        void ReleasePhysicsDragger()
+
+        void ReleasePhysicsDragger(DragSlot slot)
         {
-            if (dragJoint)
-            {
-                dragJoint.enabled = false;
-                dragJoint.connectedBody = null;
-                Destroy(dragJoint);
-                dragJoint = null;
-            }
-            if (draggerBody)
-            {
-                draggerBody.simulated = false;
-                draggerBody = null;
-            }
-            if (draggerObj)
-            {
-                Destroy(draggerObj);
-                draggerObj = null;
-            }
-            if (dragBody)
-            {
-                dragBody.BroadcastMessage("OnPlayerDragEnd", SendMessageOptions.DontRequireReceiver);
-                dragBody = null;
-            }
-            dragGesture = 0;
-        }
-        void ReleasePauseDrag()
-        {
-            if (!pauseDragNotified)
+            if (slot == null)
                 return;
-            if (pauseDragBody)
-                pauseDragBody.BroadcastMessage("OnPlayerDragEnd", SendMessageOptions.DontRequireReceiver);
-            pauseDragNotified = false;
-            pauseDragBody = null;
-            pauseSnapInit = false;
+            if (slot.dragJoint)
+            {
+                slot.dragJoint.enabled = false;
+                slot.dragJoint.connectedBody = null;
+                Destroy(slot.dragJoint);
+                slot.dragJoint = null;
+            }
+            if (slot.draggerBody)
+            {
+                slot.draggerBody.simulated = false;
+                slot.draggerBody = null;
+            }
+            if (slot.draggerObj)
+            {
+                Destroy(slot.draggerObj);
+                slot.draggerObj = null;
+            }
+            if (slot.dragBody)
+            {
+                var prev = slot.dragBody;
+                slot.dragBody = null;
+                if (!IsOtherSlotHolding(slot.peerId, prev))
+                    prev.BroadcastMessage("OnPlayerDragEnd", SendMessageOptions.DontRequireReceiver);
+            }
+            slot.dragGesture = 0;
         }
+
+        void ReleasePauseDrag(DragSlot slot)
+        {
+            if (slot == null || !slot.pauseDragNotified)
+                return;
+            var prev = slot.pauseDragBody;
+            slot.pauseDragNotified = false;
+            slot.pauseDragBody = null;
+            slot.pauseSnapInit = false;
+            if (prev && !IsOtherSlotHolding(slot.peerId, prev))
+                prev.BroadcastMessage("OnPlayerDragEnd", SendMessageOptions.DontRequireReceiver);
+        }
+
+        internal Vector2 GetPeerCursor(int peerId)
+        {
+            if (peerCursors.TryGetValue(peerId, out var pc) && pc.hasData && !pc.inMenu)
+                return pc.pos;
+            if (dragSlots.TryGetValue(peerId, out var slot))
+                return slot.cursor;
+            return cursor;
+        }
+
+        internal uint GetPeerActiveGesture(int peerId)
+        {
+            return dragSlots.TryGetValue(peerId, out var slot) ? slot.activeGesture : activeGesture;
+        }
+
+        internal void ReleasePeerDrag(int peerId)
+        {
+            if (dragSlots.TryGetValue(peerId, out var slot))
+            {
+                slot.held = -1;
+                slot.remoteControlRot = false;
+                slot.turnSpeed = 0f;
+                ReleasePhysicsDragger(slot);
+                ReleasePauseDrag(slot);
+                dragSlots.Remove(peerId);
+            }
+            SyncLegacyDragFields();
+        }
+
         internal void ReleaseDragger()
         {
-            ReleasePhysicsDragger();
-            ReleasePauseDrag();
+            RefreshDragSlotKeys();
+            for (int i = 0; i < dragSlotKeys.Count; i++)
+            {
+                if (dragSlots.TryGetValue(dragSlotKeys[i], out var slot))
+                {
+                    ReleasePhysicsDragger(slot);
+                    ReleasePauseDrag(slot);
+                }
+            }
+            dragSlots.Clear();
+            SyncLegacyDragFields();
         }
-        void AttachDragger(Rigidbody2D b)
+
+        void AttachDragger(DragSlot slot, Rigidbody2D b)
         {
-            ReleaseDragger();
-            Vector2 worldAnchor = b.transform.TransformPoint(offset);
-            draggerObj = new GameObject("PlayLinkRemoteDragger");
-            draggerObj.transform.position = new Vector3(worldAnchor.x, worldAnchor.y, 0f);
-            draggerObj.transform.rotation = Quaternion.identity;
-            draggerBody = draggerObj.AddComponent<Rigidbody2D>();
-            draggerBody.bodyType = RigidbodyType2D.Dynamic;
-            draggerBody.gravityScale = 0f;
-            draggerBody.drag = 150f;
-            draggerBody.angularDrag = 150f;
-            draggerBody.freezeRotation = true;
-            draggerBody.mass = Mathf.Max(0.01f, b.mass * 10f);
-            draggerBody.position = worldAnchor;
-            draggerBody.velocity = Vector2.zero;
-            draggerBody.angularVelocity = 0f;
-            dragJoint = draggerObj.AddComponent<HingeJoint2D>();
-            dragJoint.autoConfigureConnectedAnchor = false;
-            dragJoint.anchor = Vector2.zero;
-            dragJoint.connectedAnchor = offset;
-            dragJoint.connectedBody = b;
-            dragJoint.useMotor = false;
+            bool alreadyHolding = IsOtherSlotHolding(slot.peerId, b);
+            ReleasePhysicsDragger(slot);
+            ReleasePauseDrag(slot);
+
+            Vector2 worldAnchor = b.transform.TransformPoint(slot.offset);
+            slot.draggerObj = new GameObject("PlayLinkRemoteDragger_" + slot.peerId);
+            slot.draggerObj.transform.position = new Vector3(worldAnchor.x, worldAnchor.y, 0f);
+            slot.draggerObj.transform.rotation = Quaternion.identity;
+
+            var rb = slot.draggerObj.AddComponent<Rigidbody2D>();
+            rb.bodyType = RigidbodyType2D.Dynamic;
+            rb.gravityScale = 0f;
+            rb.drag = 150f;
+            rb.angularDrag = 150f;
+            rb.freezeRotation = true;
+            rb.interpolation = RigidbodyInterpolation2D.None;
+            rb.mass = Mathf.Max(0.01f, b.mass * 10f);
+            rb.position = worldAnchor;
+            rb.velocity = Vector2.zero;
+            rb.angularVelocity = 0f;
+            slot.draggerBody = rb;
+
+            var joint = slot.draggerObj.AddComponent<HingeJoint2D>();
+            joint.useMotor = false;
+            joint.autoConfigureConnectedAnchor = false;
+            joint.anchor = Vector2.zero;
+            joint.connectedAnchor = slot.offset;
+            joint.connectedBody = b;
+            slot.dragJoint = joint;
+
             b.WakeUp();
-            dragBody = b;
-            dragGesture = activeGesture;
-            b.BroadcastMessage("OnPlayerDragStart", SendMessageOptions.DontRequireReceiver);
+            slot.dragBody = b;
+            slot.dragGesture = slot.activeGesture;
+            if (!alreadyHolding)
+                b.BroadcastMessage("OnPlayerDragStart", SendMessageOptions.DontRequireReceiver);
         }
-        void ApplyDraggerForce(Rigidbody2D b)
+
+        // Matches PPG DragTool.MoveToMouse() time-integrated pull strength 1:1 in FixedUpdate
+        // (sum(Time.deltaTime) == Time.fixedDeltaTime, including in Slow Motion since Unity scales
+        // FixedUpdate step count by Time.timeScale), while avoiding Update()-stacking force spikes
+        // and interpolation phase lag.
+        void ApplyDraggerForce(DragSlot slot, Rigidbody2D b)
         {
-            if (!draggerBody || !dragJoint)
+            if (!slot.draggerBody || !slot.dragJoint)
                 return;
-            draggerBody.mass = Mathf.Max(0.01f, b.mass * 10f);
+            slot.draggerBody.mass = Mathf.Max(0.01f, b.mass * 10f);
             b.WakeUp();
-            Vector2 delta = Vector2.ClampMagnitude(cursor - draggerBody.position, 80f);
-            // Match PPG DragTool.MoveToMouse (Time.deltaTime * 60f * 1950f * mass * delta) at any fixedDeltaTime.
-            float stepScale = Mathf.Clamp(Time.fixedDeltaTime * 60f, 0.5f, 1.5f);
-            draggerBody.AddForce(1950f * stepScale * draggerBody.mass * delta);
+            Vector2 delta = Vector2.ClampMagnitude(slot.cursor - slot.draggerBody.position, 80f);
+            float stepScale = Time.fixedDeltaTime * 60f;
+            Vector2 force = 1950f * stepScale * slot.draggerBody.mass * delta;
+            if (!float.IsNaN(force.x) && !float.IsInfinity(force.x) &&
+                !float.IsNaN(force.y) && !float.IsInfinity(force.y))
+                slot.draggerBody.AddForce(force);
             if (delta.sqrMagnitude < 1f)
-                draggerBody.velocity *= 0.9f;
+                slot.draggerBody.velocity *= 0.9f;
         }
-        // Matches PPG DragTool unpaused physics so dragging, A/D rotation and gun recoil behave natively.
+
         internal void UpdateDragger()
         {
             if (!Host || !started || !Global.main || Global.main.Paused)
             {
-                ReleasePhysicsDragger();
+                RefreshDragSlotKeys();
+                for (int i = 0; i < dragSlotKeys.Count; i++)
+                    if (dragSlots.TryGetValue(dragSlotKeys[i], out var s))
+                        ReleasePhysicsDragger(s);
                 return;
             }
-            ReleasePauseDrag();
-            if (!CanDrag(out var b) || b.bodyType != RigidbodyType2D.Dynamic)
+            RefreshDragSlotKeys();
+            for (int i = 0; i < dragSlotKeys.Count; i++)
             {
-                ReleasePhysicsDragger();
-                return;
+                if (!dragSlots.TryGetValue(dragSlotKeys[i], out var slot))
+                    continue;
+                ReleasePauseDrag(slot);
+                if (!CanDrag(slot, out var b) || b.bodyType != RigidbodyType2D.Dynamic)
+                {
+                    ReleasePhysicsDragger(slot);
+                    continue;
+                }
+                if (slot.dragBody != b || !slot.dragJoint || !slot.draggerBody ||
+                    slot.dragGesture != slot.activeGesture)
+                    AttachDragger(slot, b);
             }
-            if (dragBody != b || !dragJoint || !draggerBody || dragGesture != activeGesture)
-                AttachDragger(b);
         }
+
         internal void FixedDragger()
         {
             if (!Host || !started || !Global.main || Global.main.Paused)
                 return;
-            if (!CanDrag(out var b) || b.bodyType != RigidbodyType2D.Dynamic)
+            RefreshDragSlotKeys();
+            for (int i = 0; i < dragSlotKeys.Count; i++)
             {
-                ReleasePhysicsDragger();
-                return;
-            }
-            if (dragBody != b || !dragJoint || !draggerBody || dragGesture != activeGesture)
-                AttachDragger(b);
-            ApplyDraggerForce(b);
-            Vector2 delta = Vector2.ClampMagnitude(cursor - draggerBody.position, 80f);
-            if (remoteControlRot)
-            {
-                var motor = dragJoint.motor;
-                motor.maxMotorTorque = 1000f;
-                motor.motorSpeed = turnSpeed;
-                dragJoint.motor = motor;
-                dragJoint.useMotor = true;
-            }
-            else
-            {
-                if (dragJoint.useMotor)
-                    dragJoint.useMotor = false;
-                if (delta.sqrMagnitude < 0.25f && draggerBody.velocity.sqrMagnitude < 1f)
-                    b.angularVelocity *= Mathf.Exp(-8f * Time.fixedDeltaTime);
+                if (!dragSlots.TryGetValue(dragSlotKeys[i], out var slot))
+                    continue;
+                if (!CanDrag(slot, out var b) || b.bodyType != RigidbodyType2D.Dynamic)
+                {
+                    ReleasePhysicsDragger(slot);
+                    continue;
+                }
+                if (slot.dragBody != b || !slot.dragJoint || !slot.draggerBody ||
+                    slot.dragGesture != slot.activeGesture)
+                    AttachDragger(slot, b);
+                ApplyDraggerForce(slot, b);
+                Vector2 delta = Vector2.ClampMagnitude(slot.cursor - slot.draggerBody.position, 80f);
+                if (slot.remoteControlRot)
+                {
+                    var motor = slot.dragJoint.motor;
+                    motor.maxMotorTorque = 1000f;
+                    motor.motorSpeed = slot.turnSpeed;
+                    slot.dragJoint.motor = motor;
+                    slot.dragJoint.useMotor = true;
+                }
+                else
+                {
+                    if (slot.dragJoint.useMotor)
+                        slot.dragJoint.useMotor = false;
+                    if (delta.sqrMagnitude < 0.25f && slot.draggerBody.velocity.sqrMagnitude < 1f)
+                        b.angularVelocity *= Mathf.Exp(-8f * Time.fixedDeltaTime);
+                }
             }
         }
+
         void MoveHeld(bool paused)
         {
             if (!paused)
                 return;
-            ReleasePhysicsDragger();
-            if (!CanDrag(out var b) ||
-                (b.TryGetComponent<PhysicalBehaviour>(out var bp) && !bp.PauseDragOverride))
+            RefreshDragSlotKeys();
+            for (int i = 0; i < dragSlotKeys.Count; i++)
             {
-                ReleasePauseDrag();
-                return;
-            }
-            // Fast cursor samples can overtake the reliable selection list.
-            if (waitingForGroup && groupGesture != activeGesture)
-                return;
-            if (!pauseDragNotified || pauseDragBody != b)
-            {
-                ReleasePauseDrag();
-                pauseDragBody = b;
-                pauseDragNotified = true;
-                pauseTargetAngle = b.transform.eulerAngles.z;
-                pauseSnapInit = false;
-                b.BroadcastMessage("OnPlayerDragStart", SendMessageOptions.DontRequireReceiver);
-            }
-            float rotation;
-            int angleSnap = (buttons & SnapAngle) != 0 && UserPreferenceManager.Current != null
-                                ? UserPreferenceManager.Current.AngleSnap
-                                : 0;
-            if (angleSnap > 0)
-            {
-                if (!pauseSnapInit)
+                if (!dragSlots.TryGetValue(dragSlotKeys[i], out var slot))
+                    continue;
+                ReleasePhysicsDragger(slot);
+                if (!CanDrag(slot, out var b) ||
+                    (b.TryGetComponent<PhysicalBehaviour>(out var bp) && !bp.PauseDragOverride))
                 {
-                    pauseTargetAngle = b.transform.eulerAngles.z;
-                    float snapped = Utils.Snap(pauseTargetAngle, angleSnap);
-                    rotation = Mathf.DeltaAngle(pauseTargetAngle, snapped);
-                    pauseTargetAngle = snapped;
-                    pauseSnapInit = true;
+                    ReleasePauseDrag(slot);
+                    continue;
+                }
+                if (slot.waitingForGroup && !HasGroupForPeer(slot.peerId, slot.activeGesture))
+                    continue;
+                if (!slot.pauseDragNotified || slot.pauseDragBody != b)
+                {
+                    bool alreadyHolding = IsOtherSlotHolding(slot.peerId, b);
+                    ReleasePauseDrag(slot);
+                    slot.pauseDragBody = b;
+                    slot.pauseDragNotified = true;
+                    slot.pauseTargetAngle = b.transform.eulerAngles.z;
+                    slot.pauseSnapInit = false;
+                    if (!alreadyHolding)
+                        b.BroadcastMessage("OnPlayerDragStart", SendMessageOptions.DontRequireReceiver);
+                }
+                float rotation;
+                int angleSnap = (slot.buttons & SnapAngle) != 0 && UserPreferenceManager.Current != null
+                                    ? UserPreferenceManager.Current.AngleSnap
+                                    : 0;
+                if (angleSnap > 0)
+                {
+                    if (!slot.pauseSnapInit)
+                    {
+                        slot.pauseTargetAngle = b.transform.eulerAngles.z;
+                        float snapped = Utils.Snap(slot.pauseTargetAngle, angleSnap);
+                        rotation = Mathf.DeltaAngle(slot.pauseTargetAngle, snapped);
+                        slot.pauseTargetAngle = snapped;
+                        slot.pauseSnapInit = true;
+                    }
+                    else
+                    {
+                        float nextAngleTarget = slot.pauseTargetAngle + slot.turnSpeed * Time.unscaledDeltaTime;
+                        rotation = Mathf.DeltaAngle(Utils.Snap(slot.pauseTargetAngle, angleSnap),
+                                                    Utils.Snap(nextAngleTarget, angleSnap));
+                        slot.pauseTargetAngle = nextAngleTarget;
+                    }
                 }
                 else
                 {
-                    float nextAngleTarget = pauseTargetAngle + turnSpeed * Time.unscaledDeltaTime;
-                    rotation = Mathf.DeltaAngle(Utils.Snap(pauseTargetAngle, angleSnap),
-                                                Utils.Snap(nextAngleTarget, angleSnap));
-                    pauseTargetAngle = nextAngleTarget;
+                    slot.pauseSnapInit = false;
+                    rotation = slot.turnSpeed * Time.unscaledDeltaTime;
+                    slot.pauseTargetAngle = b.transform.eulerAngles.z + rotation;
                 }
+                Vector2 grabWorld = b.transform.TransformPoint(slot.offset);
+                Vector2 movedPos = (Vector2)b.transform.position + (slot.cursor - grabWorld);
+                Vector2 goal = slot.cursor + (Vector2)(Quaternion.Euler(0, 0, rotation) * (movedPos - slot.cursor));
+                activeGesture = slot.activeGesture;
+                MoveGroup(slot.peerId, b, goal, rotation);
+                float nextAngle = b.transform.eulerAngles.z + rotation;
+                b.rotation = nextAngle;
+                b.position = goal;
+                b.transform.SetPositionAndRotation(new Vector3(goal.x, goal.y, b.transform.position.z),
+                                                   Quaternion.Euler(0, 0, nextAngle));
             }
-            else
-            {
-                pauseSnapInit = false;
-                rotation = turnSpeed * Time.unscaledDeltaTime;
-                pauseTargetAngle = b.transform.eulerAngles.z + rotation;
-            }
-            Vector2 grabWorld = b.transform.TransformPoint(offset);
-            Vector2 movedPos = (Vector2)b.transform.position + (cursor - grabWorld);
-            Vector2 goal = cursor + (Vector2)(Quaternion.Euler(0, 0, rotation) * (movedPos - cursor));
-            MoveGroup(b, goal, rotation);
-            float nextAngle = b.transform.eulerAngles.z + rotation;
-            b.rotation = nextAngle;
-            b.position = goal;
-            b.transform.SetPositionAndRotation(new Vector3(goal.x, goal.y, b.transform.position.z),
-                                               Quaternion.Euler(0, 0, nextAngle));
         }
     }
 }

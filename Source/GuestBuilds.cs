@@ -67,21 +67,57 @@ namespace PlayLink
         static readonly Dictionary<string, Type> buildRefCache = new Dictionary<string, Type>();
         static readonly Dictionary<string, Type> buildEnumCache = new Dictionary<string, Type>();
         static Assembly[] buildAllowedAssemblies;
+        static HashSet<Assembly> activeModAssemblies = new HashSet<Assembly>();
+        static int activeModAssembliesFrame = -1;
+
+        static HashSet<Assembly> GetActiveModAssemblies()
+        {
+            int frame = Time.frameCount;
+            if (activeModAssembliesFrame == frame)
+                return activeModAssemblies;
+            activeModAssembliesFrame = frame;
+            activeModAssemblies.Clear();
+#pragma warning disable 0612, 0618
+            try
+            {
+                if (ModLoader.LoadedMods != null && ModLoader.ModScripts != null)
+                {
+                    for (int i = 0; i < ModLoader.LoadedMods.Count; i++)
+                    {
+                        var meta = ModLoader.LoadedMods[i];
+                        if (meta == null || !meta.Active || meta.HasErrors)
+                            continue;
+                        if (ModLoader.ModScripts.TryGetValue(meta, out var script) &&
+                            script?.LoadedAssembly != null)
+                            activeModAssemblies.Add(script.LoadedAssembly);
+                    }
+                }
+            }
+            catch
+            {
+            }
+#pragma warning restore 0612, 0618
+            return activeModAssemblies;
+        }
+
+        static bool IsActiveModAssembly(Assembly asm) =>
+            asm != null && GetActiveModAssemblies().Contains(asm);
 
         static Assembly[] AllowedTypeAssemblies()
         {
-            if (buildAllowedAssemblies != null)
-                return buildAllowedAssemblies;
-            var list = new List<Assembly> { GameAssembly };
-            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            if (buildAllowedAssemblies == null)
             {
-                if (asm == GameAssembly)
-                    continue;
-                string name = asm.GetName().Name;
-                if (name == "UnityEngine" || name.StartsWith("UnityEngine.", StringComparison.Ordinal))
-                    list.Add(asm);
+                var list = new List<Assembly> { GameAssembly };
+                foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (asm == GameAssembly)
+                        continue;
+                    string name = asm.GetName().Name;
+                    if (name == "UnityEngine" || name.StartsWith("UnityEngine.", StringComparison.Ordinal))
+                        list.Add(asm);
+                }
+                buildAllowedAssemblies = list.ToArray();
             }
-            buildAllowedAssemblies = list.ToArray();
             return buildAllowedAssemblies;
         }
 
@@ -89,23 +125,32 @@ namespace PlayLink
         {
             if (asm == null)
                 return false;
-            if (asm == GameAssembly)
+            if (asm == GameAssembly || IsActiveModAssembly(asm))
                 return true;
             string name = asm.GetName().Name;
             return name == "UnityEngine" || name.StartsWith("UnityEngine.", StringComparison.Ordinal);
         }
 
         static bool IsAllowedMonoBehaviourType(Type t) =>
-            t != null && t.Assembly == GameAssembly && typeof(MonoBehaviour).IsAssignableFrom(t) &&
-            !t.IsAbstract && !t.ContainsGenericParameters;
+            t != null && (t.Assembly == GameAssembly || IsActiveModAssembly(t.Assembly)) &&
+            typeof(MonoBehaviour).IsAssignableFrom(t) && !t.IsAbstract && !t.ContainsGenericParameters;
 
         static Type ResolveMonoBehaviourType(string name)
         {
             if (string.IsNullOrEmpty(name) || name.Length > MaxBuildNameLength)
                 throw new InvalidDataException("Invalid component type name");
-            if (buildMonoCache.TryGetValue(name, out var cached))
+            if (buildMonoCache.TryGetValue(name, out var cached) && IsAllowedMonoBehaviourType(cached))
                 return cached;
             var t = GameAssembly.GetType(name, false);
+            if (t == null)
+            {
+                foreach (var asm in GetActiveModAssemblies())
+                {
+                    t = asm.GetType(name, false);
+                    if (t != null)
+                        break;
+                }
+            }
             if (!IsAllowedMonoBehaviourType(t))
                 throw new InvalidDataException("Disallowed component type: " + name);
             buildMonoCache[name] = t;
@@ -122,9 +167,18 @@ namespace PlayLink
                 return null;
             if (name.Length > MaxBuildNameLength)
                 throw new InvalidDataException("Invalid reference component type name");
-            if (buildRefCache.TryGetValue(name, out var cached))
+            if (buildRefCache.TryGetValue(name, out var cached) && IsAllowedRefComponentType(cached))
                 return cached;
             foreach (var asm in AllowedTypeAssemblies())
+            {
+                var t = asm.GetType(name, false);
+                if (IsAllowedRefComponentType(t))
+                {
+                    buildRefCache[name] = t;
+                    return t;
+                }
+            }
+            foreach (var asm in GetActiveModAssemblies())
             {
                 var t = asm.GetType(name, false);
                 if (IsAllowedRefComponentType(t))
@@ -143,9 +197,18 @@ namespace PlayLink
         {
             if (string.IsNullOrEmpty(name) || name.Length > MaxBuildNameLength)
                 throw new InvalidDataException("Invalid enum type name");
-            if (buildEnumCache.TryGetValue(name, out var cached))
+            if (buildEnumCache.TryGetValue(name, out var cached) && IsAllowedEnumType(cached))
                 return cached;
             foreach (var asm in AllowedTypeAssemblies())
+            {
+                var t = asm.GetType(name, false);
+                if (IsAllowedEnumType(t))
+                {
+                    buildEnumCache[name] = t;
+                    return t;
+                }
+            }
+            foreach (var asm in GetActiveModAssemblies())
             {
                 var t = asm.GetType(name, false);
                 if (IsAllowedEnumType(t))
@@ -959,7 +1022,7 @@ namespace PlayLink
             }
             using (var outMs = new MemoryStream())
             {
-                using (var deflate = new DeflateStream(outMs, CompressionLevel.Optimal, true))
+                using (var deflate = new DeflateStream(outMs, System.IO.Compression.CompressionLevel.Optimal, true))
                 using (var header = new BinaryWriter(deflate, Encoding.UTF8, true))
                 {
                     header.Write(BuildFormatVersion);
@@ -1081,6 +1144,11 @@ namespace PlayLink
                 return true;
             if (!Main.started)
                 return false;
+            if (!Main.HasPerm(HostPerms.AllowContraptions))
+            {
+                Notify("Host disabled Contraptions");
+                return false;
+            }
             try
             {
                 using (var stream = new MemoryStream()) using (var w = new BinaryWriter(stream))
@@ -1101,6 +1169,16 @@ namespace PlayLink
             return false;
         }
 
+        static bool CanPasteBuildAsset(string assetName, out SpawnableAsset asset)
+        {
+            asset = null;
+            if (string.IsNullOrEmpty(assetName))
+                return false;
+            asset = LookupSpawnable(assetName);
+            // ObjectState.CreateNew instantiates spawnableAsset.Prefab directly.
+            return asset != null && asset.Prefab != null;
+        }
+
         static Contraption MatchingBuild(string hash, string name)
         {
             if (hash.Length != 44 || name.Length > 180)
@@ -1118,8 +1196,44 @@ namespace PlayLink
             return null;
         }
 
-        void PasteSelected(BinaryReader r)
+        void TellPeer(int peerId, string text)
         {
+            if (!Host || link == null || peerId <= 0)
+            {
+                Tell(text);
+                return;
+            }
+            if (string.IsNullOrEmpty(text))
+                return;
+            if (text.Length > 120)
+                text = text.Substring(0, 120);
+            try
+            {
+                using (var ms = new MemoryStream()) using (var w = new BinaryWriter(ms))
+                {
+                    w.Write(Notice);
+                    w.Write(text);
+                    link.SendTo(peerId, ms.ToArray(), false);
+                }
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink TellPeer failed: " + e.Message);
+            }
+        }
+
+        internal void PasteSelected(BinaryReader r)
+        {
+            PasteSelected(-1, r);
+        }
+
+        internal void PasteSelected(int peerId, BinaryReader r)
+        {
+            if (Host && !HasPerm(HostPerms.AllowContraptions))
+            {
+                DenyGuest(peerId, "Contraptions");
+                return;
+            }
             try
             {
                 string hash = ReadBuildString(r, 64), name = ReadBuildString(r, 180);
@@ -1137,7 +1251,7 @@ namespace PlayLink
                     throw new InvalidDataException("Truncated build payload");
                 if (roots + items.Count > MaxBuildRoots)
                 {
-                    Tell("Build exceeds world limits");
+                    TellPeer(peerId, "Build exceeds world limits");
                     return;
                 }
                 Contraption local = null;
@@ -1149,13 +1263,33 @@ namespace PlayLink
                 {
                     Logger.LogWarning(e.Message);
                 }
-                if (local?.ObjectStates != null && local.ObjectStates.Length == roots &&
-                    local.ObjectStates.All(o => o != null && Lookup(o.SpawnableAssetName)))
+                if (local?.ObjectStates != null && local.ObjectStates.Length == roots)
                 {
-                    Remember(ObjectStateConverter.Convert(local.ObjectStates, origin, flip));
-                    refresh = 0;
-                    Tell("Placed matching local build");
-                    return;
+                    bool allValid = true;
+                    bool hasExplosive = false;
+                    for (int i = 0; i < local.ObjectStates.Length; i++)
+                    {
+                        var st = local.ObjectStates[i];
+                        if (st == null || !CanPasteBuildAsset(st.SpawnableAssetName, out var localAsset))
+                        {
+                            allValid = false;
+                            break;
+                        }
+                        if (!HasPerm(HostPerms.AllowExplosives) && IsExplosiveAsset(localAsset))
+                            hasExplosive = true;
+                    }
+                    if (allValid)
+                    {
+                        if (hasExplosive)
+                        {
+                            DenyGuest(peerId, "Explosives");
+                            return;
+                        }
+                        Remember(ObjectStateConverter.Convert(local.ObjectStates, origin, flip));
+                        refresh = 0;
+                        TellPeer(peerId, "Placed matching local build");
+                        return;
+                    }
                 }
                 byte[] raw = DecompressBuild(compressed);
                 ObjectState[] states;
@@ -1173,27 +1307,35 @@ namespace PlayLink
                     linkCount + deviceLinks.Count > 256 || pinCount > 256 || pinCount + pins.Count > 256 ||
                     beltCount > 128 || beltCount + belts.Count > 128)
                 {
-                    Tell("Build exceeds world limits");
+                    TellPeer(peerId, "Build exceeds world limits");
                     return;
                 }
                 foreach (var state in states)
                 {
-                    if (string.IsNullOrEmpty(state.SpawnableAssetName) || !Lookup(state.SpawnableAssetName))
+                    if (!CanPasteBuildAsset(state.SpawnableAssetName, out var asset))
                     {
-                        Tell("Build contains an unavailable catalog item");
+                        TellPeer(peerId,
+                                 asset != null ? "Build item requires a prefab override"
+                                               : "Build contains an unavailable or missing mod item");
+                        return;
+                    }
+                    if (!HasPerm(HostPerms.AllowExplosives) && IsExplosiveAsset(asset))
+                    {
+                        DenyGuest(peerId, "Explosives");
                         return;
                     }
                 }
                 Remember(ObjectStateConverter.Convert(states, origin, flip));
                 refresh = 0;
-                Tell("Placed " + roots + " parts" +
-                     (skippedComponents > 0 ? " (skipped " + skippedComponents + " unsupported components)"
-                                            : ""));
+                TellPeer(peerId, "Placed " + roots + " parts" +
+                                     (skippedComponents > 0
+                                          ? " (skipped " + skippedComponents + " unsupported components)"
+                                          : ""));
             }
             catch (Exception e)
             {
                 Logger.LogWarning(e);
-                Tell("Unable to place this build");
+                TellPeer(peerId, "Unable to place this build");
             }
         }
     }

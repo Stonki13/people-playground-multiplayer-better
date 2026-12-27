@@ -1,27 +1,33 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
 sealed class Window : Form
 {
-    static readonly Color Ink = Color.FromArgb(15, 20, 30),
-                          Card = Color.FromArgb(28, 36, 49),
-                          CardSoft = Color.FromArgb(22, 29, 40),
-                          Border = Color.FromArgb(46, 59, 79),
-                          Mint = Color.FromArgb(85, 240, 194),
-                          MintDark = Color.FromArgb(22, 54, 50),
-                          Warm = Color.FromArgb(255, 185, 104),
-                          WarmDark = Color.FromArgb(58, 42, 24),
-                          Gray = Color.FromArgb(175, 189, 208),
-                          Muted = Color.FromArgb(124, 140, 162);
+    static readonly Color Bg = Color.FromArgb(17, 17, 17),             // #111111
+                          Panel = Color.FromArgb(25, 25, 25),          // #191919
+                          Btn = Color.FromArgb(34, 34, 34),            // #222222
+                          BtnPrimary = Color.FromArgb(42, 42, 42),     // #2A2A2A
+                          BtnHover = Color.FromArgb(45, 45, 45),       // #2D2D2D
+                          BtnDown = Color.FromArgb(29, 29, 29),        // #1D1D1D
+                          Border = Color.FromArgb(58, 58, 58),         // #3A3A3A
+                          BorderStrong = Color.FromArgb(90, 90, 90),   // #5A5A5A
+                          TextMain = Color.FromArgb(232, 232, 232),    // #E8E8E8
+                          TextMuted = Color.FromArgb(136, 136, 136),   // #888888
+                          TextDisabled = Color.FromArgb(96, 96, 96),   // #606060
+                          DotOk = Color.FromArgb(74, 222, 128),        // #4ADE80
+                          Danger = Color.FromArgb(224, 82, 82);        // #E05252
 
-    readonly Label current, latest, message, location, pill;
+    readonly Label current, latest, message, location, statusText;
+    readonly Panel statusDot, headerBar;
     readonly Button main, refresh, rollback, remove, browse;
     readonly Timer timer = new Timer { Interval = 1400 };
-    readonly ToolTip tips = new ToolTip { InitialDelay = 250, ReshowDelay = 120, AutoPopDelay = 8000 };
+    readonly ToolTip tips = new ToolTip { InitialDelay = 300, ReshowDelay = 120, AutoPopDelay = 6000 };
+    Color dotColor = TextMuted;
     string game;
     bool working, queued, queueRequested, unknown;
     Version installed;
@@ -41,20 +47,23 @@ sealed class Window : Form
         }
     }
 
-    static Panel CardPanel(Control parent, int x, int y, int w, int h, Color fill)
+    static Panel Box(Control parent, int x, int y, int w, int h, Color fill, bool border = true)
     {
         var box = new Panel { BackColor = fill };
         box.SetBounds(x, y, w, h);
-        box.Paint += delegate(object s, PaintEventArgs e) {
-            using (var pen = new Pen(Border))
-                e.Graphics.DrawRectangle(pen, 0, 0, box.Width - 1, box.Height - 1);
-        };
+        if (border)
+        {
+            box.Paint += delegate(object s, PaintEventArgs e) {
+                using (var pen = new Pen(Border))
+                    e.Graphics.DrawRectangle(pen, 0, 0, box.Width - 1, box.Height - 1);
+            };
+        }
         parent.Controls.Add(box);
         return box;
     }
 
     static Label MakeLabel(Control parent, string text, int x, int y, int w, int h, float size,
-                           Color color, Color back, bool bold = false,
+                           Color color, Color back, string font = "Segoe UI", FontStyle style = FontStyle.Regular,
                            ContentAlignment align = ContentAlignment.MiddleLeft)
     {
         var label = new Label { Text = text,
@@ -63,48 +72,48 @@ sealed class Window : Form
                                 UseMnemonic = false,
                                 AutoEllipsis = true,
                                 TextAlign = align,
-                                Font = new Font(bold ? "Segoe UI Semibold" : "Segoe UI", size) };
+                                Font = new Font(font, size, style) };
         label.SetBounds(x, y, w, h);
         parent.Controls.Add(label);
         return label;
     }
 
-    Button ActionButton(Control parent, string text, int x, int y, int w, int h, EventHandler click,
-                        float fontSize = 9.5f)
+    static Button FlatBtn(Control parent, string text, int x, int y, int w, int h, EventHandler click,
+                          bool primary = false, bool destructive = false)
     {
+        Color normalBg = primary ? BtnPrimary : Btn;
+        Color normalFg = destructive ? Danger : TextMain;
+        Color normalBorder = primary ? BorderStrong : Border;
         var b = new Button { Text = text,
                              Cursor = Cursors.Hand,
                              FlatStyle = FlatStyle.Flat,
-                             ForeColor = Color.White,
-                             BackColor = Card,
-                             Font = new Font("Segoe UI Semibold", fontSize),
+                             ForeColor = normalFg,
+                             BackColor = normalBg,
+                             Font = new Font("Segoe UI Semibold", primary ? 9.5f : 8.75f),
                              UseVisualStyleBackColor = false };
         b.FlatAppearance.BorderSize = 1;
-        b.FlatAppearance.BorderColor = Border;
-        b.FlatAppearance.MouseOverBackColor = Color.FromArgb(38, 50, 69);
-        b.FlatAppearance.MouseDownBackColor = Color.FromArgb(24, 31, 43);
+        b.FlatAppearance.BorderColor = normalBorder;
+        b.FlatAppearance.MouseOverBackColor = BtnHover;
+        b.FlatAppearance.MouseDownBackColor = BtnDown;
         b.SetBounds(x, y, w, h);
+        b.EnabledChanged += delegate {
+            b.ForeColor = b.Enabled ? (destructive ? Danger : TextMain) : TextDisabled;
+            b.FlatAppearance.BorderColor = b.Enabled ? (primary ? BorderStrong : Border) : Border;
+            b.BackColor = b.Enabled ? normalBg : Panel;
+        };
         b.Paint += delegate(object sender, PaintEventArgs e) {
             if (b.Enabled)
                 return;
-            e.Graphics.Clear(CardSoft);
+            e.Graphics.Clear(Panel);
             using (var pen = new Pen(Border))
                 e.Graphics.DrawRectangle(pen, 0, 0, b.Width - 1, b.Height - 1);
             TextRenderer.DrawText(
-                e.Graphics, b.Text, b.Font, b.ClientRectangle,
-                b == main && !working && !unknown && game != null ? Mint : Muted,
+                e.Graphics, b.Text, b.Font, b.ClientRectangle, TextDisabled,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
         };
         b.Click += click;
         parent.Controls.Add(b);
         return b;
-    }
-
-    Label VersionCard(string title, int x)
-    {
-        var box = CardPanel(this, x, 90, 264, 80, Card);
-        MakeLabel(box, title, 16, 10, 232, 18, 8.5f, Muted, Card, true);
-        return MakeLabel(box, "Checking…", 16, 30, 232, 38, 18f, Color.White, Card, true);
     }
 
     public Window(string path, bool request)
@@ -113,75 +122,73 @@ sealed class Window : Form
         queueRequested = request;
         Text = "PlayLink Manager";
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        Font = new Font("Segoe UI", 9.5f);
+        Font = new Font("Segoe UI", 9f);
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(600, 558);
-        BackColor = Ink;
-        ForeColor = Color.White;
+        ClientSize = new Size(480, 302);
+        BackColor = Bg;
+        ForeColor = TextMain;
         FormBorderStyle = FormBorderStyle.FixedSingle;
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
 
-        // Header
-        MakeLabel(this, "PEOPLE PLAYGROUND  •  CO-OP MOD", 28, 18, 330, 18, 8.5f, Mint, Ink, true);
-        MakeLabel(this, "PlayLink Manager", 26, 36, 330, 40, 20f, Color.White, Ink, true);
-
-        pill = MakeLabel(this, "CHECKING…", 384, 34, 188, 30, 8.5f, Gray, Card, true,
-                         ContentAlignment.MiddleCenter);
-        pill.Paint += delegate(object s, PaintEventArgs e) {
+        // Top header bar
+        headerBar = Box(this, 0, 0, 480, 38, Panel, false);
+        headerBar.Paint += delegate(object s, PaintEventArgs e) {
             using (var pen = new Pen(Border))
-                e.Graphics.DrawRectangle(pen, 0, 0, pill.Width - 1, pill.Height - 1);
+                e.Graphics.DrawLine(pen, 0, headerBar.Height - 1, headerBar.Width, headerBar.Height - 1);
         };
+        MakeLabel(headerBar, "PLAYLINK", 14, 0, 72, 37, 9.5f, TextMain, Panel, "Segoe UI Semibold", FontStyle.Bold);
+        MakeLabel(headerBar, "MANAGER", 86, 1, 80, 36, 8f, TextMuted, Panel, "Segoe UI Semibold");
 
-        // Version cards
-        current = VersionCard("INSTALLED", 28);
-        latest = VersionCard("LATEST ON GITHUB", 308);
+        statusText = MakeLabel(headerBar, "CHECKING", 296, 0, 152, 37, 7.75f, TextMuted, Panel,
+                               "Segoe UI Semibold", FontStyle.Regular, ContentAlignment.MiddleRight);
+        statusDot = new Panel { BackColor = Panel };
+        statusDot.SetBounds(454, 15, 8, 8);
+        statusDot.Paint += delegate(object s, PaintEventArgs e) {
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var brush = new SolidBrush(dotColor))
+                e.Graphics.FillEllipse(brush, 0, 0, 7, 7);
+        };
+        headerBar.Controls.Add(statusDot);
 
-        // 3-step quick guide card
-        var guide = CardPanel(this, 28, 184, 544, 90, CardSoft);
-        MakeLabel(guide, "HOW TO PLAY CO-OP", 14, 9, 516, 17, 8f, Mint, CardSoft, true);
-        MakeLabel(guide, "1. Click Install or Update below (keeps your saves and contraptions safe)",
-                  14, 28, 516, 18, 9f, Color.White, CardSoft);
-        MakeLabel(guide, "2. Launch People Playground normally in Steam",
-                  14, 47, 516, 18, 9f, Gray, CardSoft);
-        MakeLabel(guide, "3. Both players open the same map and press F4 to invite each other",
-                  14, 66, 516, 18, 9f, Gray, CardSoft);
+        // Installed / Latest readout panel
+        var versions = Box(this, 16, 50, 448, 56, Panel);
+        versions.Paint += delegate(object s, PaintEventArgs e) {
+            using (var pen = new Pen(Border))
+            {
+                e.Graphics.DrawRectangle(pen, 0, 0, versions.Width - 1, versions.Height - 1);
+                e.Graphics.DrawLine(pen, 224, 10, 224, versions.Height - 11);
+            }
+        };
+        MakeLabel(versions, "INSTALLED", 14, 8, 196, 14, 7.25f, TextMuted, Panel, "Segoe UI Semibold");
+        current = MakeLabel(versions, "...", 14, 24, 196, 24, 13.5f, TextMain, Panel, "Consolas", FontStyle.Bold);
 
-        // Status message
-        message = MakeLabel(this, "Checking for the latest stable release on GitHub…", 28, 282, 544, 44,
-                            9.5f, Gray, Ink);
+        MakeLabel(versions, "LATEST", 238, 8, 196, 14, 7.25f, TextMuted, Panel, "Segoe UI Semibold");
+        latest = MakeLabel(versions, "...", 238, 24, 196, 24, 13.5f, TextMain, Panel, "Consolas", FontStyle.Bold);
 
-        // Primary CTA button
-        main = ActionButton(this, "Checking…", 28, 334, 544, 46, Go, 10.5f);
-        main.BackColor = Mint;
-        main.ForeColor = Ink;
-        main.FlatAppearance.BorderSize = 0;
-        main.FlatAppearance.MouseOverBackColor = Color.FromArgb(118, 245, 207);
-        main.FlatAppearance.MouseDownBackColor = Color.FromArgb(58, 216, 169);
+        // Game folder picker
+        var folderBar = Box(this, 16, 114, 448, 50, Panel);
+        MakeLabel(folderBar, "GAME FOLDER", 14, 7, 340, 14, 7.25f, TextMuted, Panel, "Segoe UI Semibold");
+        location = MakeLabel(folderBar, "", 14, 23, 344, 19, 8.25f, TextMain, Panel, "Consolas");
+        browse = FlatBtn(folderBar, "Browse", 366, 11, 70, 28, Browse);
+
+        // Status line
+        message = MakeLabel(this, "Checking GitHub for the latest release.", 16, 172, 448, 32, 8.5f,
+                            TextMuted, Bg, "Segoe UI", FontStyle.Regular, ContentAlignment.MiddleLeft);
+
+        // Primary action button
+        main = FlatBtn(this, "Checking...", 16, 212, 448, 34, Go, primary: true);
 
         // Secondary actions row
-        refresh = ActionButton(this, "Check updates", 28, 392, 173, 36, Check);
-        rollback = ActionButton(this, "Restore previous", 213, 392, 174, 36, Rollback);
-        remove = ActionButton(this, "Remove mod", 399, 392, 173, 36, RemoveMod);
-        remove.ForeColor = Warm;
+        refresh = FlatBtn(this, "Check Updates", 16, 254, 144, 30, Check);
+        rollback = FlatBtn(this, "Rollback", 168, 254, 144, 30, Rollback);
+        remove = FlatBtn(this, "Uninstall", 320, 254, 144, 30, RemoveMod, destructive: true);
 
-        // Compact Game Folder bar
-        var folderBar = CardPanel(this, 28, 442, 544, 60, CardSoft);
-        MakeLabel(folderBar, "GAME FOLDER", 14, 8, 412, 16, 8f, Muted, CardSoft, true);
-        location = MakeLabel(folderBar, "", 14, 27, 416, 22, 9f, Gray, CardSoft);
-        browse = ActionButton(folderBar, "Change…", 442, 14, 88, 32, Browse, 9f);
-
-        // Footer note
-        MakeLabel(this, "Permanent updater — keep this file anywhere and open it anytime for new updates.",
-                  28, 514, 544, 24, 8.5f, Muted, Ink, false, ContentAlignment.MiddleCenter);
-
-        // Tooltips
-        tips.SetToolTip(main, "Install PlayLink, update to the latest version, or launch People Playground.");
-        tips.SetToolTip(refresh, "Check GitHub again for a newer PlayLink release.");
-        tips.SetToolTip(rollback, "Switch back to the previously installed PlayLink plugin version.");
-        tips.SetToolTip(remove, "Uninstall PlayLink and its loader while keeping your game saves and contraptions.");
-        tips.SetToolTip(browse, "Select a different Steam People Playground installation folder.");
+        tips.SetToolTip(browse, "Select the folder containing People Playground.exe");
+        tips.SetToolTip(refresh, "Re-check GitHub for the latest release");
+        tips.SetToolTip(rollback, "Restore the previous PlayLink version");
+        tips.SetToolTip(remove, "Remove PlayLink and BepInEx loader");
 
         Shown += Check;
         timer.Tick += delegate
@@ -204,9 +211,8 @@ sealed class Window : Form
             {
                 if (MessageBox.Show(
                         this,
-                        "An update is queued for when People Playground closes. Cancel the queued update " +
-                            "and exit?",
-                        "Queued update", MessageBoxButtons.YesNo, MessageBoxIcon.Question) !=
+                        "An update is queued for when People Playground closes. Cancel and exit?",
+                        "Queued Update", MessageBoxButtons.YesNo, MessageBoxIcon.Question) !=
                     DialogResult.Yes)
                     e.Cancel = true;
             }
@@ -220,11 +226,11 @@ sealed class Window : Form
         };
     }
 
-    void SetPill(string text, Color fg, Color bg)
+    void SetStatus(string label, Color color)
     {
-        pill.Text = text;
-        pill.ForeColor = fg;
-        pill.BackColor = bg;
+        statusText.Text = label;
+        dotColor = color;
+        statusDot.Invalidate();
     }
 
     void Buttons()
@@ -235,59 +241,50 @@ sealed class Window : Form
         bool readyToLaunch = !working && !unknown && game != null && !queued && !needed && !running;
 
         if (working)
-            SetPill("WORKING…", Gray, Card);
+            SetStatus("WORKING", TextMuted);
         else if (queued)
-            SetPill("WAITING FOR EXIT", Warm, WarmDark);
+            SetStatus("QUEUED", TextMuted);
         else if (unknown || game == null)
-            SetPill("FOLDER NEEDED", Warm, WarmDark);
+            SetStatus("FOLDER REQUIRED", Danger);
         else if (installed == null)
-            SetPill("NOT INSTALLED", Color.White, Card);
+            SetStatus("NOT INSTALLED", TextMuted);
         else if (needed)
-            SetPill("UPDATE AVAILABLE", Warm, WarmDark);
+            SetStatus("UPDATE AVAILABLE", TextMain);
         else if (running)
-            SetPill("GAME RUNNING", Warm, WarmDark);
+            SetStatus("GAME RUNNING", DotOk);
         else
-            SetPill("READY TO PLAY", Mint, MintDark);
-
-        current.ForeColor = installed != null && !needed ? Mint : Color.White;
-        latest.ForeColor = release != null && (installed == null || installed < Target) ? Mint : Color.White;
+            SetStatus("UP TO DATE", DotOk);
 
         main.Enabled = !working && !unknown && game != null && (queued || needed || readyToLaunch);
         if (queued)
         {
-            main.Text = "Cancel queued update";
-            main.BackColor = Warm;
-            main.ForeColor = Ink;
-            main.FlatAppearance.MouseOverBackColor = Color.FromArgb(255, 202, 134);
+            main.Text = "Cancel Queued Update";
+            main.ForeColor = Danger;
         }
         else if (working)
         {
-            main.Text = "Please wait…";
-            main.BackColor = Mint;
-            main.ForeColor = Ink;
+            main.Text = "Working...";
+            main.ForeColor = TextDisabled;
         }
         else if (needed)
         {
-            main.BackColor = Mint;
-            main.ForeColor = Ink;
-            main.FlatAppearance.MouseOverBackColor = Color.FromArgb(118, 245, 207);
+            main.ForeColor = TextMain;
             if (installed != null && installed >= Target && managerOutdated)
-                main.Text = "Update manager to " + Target + (running ? " on exit" : "");
+                main.Text = "Update Manager " + Target + (running ? " (on exit)" : "");
             else if (installed == null)
-                main.Text = "Install PlayLink " + Target + (running ? " on exit" : "");
+                main.Text = "Install " + Target + (running ? " (on exit)" : "");
             else
-                main.Text = "Update to " + Target + (running ? " on exit" : "");
+                main.Text = "Update to " + Target + (running ? " (on exit)" : "");
         }
         else if (!running)
         {
-            main.BackColor = Mint;
-            main.ForeColor = Ink;
-            main.FlatAppearance.MouseOverBackColor = Color.FromArgb(118, 245, 207);
+            main.ForeColor = TextMain;
             main.Text = "Launch People Playground";
         }
         else
         {
-            main.Text = "Up to date — press F4 in a map";
+            main.Text = "Installed (Game Running)";
+            main.ForeColor = TextDisabled;
         }
 
         refresh.Enabled = browse.Enabled = !working && !queued;
@@ -304,16 +301,16 @@ sealed class Window : Form
         game = Path.GetFullPath(game);
         location.Text = game;
         if (!File.Exists(Path.Combine(game, "People Playground.exe")))
-            throw new IOException("Choose the folder containing People Playground.exe.");
+            throw new IOException("Folder does not contain People Playground.exe.");
         installed = Setup.Current(game);
-        current.Text = installed == null ? "Not installed" : installed.ToString();
+        current.Text = installed == null ? "None" : installed.ToString();
         unknown = false;
     }
 
-    void Note(string text, bool warning = false)
+    void Note(string text, bool error = false)
     {
         message.Text = text;
-        message.ForeColor = warning ? Warm : Gray;
+        message.ForeColor = error ? Danger : TextMuted;
     }
 
     void Check(object sender, EventArgs args)
@@ -325,14 +322,14 @@ sealed class Window : Form
         }
         catch (Exception ex)
         {
-            current.Text = "Unavailable";
+            current.Text = "Invalid";
             Note(ex.Message, true);
             Buttons();
             return;
         }
         working = true;
         Buttons();
-        Note("Checking for the latest stable release on GitHub…");
+        Note("Checking GitHub for the latest release.");
         Task.Factory.StartNew<Setup.Release>(Setup.Latest)
             .ContinueWith(
                 t =>
@@ -341,23 +338,15 @@ sealed class Window : Form
                     release = t.IsFaulted ? null : t.Result;
                     latest.Text = release == null ? "Offline" : Target.ToString();
                     if (t.Exception != null)
-                    {
-                        Note("GitHub is unavailable. You can still install bundled version " + Setup.Version +
-                                 " or restore a backup.",
-                             true);
-                    }
+                        Note("GitHub unreachable. Bundled " + Setup.Version + " available locally.", true);
                     else if (installed == null)
-                        Note("Ready to install PlayLink " + Target +
-                             ". Your existing saves, settings, and contraptions will stay untouched.");
+                        Note("Ready to install PlayLink " + Target + ".");
                     else if (installed < Target)
-                        Note("PlayLink " + Target +
-                             " is available. Both players need the same version. Updates the mod and this manager.");
+                        Note("Update " + Target + " available.");
                     else if (Setup.SelfNeedsUpdate(release))
-                        Note("PlayLink is current, and a newer PlayLink Manager (" + Target +
-                             ") is available. Update to keep this launcher current.");
+                        Note("Manager update " + Target + " available.");
                     else
-                        Note("PlayLink " + installed +
-                             " is up to date. Launch People Playground and press F4 in a map to start co-op.");
+                        Note("Up to date (" + installed + ").");
                     Buttons();
                     if (queueRequested && NeedsAction && main.Enabled)
                     {
@@ -374,11 +363,11 @@ sealed class Window : Form
         try
         {
             Process.Start(new ProcessStartInfo("steam://rungameid/1118200") { UseShellExecute = true });
-            Note("Launching People Playground via Steam… Open a map and press F4 to invite a friend.");
+            Note("Launching People Playground.");
         }
         catch (Exception e)
         {
-            Note("Could not open Steam automatically: " + e.Message, true);
+            Note("Steam launch failed: " + e.Message, true);
         }
     }
 
@@ -387,7 +376,7 @@ sealed class Window : Form
         if (queued)
         {
             queued = false;
-            Note("Queued update cancelled. No files were changed.");
+            Note("Queued update cancelled.");
             Buttons();
             return;
         }
@@ -399,8 +388,7 @@ sealed class Window : Form
         if (Setup.Running(game))
         {
             queued = true;
-            Note("Save and close People Playground when ready. Keep this window open to apply the update " +
-                 "automatically.");
+            Note("Close People Playground to apply the update.");
             Buttons();
             return;
         }
@@ -415,7 +403,7 @@ sealed class Window : Form
         {
             working = true;
             Buttons();
-            Note("Updating PlayLink Manager for this People Playground build…");
+            Note("Updating PlayLink Manager.");
             Task.Factory.StartNew(() => Setup.SelfUpdateAndRelaunch(release, game, true)).ContinueWith(
                 t =>
                 {
@@ -431,41 +419,38 @@ sealed class Window : Form
                         Application.Exit();
                         return;
                     }
-                    Note("Select the Steam folder for People Playground build 27681857.", true);
+                    Note("Unsupported game build in selected folder.", true);
                     Buttons();
                 },
                 TaskScheduler.FromCurrentSynchronizationContext());
             return;
         }
-        Change(() => Setup.Update(game, release),
-               "PlayLink is ready! Click Launch People Playground below, open a map, and press F4.");
+        Change(() => Setup.Update(game, release), "PlayLink " + Target + " installed.");
     }
 
     void Rollback(object sender, EventArgs args)
     {
         if (MessageBox.Show(this,
-                            "Restore the previous PlayLink version? The current version will become your backup.",
-                            "Restore previous version", MessageBoxButtons.OKCancel) != DialogResult.OK)
+                            "Restore the previous PlayLink version?",
+                            "Rollback", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
             return;
-        Change(() => Setup.Restore(game),
-               "Previous version restored. Both players must run the same PlayLink version.");
+        Change(() => Setup.Restore(game), "Previous version restored.");
     }
 
     void RemoveMod(object sender, EventArgs args)
     {
-        if (MessageBox.Show(
-                this,
-                "Remove PlayLink and its loader? Your manager, backup, logs, and game saves will stay safe.",
-                "Remove PlayLink", MessageBoxButtons.OKCancel) != DialogResult.OK)
+        if (MessageBox.Show(this,
+                            "Uninstall PlayLink and its loader? Saves and contraptions are kept.",
+                            "Uninstall", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) != DialogResult.OK)
             return;
-        Change(() => Setup.RemoveMod(game), "PlayLink removed. You can reinstall anytime from this window.");
+        Change(() => Setup.RemoveMod(game), "PlayLink uninstalled.");
     }
 
     void Change(Action change, string success)
     {
         working = true;
         Buttons();
-        Note("Checking files and applying changes…");
+        Note("Applying changes.");
         Task.Factory.StartNew(change).ContinueWith(
             t =>
             {
@@ -490,8 +475,7 @@ sealed class Window : Form
     void Browse(object sender, EventArgs args)
     {
         using (var pick =
-                   new FolderBrowserDialog { Description =
-                                                 "Choose the Steam folder containing People Playground.exe",
+                   new FolderBrowserDialog { Description = "Select the folder containing People Playground.exe",
                                              ShowNewFolderButton = false })
         {
             if (pick.ShowDialog(this) != DialogResult.OK)

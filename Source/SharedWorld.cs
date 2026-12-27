@@ -15,6 +15,8 @@ namespace PlayLink
         static readonly System.Reflection.FieldInfo speedField =
             AccessTools.Field(typeof(Global), "timeScaleTarget");
         bool previousPause, previousSlow;
+        bool loadingByHost;
+        float guestMapNoticeAt;
         Global guestGame;
         static readonly System.Reflection.PropertyInfo pauseProperty =
                                                            AccessTools.Property(typeof(Global), "Paused"),
@@ -24,6 +26,61 @@ namespace PlayLink
         EnvironmentalSettings savedWeather;
         MapConfig savedMap;
         WeatherLightningBehaviour storm;
+
+        void PatchMainMenu(Harmony patch)
+        {
+            var playBtn = AccessTools.Method(typeof(PlayMapButtonBehaviour), "Switch");
+            if (playBtn != null)
+                patch.Patch(playBtn, prefix: new HarmonyMethod(typeof(Session), nameof(BlockGuestPlayButton)));
+            var sceneSwitch = AccessTools.Method(typeof(SceneSwitchBehaviour), "Switch");
+            if (sceneSwitch != null)
+                patch.Patch(sceneSwitch, prefix: new HarmonyMethod(typeof(Session), nameof(BlockGuestSceneSwitch)));
+            var mapSelect = AccessTools.Method(typeof(MapViewBehaviour), "Select");
+            if (mapSelect != null)
+                patch.Patch(mapSelect, prefix: new HarmonyMethod(typeof(Session), nameof(BlockGuestMapSelect)));
+        }
+        static bool GuestBlocksMapLaunch() =>
+            Main && Main.Guest && Main.link != null && Main.link.Ready && !Main.loadingByHost;
+        static void NotifyHostChoosesMap()
+        {
+            if (!Main || Time.realtimeSinceStartup < Main.guestMapNoticeAt)
+                return;
+            Main.guestMapNoticeAt = Time.realtimeSinceStartup + 1.5f;
+            Notify("Host chooses the map");
+        }
+        static bool BlockGuestPlayButton()
+        {
+            if (!GuestBlocksMapLaunch())
+                return true;
+            NotifyHostChoosesMap();
+            return false;
+        }
+        static bool BlockGuestSceneSwitch(SceneSwitchBehaviour __instance)
+        {
+            if (!GuestBlocksMapLaunch())
+                return true;
+            if (__instance && string.Equals(__instance.SceneName, "Menu", StringComparison.OrdinalIgnoreCase))
+                return true;
+            NotifyHostChoosesMap();
+            return false;
+        }
+        static bool BlockGuestMapSelect(ref float ___lastClickTime)
+        {
+            if (!GuestBlocksMapLaunch())
+                return true;
+            if (Main.InMap)
+            {
+                NotifyHostChoosesMap();
+                return false;
+            }
+            if (Time.realtimeSinceStartup - ___lastClickTime < 0.2f)
+            {
+                ___lastClickTime = Time.realtimeSinceStartup;
+                NotifyHostChoosesMap();
+                return false;
+            }
+            return true;
+        }
 
         void PatchWorld(Harmony patch)
         {
@@ -153,6 +210,8 @@ namespace PlayLink
             if (Global.main.SlowMotion != slow)
                 slowProperty.SetValue(Global.main, slow);
             remoteSpeed = Mathf.Clamp(Number(r), 0, 10);
+            if (Global.main)
+                speedField.SetValue(Global.main, remoteSpeed);
             if (!r.ReadBoolean())
                 return;
             bool lights = r.ReadBoolean(), rain = r.ReadBoolean(), snow = r.ReadBoolean(),

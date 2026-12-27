@@ -1,9 +1,12 @@
-// In-memory SteamNetworkingSockets API for deterministic transport tests. Excluded from the plugin build.
+// In-memory SteamNetworkingSockets API + real loopback LAN TCP tests for PlayLink 12-player transport.
+// Excluded from the plugin build.
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Steamworks;
 using Steamworks.Data;
 using PlayLink;
 using UnityEngine;
+
 public static class SteamworksInitialiser
 {
     public static bool IsInitialised = true;
@@ -31,6 +34,10 @@ namespace Steamworks.Data
     {
         public NetIdentity Identity;
     }
+    public struct ConnectionStatus
+    {
+        public int Ping { get; set; }
+    }
     [Flags]
     public enum SendType
     {
@@ -47,12 +54,17 @@ namespace Steamworks.Data
             SteamNetworkingSockets.CloseConnection(Id);
         public Result SendMessage(byte[] data, SendType sendType, ushort laneIndex) =>
             SteamNetworkingSockets.Send(Id, data, sendType);
+        public ConnectionStatus QuickStatus() => new ConnectionStatus { Ping = 17 };
     }
     public struct Lobby
     {
+        public static int LastCreatedMaxMembers;
+        public static List<Friend> ActiveMembers = new();
+        static string metadata;
+
         public SteamId Id => 99;
-        public Friend Owner => new Friend(1);
-        public IEnumerable<Friend> Members => new[] { new Friend(1), new Friend(2) };
+        public Friend Owner => new Friend(1, "HostSteam");
+        public IEnumerable<Friend> Members => ActiveMembers.ToArray();
         public bool SetPrivate() => true;
         public bool SetJoinable(bool b) => true;
         public bool InviteFriend(ulong id) => true;
@@ -61,7 +73,6 @@ namespace Steamworks.Data
             metadata = value;
             return true;
         }
-        static string metadata;
         public string GetData(string key) => metadata;
         public void Leave()
         {
@@ -80,9 +91,9 @@ namespace Steamworks
         public static implicit operator SteamId(ulong v) => new SteamId(v);
         public static implicit operator ulong(SteamId id) => id.Value;
     }
-    public record struct Friend(SteamId Id)
+    public record struct Friend(SteamId Id, string DisplayName = "Peer")
     {
-        public string Name => "Peer";
+        public string Name => DisplayName;
     }
     public interface ISocketManager
     {
@@ -124,6 +135,7 @@ namespace Steamworks
     {
         public static bool IsValid = true, IsLoggedOn = true;
         public static SteamId SteamId = 1;
+        public static string Name = "HostSteam";
     }
     public static class SteamFriends
     {
@@ -134,8 +146,12 @@ namespace Steamworks
     }
     public static class SteamMatchmaking
     {
-        public static Task<Lobby?> CreateLobbyAsync(int n) => Task.FromResult<Lobby?>(new Lobby());
-        public static Task<Lobby?> JoinLobbyAsync(ulong id) => CreateLobbyAsync(2);
+        public static Task<Lobby?> CreateLobbyAsync(int n)
+        {
+            Lobby.LastCreatedMaxMembers = n;
+            return Task.FromResult<Lobby?>(new Lobby());
+        }
+        public static Task<Lobby?> JoinLobbyAsync(ulong id) => Task.FromResult<Lobby?>(new Lobby());
     }
     public static class SteamNetworkingUtils
     {
@@ -163,9 +179,21 @@ namespace Steamworks
         static uint nextId = 1;
         static SocketManager hostSocket;
         static readonly Dictionary<uint, Channel> channels = new();
+        static readonly Dictionary<uint, ConnectionManager> clientMgrs = new();
         public static readonly List<SendType> SentFlags = new();
         public static readonly List<uint> ClosedIds = new();
         public static readonly List<uint> AcceptedIds = new();
+
+        public static void Reset()
+        {
+            nextId = 1;
+            hostSocket = null;
+            channels.Clear();
+            clientMgrs.Clear();
+            SentFlags.Clear();
+            ClosedIds.Clear();
+            AcceptedIds.Clear();
+        }
         public static SocketManager CreateRelaySocket(int virtualport, ISocketManager iface)
         {
             hostSocket = new SocketManager { Socket = new Socket { Id = nextId++ }, Interface = iface };
@@ -182,6 +210,7 @@ namespace Steamworks
             channels[hostConn.Id] = hostConn;
             var mgr = new ConnectionManager { Connection = new Connection { Id = clientConn.Id },
                                               Interface = iface };
+            clientMgrs[clientConn.Id] = mgr;
             hostSocket.Interface.OnConnecting(new Connection { Id = hostConn.Id },
                                               new ConnectionInfo { Identity = new NetIdentity {
                                                   IsSteamId = true, SteamId = clientConn.LocalId
@@ -202,14 +231,13 @@ namespace Steamworks
                                                  } });
                 var peer = channels[ch.PeerConnId];
                 peer.Accepted = true;
-                activeClientMgr?.Interface.OnConnected(new ConnectionInfo { Identity = new NetIdentity {
-                    IsSteamId = true, SteamId = peer.RemoteId
-                } });
+                if (clientMgrs.TryGetValue(peer.Id, out var mgr))
+                    mgr.Interface.OnConnected(new ConnectionInfo { Identity = new NetIdentity {
+                        IsSteamId = true, SteamId = peer.RemoteId
+                    } });
             }
             return Result.OK;
         }
-        public static ConnectionManager activeClientMgr;
-        public static void RegisterClient(ConnectionManager mgr) => activeClientMgr = mgr;
         public static bool CloseConnection(uint id)
         {
             if (channels.TryGetValue(id, out var ch) && !ch.Closed)
@@ -224,8 +252,8 @@ namespace Steamworks
                             new ConnectionInfo { Identity = new NetIdentity {
                                 IsSteamId = true, SteamId = peer.RemoteId
                             } });
-                    else
-                        activeClientMgr?.Interface.OnDisconnected(
+                    else if (clientMgrs.TryGetValue(peer.Id, out var mgr))
+                        mgr.Interface.OnDisconnected(
                             new ConnectionInfo { Identity = new NetIdentity {
                                 IsSteamId = true, SteamId = peer.RemoteId
                             } });
@@ -313,9 +341,10 @@ namespace Steamworks
             }
             return count;
         }
-        public static void TriggerHostDisconnect()
+        public static void TriggerHostDisconnect(SteamId remoteId)
         {
-            var ch = channels.Values.First(c => c.IsHostSide && c.Accepted && !c.Closed);
+            var ch = channels.Values.First(c => c.IsHostSide && c.Accepted && !c.Closed &&
+                                                c.RemoteId == remoteId);
             hostSocket?.Interface.OnDisconnected(new Connection { Id = ch.Id },
                                                  new ConnectionInfo { Identity = new NetIdentity {
                                                      IsSteamId = true, SteamId = ch.RemoteId
@@ -323,6 +352,7 @@ namespace Steamworks
         }
     }
 }
+
 class Check
 {
     static void Assert(bool ok, string label)
@@ -331,127 +361,356 @@ class Check
             throw new Exception(label);
         Console.WriteLine("PASS " + label);
     }
-    static void Main()
+
+    static bool WaitUntil(Func<bool> pred, int timeoutMs = 4000)
     {
-        Assert(Link.Newer(0, uint.MaxValue) && !Link.Newer(99, 100) && !Link.Newer(101, 101),
-               "cursor wrap, stale and duplicate sequences");
+        var sw = Stopwatch.StartNew();
+        while (sw.ElapsedMilliseconds < timeoutMs)
+        {
+            if (pred())
+                return true;
+            Thread.Sleep(10);
+        }
+        return pred();
+    }
+
+    static void PumpAll(Link host, params (SteamId id, Link link)[] guests)
+    {
+        SteamClient.SteamId = 1;
+        host.Pump();
+        foreach (var g in guests)
+        {
+            if (g.link != null && !g.link.Closed)
+            {
+                SteamClient.SteamId = g.id;
+                g.link.Pump();
+            }
+        }
+        SteamClient.SteamId = 1;
+        host.Pump();
+        foreach (var g in guests)
+        {
+            if (g.link != null && !g.link.Closed)
+            {
+                SteamClient.SteamId = g.id;
+                g.link.Pump();
+            }
+        }
+    }
+
+    static List<(int peerId, byte[] frame)> DrainAll(Link link)
+    {
+        var list = new List<(int, byte[])>();
+        while (link.Receive(out int pid, out var f))
+            list.Add((pid, f));
+        return list;
+    }
+
+    static void TestSteamMultiPeer()
+    {
+        SteamNetworkingSockets.Reset();
+        Lobby.ActiveMembers = new List<Friend>
+        {
+            new Friend(1, "HostSteam"),
+            new Friend(2, "Alice"),
+            new Friend(3, "Bob"),
+            new Friend(4, "Carol"),
+            new Friend(5, "Dave")
+        };
+        Time.realtimeSinceStartup = 0f;
+
         using var host = new Link();
-        using var client = new Link();
-        host.OpenSteam(0, "1.28.81");
+        SteamClient.SteamId = 1;
+        SteamClient.Name = "HostSteam";
+        host.OpenSteam(0, "1.28.81", "HostSteam");
+        Assert(Lobby.LastCreatedMaxMembers == 12 && Link.MaxPlayers == 12, "Steam lobby created with 12 slots");
         Assert(SteamNetworkingUtils.RelayInitCount >= 1, "relay network access initialized");
         host.Pump();
+
         SteamClient.SteamId = 2;
         using (var mismatch = new Link())
         {
             mismatch.OpenSteam(99, "1.27.0");
             Assert(mismatch.Closed, "version mismatch");
         }
-        client.OpenSteam(99, "1.28.81");
-        client.Pump();
-        SteamNetworkingSockets.activeClientMgr =
-            (ConnectionManager)typeof(Link)
-                .GetField("client",
-                          System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
-                .GetValue(client);
-        // Simulate a foreign peer trying to connect to the host's relay socket.
-        uint foreignConn = SteamNetworkingSockets.InjectForeignConnect(3);
+
+        // Foreign peer (not in Lobby.ActiveMembers) must be rejected and closed.
+        uint foreignConn = SteamNetworkingSockets.InjectForeignConnect(999);
         SteamClient.SteamId = 1;
         host.Pump();
         Assert(SteamNetworkingSockets.ClosedIds.Contains(foreignConn) &&
                    !SteamNetworkingSockets.AcceptedIds.Contains(foreignConn),
                "foreign connection rejected and closed");
-        // Now accept the real client and complete Hello/Welcome handshake.
-        SteamClient.SteamId = 2;
-        client.Pump();
-        SteamClient.SteamId = 1;
-        host.Pump();
-        SteamClient.SteamId = 2;
-        client.Pump();
-        Assert(host.Ready && client.Ready, "lobby handshake");
-        // Inject foreign sender and wrong lobby id packets onto the active connection.
-        var bad = new byte[9];
-        bad[0] = 99;
-        bad[8] = 2;
-        SteamNetworkingSockets.InjectRaw(true, 3, bad);
-        bad = new byte[9];
-        bad[0] = 98;
-        bad[8] = 2;
+
+        using var g1 = new Link();
+        using var g2 = new Link();
+        using var g3 = new Link();
+        SteamClient.SteamId = 2; g1.OpenSteam(99, "1.28.81", "Alice");
+        SteamClient.SteamId = 3; g2.OpenSteam(99, "1.28.81", "Bob");
+        SteamClient.SteamId = 4; g3.OpenSteam(99, "1.28.81", "Carol");
+        PumpAll(host, (2, g1), (3, g2), (4, g3));
+        PumpAll(host, (2, g1), (3, g2), (4, g3));
+
+        Assert(host.Ready && g1.Ready && g2.Ready && g3.Ready, "Steam 3-guest lobby handshake");
+        Assert(host.LocalPeerId == 0 && host.PeerCount == 3, "Steam host peer count is 3");
+        var peerIds = new[] { g1.LocalPeerId, g2.LocalPeerId, g3.LocalPeerId };
+        Assert(peerIds.Distinct().Count() == 3 && peerIds.All(id => id >= 1 && id <= 11),
+               "Steam guests assigned unique peerIds 1..11");
+        var joined = new List<int>();
+        while (host.DequeuePeerJoined(out int j)) joined.Add(j);
+        Assert(joined.Count == 3 && joined.OrderBy(x => x).SequenceEqual(peerIds.OrderBy(x => x)),
+               "Steam DequeuePeerJoined emitted all 3 guests");
+
+        // Inject foreign sender and wrong lobby id packets.
+        var bad = new byte[9]; bad[0] = 99; bad[8] = 2;
+        SteamNetworkingSockets.InjectRaw(true, 999, bad);
+        bad = new byte[9]; bad[0] = 98; bad[8] = 2;
         SteamNetworkingSockets.InjectRaw(true, 2, bad);
-        SteamClient.SteamId = 1;
-        host.Pump();
+        SteamClient.SteamId = 1; host.Pump();
         Assert(!host.Receive(out _), "foreign peer and stale lobby ignored");
+
+        // Test Send (broadcast), SendTo, and SendExcept on Steam.
+        host.Send(new byte[] { 10, 1 });
+        host.SendTo(g2.LocalPeerId, new byte[] { 10, 2 });
+        host.SendExcept(g2.LocalPeerId, new byte[] { 10, 3 });
+        PumpAll(host, (2, g1), (3, g2), (4, g3));
+        var r1 = DrainAll(g1); var r2 = DrainAll(g2); var r3 = DrainAll(g3);
+        Assert(r1.Select(x => x.frame[1]).SequenceEqual(new byte[] { 1, 3 }) &&
+                   r2.Select(x => x.frame[1]).SequenceEqual(new byte[] { 1, 2 }) &&
+                   r3.Select(x => x.frame[1]).SequenceEqual(new byte[] { 1, 3 }),
+               "Steam SendAll / SendTo / SendExcept routing");
+
+        // Congestion, unreliable cursor/pointer flags, and ACK isolation on Steam.
         SteamNetworkingSockets.SentFlags.Clear();
         for (int i = 0; i < 20; i++)
-            host.Send(new byte[] { 3, (byte)i }, true);
-        host.Send(new byte[] { 4, 17 }, true);
-        host.Send(new byte[] { 1, 42 });
+            host.SendTo(g1.LocalPeerId, new byte[] { 3, (byte)i }, true);
+        host.SendTo(g1.LocalPeerId, new byte[] { 4, 17 }, true);
+        host.SendTo(g1.LocalPeerId, new byte[] { 5, 19 }, true);
+        host.SendTo(g1.LocalPeerId, new byte[] { 1, 42 });
+        host.SendTo(g2.LocalPeerId, new byte[] { 3, 77 }, true);
         Assert(SteamNetworkingSockets.SentFlags.Contains(SendType.Unreliable | SendType.NoDelay |
                                                          SendType.NoNagle),
-               "cursor uses unreliable nodelay");
+               "cursor/pointer uses unreliable nodelay");
         Assert(SteamNetworkingSockets.SentFlags.Contains(SendType.Reliable | SendType.NoNagle),
                "events and snapshots use reliable nonagle");
-        SteamClient.SteamId = 2;
-        client.Pump();
-        int n = 0;
-        bool sawCursor = false;
-        while (client.Receive(out var frame))
+        Assert(host.IsPeerCongested(g1.LocalPeerId) && !host.IsPeerCongested(g2.LocalPeerId),
+               "Steam congestion isolated per peer");
+        Assert(host.SteamCongested, "congestion reported when any peer outstanding high");
+
+        SteamClient.SteamId = 2; g1.Pump();
+        int n = 0; bool sawCursor = false, sawPointer = false;
+        while (g1.Receive(out var frame))
         {
-            if (frame[0] == 4)
-                sawCursor = frame[1] == 17;
-            else if (frame[0] == 3)
-                n++;
-            else
-                Assert(frame[1] == 42, "event survives backpressure");
+            if (frame[0] == 4) sawCursor = frame[1] == 17;
+            else if (frame[0] == 5) sawPointer = frame[1] == 19;
+            else if (frame[0] == 3) n++;
+            else Assert(frame[1] == 42, "event survives backpressure");
         }
-        Assert(sawCursor, "cursor bypasses physics backlog");
+        Assert(sawCursor && sawPointer, "cursor and pointer bypass physics backlog");
         Assert(n == 8, "bounded outstanding frames");
-        Assert(host.SteamCongested, "congestion reported when outstanding frames high");
-        SteamClient.SteamId = 1;
-        host.Pump();
+        SteamClient.SteamId = 3; g2.Pump();
+        Assert(g2.Receive(out var g2s) && g2s[0] == 3 && g2s[1] == 77,
+               "uncongested peer still receives snapshots");
+
+        SteamClient.SteamId = 1; host.Pump();
         Assert(!host.SteamCongested, "congestion clears after ACKs");
-        host.Send(new byte[] { 3, 50 }, true);
-        SteamClient.SteamId = 2;
-        client.Pump();
-        Assert(client.Receive(out var f) && f[1] == 50, "ACK resumes snapshots");
-        // Verify MapSync (35), MapReady (36), and KeepAlive (37) keep lobby alive past 20s timeout.
-        host.Send(new byte[] { 35, 1, 0, 0, 0 });
-        SteamClient.SteamId = 2;
-        client.Pump();
-        Assert(client.Receive(out var ms) && ms[0] == 35, "MapSync (35) delivered");
-        client.Send(new byte[] { 36, 1, 0, 0, 0 });
-        SteamClient.SteamId = 1;
-        host.Pump();
-        Assert(host.Receive(out var mr) && mr[0] == 36, "MapReady (36) delivered");
+        host.SendTo(g1.LocalPeerId, new byte[] { 3, 50 }, true);
+        SteamClient.SteamId = 2; g1.Pump();
+        Assert(g1.Receive(out var f) && f[1] == 50, "ACK resumes snapshots");
+
+        // Verify opcodes 35..42 and KeepAlive preventing 20s timeout.
+        host.SendTo(g1.LocalPeerId, new byte[] { 35, 1, 0, 0, 0 });
+        SteamClient.SteamId = 2; g1.Pump();
+        Assert(g1.Receive(out var ms) && ms[0] == 35, "MapSync (35) delivered");
+        g1.Send(new byte[] { 36, 1, 0, 0, 0 });
+        SteamClient.SteamId = 1; host.Pump();
+        Assert(host.Receive(out int mrPeer, out var mr) && mrPeer == g1.LocalPeerId && mr[0] == 36,
+               "MapReady (36) delivered with peerId");
+
         for (int step = 1; step <= 12; step++)
         {
             Time.realtimeSinceStartup = step * 2f;
             host.Send(new byte[] { 37 });
-            client.Send(new byte[] { 37 });
-            SteamClient.SteamId = 2;
-            client.Pump();
-            while (client.Receive(out _)) { }
-            SteamClient.SteamId = 1;
-            host.Pump();
-            while (host.Receive(out _)) { }
+            g1.Send(new byte[] { 37 });
+            g2.Send(new byte[] { 37 });
+            g3.Send(new byte[] { 37 });
+            PumpAll(host, (2, g1), (3, g2), (4, g3));
+            DrainAll(host); DrainAll(g1); DrainAll(g2); DrainAll(g3);
         }
-        Assert(!host.Closed && !client.Closed && host.Ready && client.Ready,
-               "KeepAlive (37) prevents 20s lobby timeout");
-        // Verify AudioLoop (38), Drive (39), and WallBloodFx (40) deliver cleanly.
-        host.Send(new byte[] { 38, 1, 0 });
-        SteamClient.SteamId = 2;
-        client.Pump();
-        Assert(client.Receive(out var al) && al[0] == 38, "AudioLoop (38) delivered");
-        client.Send(new byte[] { 39, 1, 0, 0, 0 });
-        SteamClient.SteamId = 1;
-        host.Pump();
+        Assert(!host.Closed && !g1.Closed && !g2.Closed && !g3.Closed,
+               "KeepAlive (37) prevents 20s lobby timeout across 3 guests");
+
+        host.SendTo(g1.LocalPeerId, new byte[] { 38, 1, 0 });
+        host.SendTo(g1.LocalPeerId, new byte[] { 40, 1, 0 });
+        host.SendTo(g1.LocalPeerId, new byte[] { 41, 1, 0 });
+        host.SendTo(g1.LocalPeerId, new byte[] { 42, 1, 0 });
+        g1.Send(new byte[] { 39, 1, 0, 0, 0 });
+        PumpAll(host, (2, g1), (3, g2), (4, g3));
+        var ops = DrainAll(g1).Select(x => x.frame[0]).ToHashSet();
+        Assert(ops.Contains(38) && ops.Contains(40) && ops.Contains(41) && ops.Contains(42),
+               "AudioLoop (38), WallBloodFx (40), PermsSync (41), ModList (42) delivered");
         Assert(host.Receive(out var dr) && dr[0] == 39, "Drive (39) delivered");
-        host.Send(new byte[] { 40, 1, 0 });
-        SteamClient.SteamId = 2;
-        client.Pump();
-        Assert(client.Receive(out var wb) && wb[0] == 40, "WallBloodFx (40) delivered");
-        SteamNetworkingSockets.TriggerHostDisconnect();
-        SteamClient.SteamId = 1;
-        host.Pump();
-        Assert(host.Closed, "OnDisconnected closes link");
+
+        // Kick g2 while g1 and g3 stay connected.
+        int kickedId = g2.LocalPeerId;
+        host.Kick(kickedId, "steam kick");
+        PumpAll(host, (2, g1), (3, g2), (4, g3));
+        Assert(g2.Closed && g2.Status.Contains("steam kick"), "Steam Kick disconnects target with reason");
+        Assert(host.DequeuePeerLeft(out int leftId) && leftId == kickedId, "Steam DequeuePeerLeft emitted");
+        Assert(host.PeerCount == 2 && host.Ready && !g1.Closed && !g3.Closed,
+               "Steam host and remaining guests stay connected after Kick");
+
+        // Late joiner (Dave) joins after kick.
+        using var g4 = new Link();
+        SteamClient.SteamId = 5; g4.OpenSteam(99, "1.28.81", "Dave");
+        PumpAll(host, (2, g1), (4, g3), (5, g4));
+        PumpAll(host, (2, g1), (4, g3), (5, g4));
+        Assert(g4.Ready && host.PeerCount == 3 && g4.LocalPeerId == kickedId,
+               "Steam late joiner connects and reuses freed peerId");
+        Assert(host.DequeuePeerJoined(out int lateJoined) && lateJoined == g4.LocalPeerId,
+               "Steam DequeuePeerJoined emitted for late joiner");
+
+        // Disconnect one peer does not close host lobby.
+        SteamNetworkingSockets.TriggerHostDisconnect(2);
+        PumpAll(host, (2, g1), (4, g3), (5, g4));
+        Assert(!host.Closed && host.PeerCount == 2 && host.Ready,
+               "Steam single peer disconnect keeps host lobby alive");
+        // Disconnect remaining peers leaves host lobby open with Ready = false.
+        SteamNetworkingSockets.TriggerHostDisconnect(4);
+        SteamNetworkingSockets.TriggerHostDisconnect(5);
+        PumpAll(host, (2, g1), (4, g3), (5, g4));
+        Assert(!host.Closed && host.PeerCount == 0 && !host.Ready,
+               "Steam all peers left sets Ready=false without closing host");
+    }
+
+    static void TestLanMultiPeer()
+    {
+        const string ver = "1.28.81";
+        using var host = new Link();
+        host.Start("127.0.0.1", ver, true, "LanHost");
+        Assert(host.LocalPeerId == 0 && !host.Ready && host.PeerCount == 0,
+               "LAN host starts with peerId=0 and Ready=false");
+
+        // Wrong invite token rejected cleanly without closing host.
+        using (var badInvite = new Link())
+        {
+            badInvite.Start("127.0.0.1/" + new string('0', 32), ver, false, "Intruder");
+            Assert(WaitUntil(() => badInvite.Closed), "LAN wrong invite rejected");
+        }
+        Assert(!host.Closed && host.PeerCount == 0, "LAN host unaffected by rejected invite");
+
+        using var c1 = new Link();
+        using var c2 = new Link();
+        using var c3 = new Link();
+        c1.Start(host.Code, ver, false, "Alice");
+        c2.Start(host.Code, ver, false, "Bob");
+        c3.Start(host.Code, ver, false, "Carol");
+
+        Assert(WaitUntil(() => c1.Ready && c2.Ready && c3.Ready && host.PeerCount == 3),
+               "LAN 3 concurrent clients connected");
+        Assert(host.Ready, "LAN host Ready=true when PeerCount > 0");
+        var ids = new[] { c1.LocalPeerId, c2.LocalPeerId, c3.LocalPeerId };
+        Assert(ids.Distinct().Count() == 3 && ids.All(i => i >= 1 && i <= 11),
+               "LAN clients assigned unique peerIds 1..11");
+        var peers = host.Peers();
+        Assert(peers.Length == 3 &&
+                   peers.Select(p => p.Name).OrderBy(n => n).SequenceEqual(new[] { "Alice", "Bob", "Carol" }),
+               "LAN host Peers() snapshot contains all 3 named guests");
+
+        var joined = new List<int>();
+        while (host.DequeuePeerJoined(out int j)) joined.Add(j);
+        Assert(joined.Count == 3, "LAN DequeuePeerJoined emitted 3 guests");
+
+        // Verify Receive(out int peerId, out byte[] frame) identifies sender.
+        c1.Send(new byte[] { 20, 11 });
+        c2.Send(new byte[] { 20, 22 });
+        c3.Send(new byte[] { 20, 33 });
+        var fromHost = new Dictionary<int, byte>();
+        Assert(WaitUntil(() =>
+        {
+            while (host.Receive(out int pid, out var f))
+                fromHost[pid] = f[1];
+            return fromHost.Count == 3;
+        }), "LAN host Receive(out peerId, out frame) got all 3 senders");
+        Assert(fromHost[c1.LocalPeerId] == 11 && fromHost[c2.LocalPeerId] == 22 &&
+                   fromHost[c3.LocalPeerId] == 33,
+               "LAN sender peerIds match exact client LocalPeerIds");
+
+        // Verify Send (all), SendTo, SendExcept.
+        host.Send(new byte[] { 21, 1 });
+        host.SendTo(c2.LocalPeerId, new byte[] { 21, 2 });
+        host.SendExcept(c2.LocalPeerId, new byte[] { 21, 3 });
+        var l1 = new List<byte>(); var l2 = new List<byte>(); var l3 = new List<byte>();
+        Assert(WaitUntil(() =>
+        {
+            while (c1.Receive(out var f)) l1.Add(f[1]);
+            while (c2.Receive(out var f)) l2.Add(f[1]);
+            while (c3.Receive(out var f)) l3.Add(f[1]);
+            return l1.Count == 2 && l2.Count == 2 && l3.Count == 2;
+        }), "LAN SendAll / SendTo / SendExcept delivered");
+        Assert(l1.SequenceEqual(new byte[] { 1, 3 }) && l2.SequenceEqual(new byte[] { 1, 2 }) &&
+                   l3.SequenceEqual(new byte[] { 1, 3 }),
+               "LAN SendAll / SendTo / SendExcept exact routing");
+
+        // Kick c2 while c1 and c3 stay connected.
+        int kickedId = c2.LocalPeerId;
+        host.Kick(kickedId, "lan kick test");
+        Assert(WaitUntil(() => c2.Closed), "LAN kicked client disconnected");
+        Assert(c2.Status.Contains("lan kick test"), "LAN kicked client received kick reason");
+        Assert(host.DequeuePeerLeft(out int left) && left == kickedId, "LAN DequeuePeerLeft emitted");
+        Assert(host.PeerCount == 2 && host.Ready && !c1.Closed && !c3.Closed,
+               "LAN remaining clients stay connected after Kick");
+
+        // Remaining clients still talk to host.
+        host.Send(new byte[] { 22, 99 });
+        Assert(WaitUntil(() =>
+        {
+            bool ok1 = false, ok3 = false;
+            while (c1.Receive(out var f)) if (f[1] == 99) ok1 = true;
+            while (c3.Receive(out var f)) if (f[1] == 99) ok3 = true;
+            return ok1 || ok3;
+        }), "LAN traffic continues after Kick");
+
+        // Late joiner connects AFTER kick and reuses freed peerId.
+        using var late = new Link();
+        late.Start(host.Code, ver, false, "Dave");
+        Assert(WaitUntil(() => late.Ready && host.PeerCount == 3), "LAN late joiner connected");
+        Assert(late.LocalPeerId == kickedId, "LAN late joiner reused freed peerId");
+        Assert(host.DequeuePeerJoined(out int lateId) && lateId == late.LocalPeerId,
+               "LAN DequeuePeerJoined emitted for late joiner");
+
+        // Verify full 12-player capacity (11 LAN guests + 1 host), and 12th guest rejected cleanly.
+        var extras = new List<Link>();
+        try
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                var ex = new Link();
+                ex.Start(host.Code, ver, false, "Extra" + i);
+                extras.Add(ex);
+            }
+            Assert(WaitUntil(() => extras.All(x => x.Ready) && host.PeerCount == 11, 6000),
+                   "LAN full 12-player lobby (host + 11 guests)");
+            using var overflow = new Link();
+            overflow.Start(host.Code, ver, false, "TooMany");
+            Assert(WaitUntil(() => overflow.Closed) && overflow.Status.Contains("full"),
+                   "LAN 12th guest rejected with lobby full");
+            Assert(host.PeerCount == 11 && !c1.Closed && !c3.Closed && !late.Closed,
+                   "LAN all 11 guests unaffected by overflow rejection");
+        }
+        finally
+        {
+            foreach (var ex in extras)
+                ex.Dispose();
+        }
+    }
+
+    static void Main()
+    {
+        Assert(Link.Newer(0, uint.MaxValue) && !Link.Newer(99, 100) && !Link.Newer(101, 101),
+               "cursor wrap, stale and duplicate sequences");
+        TestSteamMultiPeer();
+        TestLanMultiPeer();
+        Console.WriteLine("ALL 12-PLAYER TRANSPORT TESTS PASSED");
     }
 }

@@ -49,8 +49,13 @@ namespace PlayLink
                                    });
             return false;
         }
-        static void SetEnvironment(BinaryReader r)
+        void SetEnvironment(int peerId, BinaryReader r)
         {
+            if (!HasPerm(HostPerms.AllowEnvironment))
+            {
+                DenyGuest(peerId, "Environment");
+                return;
+            }
             int key = r.ReadByte();
             float value = Number(r);
             var map = MapConfig.Instance;
