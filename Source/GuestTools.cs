@@ -28,7 +28,8 @@ namespace PlayLink
             Use,
             Copy,
             PasteCopy,
-            ContextOption
+            ContextOption,
+            Amalgamate
         }
         int contextWire;
         static void PatchTools(Harmony patch)
@@ -51,7 +52,7 @@ namespace PlayLink
             Hook(typeof(Global), "ToggleSlowmotion", nameof(SlowGame));
             Hook(typeof(UndoControllerBehaviour), "Undo", nameof(UndoEdit));
             foreach (var name in new[] { "FreezeAction", "IgniteAction", "WeightlessAction",
-                                         "NoCollideAction", "ActivateAction" })
+                                         "NoCollideAction", "ActivateAction", "AmalgamateAction" })
                 Hook(typeof(ContextMenuBehaviour), name, nameof(ContextAction));
             patch.Patch(AccessTools.Method(typeof(ContextMenuBehaviour), "Show", new[] { typeof(Vector2) }),
                         prefix: new HarmonyMethod(typeof(Session), nameof(PrepareContextMenu)));
@@ -250,6 +251,9 @@ namespace PlayLink
         {
             if (!IsReplica)
                 return;
+            var hov = Main.Pick(Global.main.MousePosition);
+            if (hov && !SelectionController.Main.SelectedObjects.Contains(hov))
+                SelectionController.Main.Select(hov, InputSystem.Held("fast"));
             Main.contextWire = UserPreferenceManager.Current.DeleteWireByContextMenu
                                    ? Main.FindWireAt(Global.main.MousePosition, .3f)
                                    : 0;
@@ -327,6 +331,9 @@ namespace PlayLink
                     break;
                 case "ActivateAction":
                     Main.RequestEdit(ActionId.Use);
+                    break;
+                case "AmalgamateAction":
+                    Main.RequestEdit(ActionId.Amalgamate);
                     break;
                 }
                 __instance.Hide();
@@ -540,7 +547,7 @@ namespace PlayLink
             if (option != null && option.Length > 128)
                 throw new IOException();
             int count = r.ReadInt32();
-            if (count < 0 || count > 2048 || kind > ActionId.ContextOption)
+            if (count < 0 || count > 2048 || kind > ActionId.Amalgamate)
                 throw new IOException();
             var group = new List<PhysicalBehaviour>();
             for (int i = 0; i < count; i++)
@@ -606,6 +613,13 @@ namespace PlayLink
                     selection.UserDeleteSelection();
                     return;
                 }
+                if (kind == ActionId.Amalgamate)
+                {
+#pragma warning disable 612
+                    PhysicalObjectGrouper.Group(group);
+#pragma warning restore 612
+                    return;
+                }
                 if (kind == ActionId.ContextOption)
                 {
                     if (string.IsNullOrEmpty(option) || option == "inspectLimb")
@@ -659,7 +673,11 @@ namespace PlayLink
                     case ActionId.Freeze:
                         var f = p.GetComponent<FreezeBehaviour>();
                         if (!frozen)
+                        {
+                            if (p.PlaySliderSound && p.slidingAudioSource)
+                                p.slidingAudioSource.Stop();
                             p.gameObject.AddComponent<FreezeBehaviour>();
+                        }
                         else if (f)
                             Destroy(f);
                         p.BroadcastMessage(frozen ? "OnUserUnfreeze" : "OnUserFreeze",
@@ -683,7 +701,7 @@ namespace PlayLink
                         break;
                     case ActionId.Collision:
                         int layer = noclip ? 9 : 10;
-                        p.gameObject.SetLayer(layer);
+                        Utils.SetLayer(p.gameObject, layer, true);
                         var serial = p.GetComponent<LayerSerialisationBehaviour>();
                         if (!serial)
                             serial = p.gameObject.AddComponent<LayerSerialisationBehaviour>();

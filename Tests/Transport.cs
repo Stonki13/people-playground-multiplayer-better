@@ -337,16 +337,16 @@ class Check
                "cursor wrap, stale and duplicate sequences");
         using var host = new Link();
         using var client = new Link();
-        host.OpenSteam(0, "Default");
+        host.OpenSteam(0, "1.28.81");
         Assert(SteamNetworkingUtils.RelayInitCount >= 1, "relay network access initialized");
         host.Pump();
         SteamClient.SteamId = 2;
         using (var mismatch = new Link())
         {
-            mismatch.OpenSteam(99, "Abyss");
-            Assert(mismatch.Closed, "map mismatch");
+            mismatch.OpenSteam(99, "1.27.0");
+            Assert(mismatch.Closed, "version mismatch");
         }
-        client.OpenSteam(99, "Default");
+        client.OpenSteam(99, "1.28.81");
         client.Pump();
         SteamNetworkingSockets.activeClientMgr =
             (ConnectionManager)typeof(Link)
@@ -413,6 +413,29 @@ class Check
         SteamClient.SteamId = 2;
         client.Pump();
         Assert(client.Receive(out var f) && f[1] == 50, "ACK resumes snapshots");
+        // Verify MapSync (35), MapReady (36), and KeepAlive (37) keep lobby alive past 20s timeout.
+        host.Send(new byte[] { 35, 1, 0, 0, 0 });
+        SteamClient.SteamId = 2;
+        client.Pump();
+        Assert(client.Receive(out var ms) && ms[0] == 35, "MapSync (35) delivered");
+        client.Send(new byte[] { 36, 1, 0, 0, 0 });
+        SteamClient.SteamId = 1;
+        host.Pump();
+        Assert(host.Receive(out var mr) && mr[0] == 36, "MapReady (36) delivered");
+        for (int step = 1; step <= 12; step++)
+        {
+            Time.realtimeSinceStartup = step * 2f;
+            host.Send(new byte[] { 37 });
+            client.Send(new byte[] { 37 });
+            SteamClient.SteamId = 2;
+            client.Pump();
+            while (client.Receive(out _)) { }
+            SteamClient.SteamId = 1;
+            host.Pump();
+            while (host.Receive(out _)) { }
+        }
+        Assert(!host.Closed && !client.Closed && host.Ready && client.Ready,
+               "KeepAlive (37) prevents 20s lobby timeout");
         SteamNetworkingSockets.TriggerHostDisconnect();
         SteamClient.SteamId = 1;
         host.Pump();

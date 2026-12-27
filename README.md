@@ -1,8 +1,8 @@
 # People Playground Multiplayer Better
 
-**PlayLink 2.7** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
+**PlayLink 2.8** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
 
-**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.7.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
+**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.8.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
 ## Install once
 
@@ -11,7 +11,7 @@
 
 ## Update or roll back
 
-**PlayLink-Manager.exe** is a permanent launcher/updater you never need to redownload manually. Keep your copy anywhere or open **F4 → Manage updates** in a map. Opening the manager checks this repository's latest stable release on GitHub. Click **Update** (or **Install**) to download the latest PlayLink release. If the game is open, click **Update on exit** and leave the manager open while you save and close the game. You can cancel before the game closes.
+**PlayLink-Manager.exe** is a permanent launcher/updater you never need to redownload manually. Keep your copy anywhere or open **F4 → Manage Updates** from the Main Menu or inside a map. Opening the manager checks this repository's latest stable release on GitHub. Click **Update** (or **Install**) to download the latest PlayLink release. If the game is open, click **Update on exit** and leave the manager open while you save and close the game. You can cancel before the game closes.
 
 Every update replaces the PlayLink plugin and self-updates both `Mods\PlayLink\PlayLink-Manager.exe` and the permanent `PlayLink-Manager.exe` you ran (even if you moved or renamed it), cleaning up its old binary automatically on next launch. If a future People Playground update changes the game build, clicking **Update** automatically self-updates and relaunches the manager for the new build first. The manager checks the GitHub asset size, SHA-256 digest and assembly version. It keeps one previous plugin version. Choose **Restore previous** with the game closed to switch back. Both players should run the same version.
 
@@ -20,12 +20,12 @@ The manager is unsigned. It runs only when opened and needs GitHub access for ne
 ## Invite a friend
 
 1. Both players need People Playground **1.28.81**, Steam build **27681857**, their own Steam accounts, and the same PlayLink version.
-2. Start People Playground from Steam on both PCs.
-3. Both players open the same map. Start with **Default** and leave the guest map empty.
-4. Press **F4** and choose **Host private Steam lobby**. Use **Invite from friends list** or **Steam overlay**. The guest should already have PlayLink open before accepting the invite.
-5. The guest accepts in Steam or clicks **Join Steam invite** in PlayLink. Wait for **Steam connected** before spawning. Steam sessions use **SteamNetworkingSockets** with Steam Datagram Relay (SDR) so friends connect without a VPN or port forwarding. A private lobby ID alone may be insufficient without an invite.
+2. Start People Playground from Steam on both PCs — stay right in the **Main Menu** (no need to pick a map beforehand!).
+3. On the host PC, click **PlayLink Co-op • F4** in the top-right corner of the Main Menu (or press **F4**) and click **Host Co-op Lobby**. Use **Invite Steam Friend** or **Steam Overlay**.
+4. The guest accepts in Steam (or clicks **Accept Steam Invite** in the PlayLink panel). Once connected, the host clicks **Play** in the Main Menu and chooses any map — the guest automatically loads into the exact same map!
+5. You can also switch maps anytime during a session (or host/join directly from inside a map) — the lobby stays connected across map loads and the guest automatically follows the host. Steam sessions use **SteamNetworkingSockets** with Steam Datagram Relay (SDR) so friends connect without a VPN or port forwarding. A private lobby ID alone may be insufficient without an invite.
 
-If joining fails, verify the map, game version and Steam login. Disconnect before switching maps. For two players on a trusted local network, **Switch to LAN** on both machines and share the host's clipboard invite privately. LAN uses unencrypted TCP on port 28172.
+If joining fails, verify the game version, PlayLink version and Steam login. For two players on a trusted local network, **Switch to LAN** on both machines from the Main Menu and share the host's clipboard invite privately. LAN uses unencrypted TCP on port 28172.
 
 ## Cursor players
 
@@ -78,4 +78,4 @@ The network lab starts four hidden copies of the game for about a minute and kee
 
 For a release, match the plugin, assembly and manager versions, then publish the generated `PlayLink-27681857.dll` with the manager, setup alias and ZIP under a stable `vMAJOR.MINOR.PATCH` tag. Older managers use the build-specific DLL for in-place updates.
 
-The test project targets .NET 10 and uses a simulated Steam API. It checks version and map negotiation, lobby membership, frame backpressure and disconnects. Game and loader binaries are excluded from this repository. This project is independent of Studio Minus and Valve.
+The test project targets .NET 10 and uses a simulated Steam API. It checks version negotiation, lobby membership, map-sync/keepalive opcodes, frame backpressure and disconnects. Game and loader binaries are excluded from this repository. This project is independent of Studio Minus and Valve.

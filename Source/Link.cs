@@ -33,7 +33,7 @@ namespace PlayLink
                    (a[0] == 10 || a[0] == 127 || (a[0] == 192 && a[1] == 168) ||
                     (a[0] == 172 && a[1] >= 16 && a[1] <= 31) || (a[0] == 100 && a[1] >= 64 && a[1] <= 127));
         }
-        public void Start(string address, string map, bool host)
+        public void Start(string address, string version, bool host)
         {
             Host = host;
             var parts = address.Trim().Split('/');
@@ -42,7 +42,7 @@ namespace PlayLink
                 (!host && (parts.Length != 2 || parts[1].Length != 32)))
                 throw new Exception("Invalid private address or invite");
             Code = ip + "/" + (host ? Guid.NewGuid().ToString("N") : parts[1]);
-            var hello = Encoding.UTF8.GetBytes("PL9|" + Code + "|" + map);
+            var hello = Encoding.UTF8.GetBytes("PL10|" + Code + "|" + version);
             if (host)
             {
                 server = new TcpListener(ip, Port);
@@ -76,7 +76,7 @@ namespace PlayLink
                                 catch
                                 {
                                     client.Close();
-                                    Status = "Rejected invite or map mismatch";
+                                    Status = "Rejected invite or version mismatch";
                                 }
                             }
                             server.Stop();
@@ -129,7 +129,7 @@ namespace PlayLink
                     }
                     catch
                     {
-                        Fail("Link closed • check map and invite");
+                        Fail("Link closed • check invite and version");
                     }
                 });
         }

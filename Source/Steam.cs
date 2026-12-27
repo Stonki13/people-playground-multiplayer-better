@@ -102,7 +102,7 @@ namespace PlayLink
                 link.HandleSteamPacket(raw, link.pumpNow);
             }
         }
-        public void OpenSteam(ulong id, string map)
+        public void OpenSteam(ulong id, string gameVersion)
         {
             if (!SteamworksInitialiser.IsInitialised || !SteamClient.IsLoggedOn)
                 throw new Exception("Sign in to Steam first");
@@ -117,7 +117,7 @@ namespace PlayLink
             }
             Steam = true;
             Host = id == 0;
-            version = "PL9|" + map;
+            version = "PL10|" + gameVersion;
             deadline = Time.realtimeSinceStartup + 45;
             Status = Host ? "Creating Steam lobby" : "Joining Steam lobby";
             Open(id);
@@ -150,7 +150,7 @@ namespace PlayLink
                     if ((ulong)lobby.Id != id || !lobby.Members.Any(f => f.Id == SteamClient.SteamId))
                         throw new Exception("Invite expired or lobby full");
                     if (lobby.GetData("playlink") != version)
-                        throw new Exception("Check map, game and mod versions");
+                        throw new Exception("Game or PlayLink version mismatch");
                     peerId = lobby.Owner.Id;
                     if (peerId == 0 || peerId == (ulong)SteamClient.SteamId)
                         throw new Exception("Host left");

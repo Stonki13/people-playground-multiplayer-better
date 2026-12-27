@@ -83,6 +83,18 @@ namespace PlayLink
             dragBody = b;
             dragGesture = activeGesture;
             b.BroadcastMessage("OnPlayerDragStart", SendMessageOptions.DontRequireReceiver);
+            ApplyDraggerForce(b);
+        }
+        void ApplyDraggerForce(Rigidbody2D b)
+        {
+            if (!draggerBody || !dragJoint)
+                return;
+            draggerBody.mass = Mathf.Max(0.01f, b.mass * 10f);
+            b.WakeUp();
+            Vector2 delta = Vector2.ClampMagnitude(cursor - draggerBody.position, 80f);
+            draggerBody.AddForce(1950f * draggerBody.mass * delta);
+            if (delta.sqrMagnitude < 1f)
+                draggerBody.velocity *= 0.9f;
         }
         // Matches PPG DragTool unpaused physics so dragging, A/D rotation and gun recoil behave natively.
         internal void UpdateDragger()
@@ -112,11 +124,8 @@ namespace PlayLink
             }
             if (dragBody != b || !dragJoint || !draggerBody || dragGesture != activeGesture)
                 AttachDragger(b);
-            draggerBody.mass = Mathf.Max(0.01f, b.mass * 10f);
+            ApplyDraggerForce(b);
             Vector2 delta = Vector2.ClampMagnitude(cursor - draggerBody.position, 80f);
-            draggerBody.AddForce(1950f * draggerBody.mass * delta);
-            if (delta.sqrMagnitude < 1f)
-                draggerBody.velocity *= 0.9f;
             if (remoteControlRot)
             {
                 var motor = dragJoint.motor;

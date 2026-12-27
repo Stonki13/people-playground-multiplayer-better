@@ -13,6 +13,7 @@ namespace PlayLink
         Texture2D texWarmDark, texWarmHover;
         GUIStyle stWindow, stTitle, stHint, stBanner, stBody, stCardTitle, stCheat;
         GUIStyle stPrimary, stSecondary, stWarmBtn, stCloseBtn, stFooter, stWireBar;
+        GUIStyle stPillDark, stPillMint;
 
         static readonly Color ColInk = new Color(15f / 255f, 20f / 255f, 30f / 255f, 0.97f),
                               ColHeader = new Color(22f / 255f, 29f / 255f, 40f / 255f, 1f),
@@ -169,6 +170,28 @@ namespace PlayLink
                 normal = { background = texBg, textColor = ColMint },
                 padding = new RectOffset(12, 12, 4, 4)
             };
+            stPillDark = new GUIStyle(GUI.skin.button)
+            {
+                fontSize = 12,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleCenter,
+                normal = { background = texHeader, textColor = ColMint },
+                hover = { background = texCardHover, textColor = Color.white },
+                active = { background = texCardActive, textColor = ColMint },
+                focused = { background = texHeader, textColor = ColMint },
+                padding = new RectOffset(12, 12, 4, 4)
+            };
+            stPillMint = new GUIStyle(GUI.skin.button)
+            {
+                fontSize = 12,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleCenter,
+                normal = { background = texMintDark, textColor = ColMint },
+                hover = { background = texCardHover, textColor = ColMintHover },
+                active = { background = texCardActive, textColor = ColMint },
+                focused = { background = texMintDark, textColor = ColMint },
+                padding = new RectOffset(12, 12, 4, 4)
+            };
         }
 
         void ClearMenuAssets()
@@ -184,14 +207,41 @@ namespace PlayLink
             texMint = texMintHover = texMintActive = texMintDark = texWarmDark = texWarmHover = null;
         }
 
+        string PeerLabel()
+        {
+            if (link != null && link.Steam)
+            {
+                string name = link.PeerName;
+                if (!string.IsNullOrWhiteSpace(name))
+                {
+                    name = name.Replace("\n", " ").Replace("\r", " ").Trim();
+                    return name.Length > 18 ? name.Substring(0, 18) : name;
+                }
+            }
+            return Host ? "Guest" : "Host";
+        }
+
         float MenuHeight()
         {
             if (link == null)
                 return lan ? 292f : 284f;
-            if (friends != null && Host && link.InLobby && !started)
+            if (friends != null && Host && link.InLobby && !link.Ready)
                 return 316f;
             if (started)
-                return Guest ? 276f : 216f;
+                return Guest ? 286f : 228f;
+            if (link.Ready)
+            {
+                if (Host)
+                    return 214f;
+                if (loadingMapId != null)
+                    return 194f;
+                if (!string.IsNullOrEmpty(activeMapId))
+                {
+                    bool missing = status != null && status.StartsWith("Missing map:");
+                    return missing ? 198f : 224f;
+                }
+                return InMap ? 220f : 214f;
+            }
             if (Host && link.Steam)
                 return link.InLobby ? 286f : 204f;
             if (Host)
@@ -234,25 +284,69 @@ namespace PlayLink
             }
             catch (Exception)
             {
-                NotificationControllerBehaviour.Show("Open PlayLink-Manager.exe to manage updates.");
+                Notify("Open PlayLink-Manager.exe to manage updates.");
             }
+        }
+
+        void DrawMainMenuPill()
+        {
+            string label;
+            GUIStyle style;
+            Texture2D borderTex = texMint;
+            float width;
+
+            if (link == null && offer != null)
+            {
+                label = "PlayLink  •  Accept Invite";
+                style = stPrimary;
+                width = 212f;
+            }
+            else if (link != null && link.Ready)
+            {
+                label = "PlayLink  •  Connected";
+                style = stPillMint;
+                width = 196f;
+            }
+            else if (link != null)
+            {
+                label = Host ? "PlayLink  •  Lobby Open" : "PlayLink  •  Connecting";
+                style = stWarmBtn;
+                borderTex = texWarmHover;
+                width = 204f;
+            }
+            else
+            {
+                label = "PlayLink Co-op  •  F4";
+                style = stPillDark;
+                width = 186f;
+            }
+
+            var rect = new Rect(Screen.width - width - 18f, 16f, width, 34f);
+            if (GUI.Button(rect, label, style))
+                show = true;
+            GUI.DrawTexture(new Rect(rect.x, rect.y, rect.width, 1), borderTex);
+            GUI.DrawTexture(new Rect(rect.x, rect.yMax - 1, rect.width, 1), borderTex);
+            GUI.DrawTexture(new Rect(rect.x, rect.y, 1, rect.height), borderTex);
+            GUI.DrawTexture(new Rect(rect.xMax - 1, rect.y, 1, rect.height), borderTex);
         }
 
         void OnGUI()
         {
-            if (!Global.main)
-                return;
-            if (started)
+            if (Global.main && started)
                 PaintPointers();
             EnsureMenuStyles();
             if (!show)
             {
-                if (started && mode >= 0 && Guest)
+                if (Global.main && started && mode >= 0 && Guest)
                 {
                     var bar = new Rect(Screen.width * .5f - 210f, 12f, 420f, 28f);
                     DrawBoxBorder(bar, texBg);
                     GUI.Label(bar, Names[mode] + " Wire   •   B: Next   •   Backspace: Drag   •   Del: Cut",
                               stWireBar);
+                }
+                else if (!Global.main)
+                {
+                    DrawMainMenuPill();
                 }
                 return;
             }
@@ -267,7 +361,13 @@ namespace PlayLink
             Texture2D fill = texCard;
             Color textColor = ColGray;
 
-            if (started)
+            if (toast != null && Time.realtimeSinceStartup < toastUntil)
+            {
+                fill = texMintDark;
+                textColor = ColMint;
+                text = toast;
+            }
+            else if (started)
             {
                 fill = texMintDark;
                 textColor = ColMint;
@@ -275,6 +375,47 @@ namespace PlayLink
                        "  •  " + items.Count + " obj  •  " + WireCount + " wires";
                 if (Guest && remotePaused)
                     text += "  •  PAUSED";
+            }
+            else if (link != null && link.Ready)
+            {
+                if (Host)
+                {
+                    if (!InMap)
+                    {
+                        fill = texMintDark;
+                        textColor = ColMint;
+                        text = "Connected to " + PeerLabel() + "  •  Pick any map!";
+                    }
+                    else
+                    {
+                        fill = texWarmDark;
+                        textColor = ColWarm;
+                        string mapLabel = string.IsNullOrEmpty(activeMapName) ? "map" : activeMapName;
+                        text = "Loading " + mapLabel + " on " + PeerLabel() + "'s PC…";
+                    }
+                }
+                else if (loadingMapId != null)
+                {
+                    fill = texWarmDark;
+                    textColor = ColWarm;
+                    string mapLabel = string.IsNullOrEmpty(loadingMapName) ? "map" : loadingMapName;
+                    text = "Auto-loading " + mapLabel + "…";
+                }
+                else if (!string.IsNullOrEmpty(activeMapId))
+                {
+                    fill = texWarmDark;
+                    textColor = ColWarm;
+                    if (status != null && status.StartsWith("Missing map:"))
+                        text = status;
+                    else
+                        text = "Host is on " + activeMapName + "  •  Not in map";
+                }
+                else
+                {
+                    fill = texMintDark;
+                    textColor = ColMint;
+                    text = "Connected to " + PeerLabel() + "  •  Waiting for map…";
+                }
             }
             else if (link != null)
             {
@@ -284,29 +425,27 @@ namespace PlayLink
             }
             else
             {
-                string mapName = CurrentMapLabel();
-                bool ready = Global.main && MapLoaderBehaviour.CurrentMap && CatalogBehaviour.Main;
                 bool hasAlert = !string.IsNullOrEmpty(status) &&
+                                status != "Ready in Main Menu" &&
                                 status != "Choose a map to play" &&
-                                status != "Open the same empty map on both PCs" &&
                                 status != "Offline";
-                if (!ready)
-                {
-                    fill = texWarmDark;
-                    textColor = ColWarm;
-                    text = "Open a map first to host or join co-op";
-                }
-                else if (hasAlert)
+                if (hasAlert)
                 {
                     fill = texWarmDark;
                     textColor = ColWarm;
                     text = status;
                 }
+                else if (InMap)
+                {
+                    fill = texMintDark;
+                    textColor = ColMint;
+                    text = "Ready on " + CurrentMapLabel() + "  •  Offline";
+                }
                 else
                 {
                     fill = texMintDark;
                     textColor = ColMint;
-                    text = "Ready on " + mapName + "  •  Offline";
+                    text = "PlayLink 2.8  •  Main Menu";
                 }
             }
 
@@ -341,7 +480,7 @@ namespace PlayLink
                                 "Invite  •  " + friends[i].Name, stSecondary))
                     continue;
                 bool ok = link.InviteFriend(friends[i].Id);
-                NotificationControllerBehaviour.Show(ok ? "Steam invite sent" : "Invite failed");
+                Notify(ok ? "Steam invite sent" : "Invite failed");
                 friends = null;
                 break;
             }
@@ -358,19 +497,20 @@ namespace PlayLink
         {
             float inner = MenuWidth - 28f;
             float half = (inner - 8f) * 0.5f;
+            float third = (inner - 12f) / 3f;
 
             // Outer border + header bar
             DrawBoxBorder(new Rect(0f, 0f, MenuWidth, panel.height), texBg);
             GUI.DrawTexture(new Rect(1f, 1f, MenuWidth - 2f, 36f), texHeader);
             GUI.DrawTexture(new Rect(1f, 37f, MenuWidth - 2f, 1f), texBorder);
-            GUI.Label(new Rect(14f, 1f, 240f, 36f), "PLAYLINK 2.7  •  CO-OP", stTitle);
+            GUI.Label(new Rect(14f, 1f, 240f, 36f), "PLAYLINK 2.8  •  CO-OP", stTitle);
             GUI.Label(new Rect(270f, 1f, 56f, 36f), "F4", stHint);
             if (GUI.Button(new Rect(MenuWidth - 34f, 7f, 24f, 24f), "×", stCloseBtn))
                 show = false;
 
             DrawStatusBanner();
 
-            if (friends != null && Host && link != null && link.InLobby && !started)
+            if (friends != null && Host && link != null && link.InLobby && !link.Ready)
             {
                 Friends();
                 GUI.DragWindow(new Rect(0f, 0f, MenuWidth - 38f, 37f));
@@ -382,7 +522,7 @@ namespace PlayLink
                 if (!lan)
                 {
                     GUI.Label(new Rect(14f, 88f, inner, 34f),
-                              "Both players open the same map first.\nLeave the guest's map empty before joining.",
+                              "Host or join right here in the Main Menu.\nWhen the host picks a map, your friend loads in automatically.",
                               stBody);
                     if (GUI.Button(new Rect(14f, 128f, inner, 40f), "Host Co-op Lobby", stPrimary))
                         SteamStart(0);
@@ -409,7 +549,7 @@ namespace PlayLink
                 else
                 {
                     GUI.Label(new Rect(14f, 88f, inner, 34f),
-                              "Direct LAN on TCP port 28172 (trusted local network).\nBoth players must open the same map first.",
+                              "Direct LAN on TCP port 28172 (trusted local network).\nConnect from Main Menu — guest auto-loads host's map.",
                               stBody);
                     if (GUI.Button(new Rect(14f, 128f, inner, 32f),
                                    "Network IP:  " + addresses[address] + "   ▸", stSecondary))
@@ -426,12 +566,12 @@ namespace PlayLink
                               "After hosting, copy the LAN invite and share it privately.", stFooter);
                 }
             }
-            else if (!started)
+            else if (!link.Ready)
             {
                 if (Host && link.Steam)
                 {
                     GUI.Label(new Rect(14f, 88f, inner, 34f),
-                              "Have your friend open the same empty map,\nthen accept your Steam invite.",
+                              "Invite your friend via Steam. You can wait here or\npick a map anytime — they'll load in automatically.",
                               stBody);
                     if (link.InLobby)
                     {
@@ -445,7 +585,7 @@ namespace PlayLink
                         if (GUI.Button(new Rect(22f + half, 174f, half, 32f), "Copy Lobby ID", stSecondary))
                         {
                             GUIUtility.systemCopyBuffer = link.Code;
-                            NotificationControllerBehaviour.Show("Lobby ID copied to clipboard");
+                            Notify("Lobby ID copied to clipboard");
                         }
                         if (GUI.Button(new Rect(14f, 216f, half, 32f), "Cancel Lobby", stWarmBtn))
                             End("Offline");
@@ -466,13 +606,13 @@ namespace PlayLink
                 else if (Host)
                 {
                     GUI.Label(new Rect(14f, 88f, inner, 34f),
-                              "Share your LAN invite privately with your friend\non the same local network.",
+                              "Share your LAN invite privately. You can wait here\nor pick a map anytime — your friend loads automatically.",
                               stBody);
                     if (GUI.Button(new Rect(14f, 128f, inner, 38f),
                                    "Copy LAN Invite  (" + addresses[address] + ")", stPrimary))
                     {
                         GUIUtility.systemCopyBuffer = link.Code;
-                        NotificationControllerBehaviour.Show("LAN invite copied to clipboard");
+                        Notify("LAN invite copied to clipboard");
                     }
                     if (GUI.Button(new Rect(14f, 176f, half, 32f), "Cancel Host", stWarmBtn))
                         End("Offline");
@@ -482,11 +622,104 @@ namespace PlayLink
                 else
                 {
                     GUI.Label(new Rect(14f, 88f, inner, 40f),
-                              "Connecting to host…\nMake sure your map is empty and matches the host.",
+                              "Connecting to host…\nYou'll load into the host's map automatically.",
                               stBody);
                     if (GUI.Button(new Rect(14f, 140f, half, 32f), "Cancel", stWarmBtn))
                         End("Offline");
                     if (GUI.Button(new Rect(22f + half, 140f, half, 32f), "Manage Updates", stSecondary))
+                        OpenManager();
+                }
+            }
+            else if (!started)
+            {
+                if (Host)
+                {
+                    var card = new Rect(14f, 90f, inner, 68f);
+                    DrawBoxBorder(card, texCard);
+                    if (!InMap)
+                    {
+                        GUI.Label(new Rect(24f, 97f, inner - 20f, 16f), "LOBBY CONNECTED", stCardTitle);
+                        GUI.Label(new Rect(24f, 117f, inner - 20f, 36f),
+                                  "Click Play in the Main Menu and choose any map.\nYour friend will load into the same map automatically.",
+                                  stCheat);
+                    }
+                    else
+                    {
+                        GUI.Label(new Rect(24f, 97f, inner - 20f, 16f), "SYNCING MAP", stCardTitle);
+                        string mapLabel = string.IsNullOrEmpty(activeMapName) ? "the map" : activeMapName;
+                        GUI.Label(new Rect(24f, 117f, inner - 20f, 36f),
+                                  "Waiting for " + PeerLabel() + " to load " + mapLabel + ".\nYou can also switch maps anytime.",
+                                  stCheat);
+                    }
+                    if (GUI.Button(new Rect(14f, 168f, third, 34f), "Hide (F4)", stSecondary))
+                        show = false;
+                    if (GUI.Button(new Rect(20f + third, 168f, third, 34f), "Disconnect", stWarmBtn))
+                        End("Offline");
+                    if (GUI.Button(new Rect(26f + third * 2f, 168f, third, 34f), "Updates", stSecondary))
+                        OpenManager();
+                }
+                else if (loadingMapId != null)
+                {
+                    string mapLabel = string.IsNullOrEmpty(loadingMapName) ? "map" : loadingMapName;
+                    GUI.Label(new Rect(14f, 90f, inner, 46f),
+                              "Auto-loading " + mapLabel + " to match " + PeerLabel() + "…\nThe co-op session will start automatically.",
+                              stBody);
+                    if (GUI.Button(new Rect(14f, 146f, half, 32f), "Disconnect", stWarmBtn))
+                        End("Offline");
+                    if (GUI.Button(new Rect(22f + half, 146f, half, 32f), "Manage Updates", stSecondary))
+                        OpenManager();
+                }
+                else if (!string.IsNullOrEmpty(activeMapId))
+                {
+                    bool missing = status != null && status.StartsWith("Missing map:");
+                    if (missing)
+                    {
+                        GUI.Label(new Rect(14f, 90f, inner, 50f),
+                                  "You don't have \"" + activeMapName + "\" installed.\nAsk the host to choose a vanilla map (like Default).",
+                                  stBody);
+                        if (GUI.Button(new Rect(14f, 150f, half, 32f), "Disconnect", stWarmBtn))
+                            End("Offline");
+                        if (GUI.Button(new Rect(22f + half, 150f, half, 32f), "Manage Updates", stSecondary))
+                            OpenManager();
+                    }
+                    else
+                    {
+                        GUI.Label(new Rect(14f, 88f, inner, 38f),
+                                  PeerLabel() + " is playing on " + activeMapName + ".\nRejoin anytime or wait for them to pick a new map.",
+                                  stBody);
+                        if (GUI.Button(new Rect(14f, 132f, inner, 38f), "Rejoin " + activeMapName, stPrimary))
+                            RejoinHostMap();
+                        if (GUI.Button(new Rect(14f, 178f, half, 32f), "Disconnect", stWarmBtn))
+                            End("Offline");
+                        if (GUI.Button(new Rect(22f + half, 178f, half, 32f), "Manage Updates", stSecondary))
+                            OpenManager();
+                    }
+                }
+                else if (InMap)
+                {
+                    GUI.Label(new Rect(14f, 88f, inner, 38f),
+                              "Connected to " + PeerLabel() + " in the Main Menu.\nWhen they pick a map, you'll load in automatically.",
+                              stBody);
+                    if (GUI.Button(new Rect(14f, 132f, inner, 34f), "Return to Main Menu", stSecondary))
+                        UnityEngine.SceneManagement.SceneManager.LoadScene(0);
+                    if (GUI.Button(new Rect(14f, 174f, half, 32f), "Disconnect", stWarmBtn))
+                        End("Offline");
+                    if (GUI.Button(new Rect(22f + half, 174f, half, 32f), "Manage Updates", stSecondary))
+                        OpenManager();
+                }
+                else
+                {
+                    var card = new Rect(14f, 90f, inner, 68f);
+                    DrawBoxBorder(card, texCard);
+                    GUI.Label(new Rect(24f, 97f, inner - 20f, 16f), "LOBBY CONNECTED", stCardTitle);
+                    GUI.Label(new Rect(24f, 117f, inner - 20f, 36f),
+                              "Waiting for " + PeerLabel() + " to pick a map…\nYou'll load into the map automatically when they start.",
+                              stCheat);
+                    if (GUI.Button(new Rect(14f, 168f, third, 34f), "Hide (F4)", stSecondary))
+                        show = false;
+                    if (GUI.Button(new Rect(20f + third, 168f, third, 34f), "Disconnect", stWarmBtn))
+                        End("Offline");
+                    if (GUI.Button(new Rect(26f + third * 2f, 168f, third, 34f), "Updates", stSecondary))
                         OpenManager();
                 }
             }
@@ -495,29 +728,31 @@ namespace PlayLink
                 float btnY;
                 if (Guest)
                 {
-                    var card = new Rect(14f, 90f, inner, 122f);
+                    var card = new Rect(14f, 90f, inner, 136f);
                     DrawBoxBorder(card, texCard);
                     GUI.Label(new Rect(24f, 97f, inner - 20f, 16f), "GUEST CONTROLS", stCardTitle);
-                    GUI.Label(new Rect(24f, 117f, inner - 20f, 90f),
+                    GUI.Label(new Rect(24f, 117f, inner - 20f, 104f),
                               "Drag: LMB   •   Rotate: A / D  (+Shift fast)\n" +
                               "Fire / Use: F   •   Wires: B   •   Cut wire: RMB → Delete\n" +
                               "Right-click: Walk, Freeze, Resize & Context menu\n" +
-                              "Spawn: Q / E   •   Undo: Z   •   Hide menu: F4",
+                              "Spawn: Q / E   •   Undo: Z   •   Hide menu: F4\n" +
+                              "Switch maps anytime — you follow the host automatically.",
                               stCheat);
-                    btnY = 224f;
+                    btnY = 238f;
                 }
                 else
                 {
-                    var card = new Rect(14f, 90f, inner, 64f);
+                    var card = new Rect(14f, 90f, inner, 78f);
                     DrawBoxBorder(card, texCard);
                     GUI.Label(new Rect(24f, 97f, inner - 20f, 16f), "HOST SESSION ACTIVE", stCardTitle);
-                    GUI.Label(new Rect(24f, 117f, inner - 20f, 34f),
-                              "You run physics & saves. Use your normal controls.\nPress F4 anytime to hide or reopen this menu.",
+                    GUI.Label(new Rect(24f, 117f, inner - 20f, 46f),
+                              "You run physics & saves. Use your normal controls.\n" +
+                              "Switch maps anytime — your friend follows automatically.\n" +
+                              "Press F4 anytime to hide or reopen this menu.",
                               stCheat);
-                    btnY = 166f;
+                    btnY = 180f;
                 }
 
-                float third = (inner - 12f) / 3f;
                 if (GUI.Button(new Rect(14f, btnY, third, 34f), "Hide (F4)", stSecondary))
                     show = false;
                 if (GUI.Button(new Rect(20f + third, btnY, third, 34f), "Disconnect", stWarmBtn))

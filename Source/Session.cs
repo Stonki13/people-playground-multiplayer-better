@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("2.7.1.0")]
+[assembly:System.Reflection.AssemblyVersion("2.8.0.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "2.7.1")]
+    [BepInPlugin("playlink.coop", "PlayLink", "2.8.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -42,6 +42,15 @@ namespace PlayLink
         void Incoming(byte[] frame)
         {
             byte op = frame[0];
+            if (op == KeepAlive)
+                return;
+            if (op == MapSync || op == MapReady || op == Notice)
+            {
+                Read(frame);
+                return;
+            }
+            if (!started || !InMap)
+                return;
             if (Host && (op == Spawn || op == Activate || op == Connect || op == Paste || op == Cut ||
                          op == Edit || op == Remove))
             {
@@ -81,15 +90,40 @@ namespace PlayLink
                 warnedBusy = false;
         }
         bool started, show = false, remotePaused, blocked, clearingAll;
-        string map, status = "Choose a map to play";
+        bool peerMapReady, lobbyLinked;
+        int mapSessionId, loadingMapSession, loadingReadyFrames;
+        string activeMapId = "", activeMapName = "", loadingMapId, loadingMapName;
+        string status = "Ready in Main Menu", toast;
+        float switchStartTime, keepAliveDue, toastUntil;
+        Global activeGlobal, switchingFromGlobal, loadingPrevGlobal, blockedGlobal;
         string[] addresses;
         int address;
         Rect panel = new Rect(-1, 58, MenuWidth, 284);
         const byte Spawn = 1, Remove = 2, State = 3, Move = 4, Activate = 6, Repair = 17;
+        const byte MapSync = 35, MapReady = 36, KeepAlive = 37;
         bool Host => link != null && link.Host;
         bool Guest => link != null && !link.Host;
+        bool InMap => Global.main && MapLoaderBehaviour.CurrentMap && CatalogBehaviour.Main;
         internal int Count => items.Count;
         internal GameObject Root(int id) => items[id].root;
+
+        static void Notify(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return;
+            if (Global.main)
+            {
+                NotificationControllerBehaviour.Show(text);
+                return;
+            }
+            if (Main)
+            {
+                Main.toast = text;
+                Main.toastUntil = Time.realtimeSinceStartup + 3.5f;
+                if (Main.link == null)
+                    Main.status = text;
+            }
+        }
         void Awake()
         {
             Main = this;
@@ -143,7 +177,7 @@ namespace PlayLink
             }
             if (addresses.Length == 0)
                 addresses = new[] { "127.0.0.1" };
-            status = "Open the same empty map on both PCs";
+            status = "Ready in Main Menu";
         }
         bool applying;
         // Replicas still run the game's own scripts. Left alone they strain joints, heal wounds and spread
@@ -169,28 +203,195 @@ namespace PlayLink
         internal void Begin(bool hosting, string text)
         {
             End("Offline");
-            if (!Global.main || !MapLoaderBehaviour.CurrentMap || !CatalogBehaviour.Main)
-            {
-                status = "Enter a map first";
-                return;
-            }
-            if (!hosting && CatalogBehaviour.SpawnedGameObjects.Any(x => x))
-            {
-                status = "Join from an empty map";
-                return;
-            }
-            map = MapLoaderBehaviour.CurrentMap.UniqueIdentity;
+            pending = null;
             link = new Link();
             try
             {
-                link.Start(text, Application.version + "|" + map, hosting);
+                link.Start(text, Application.version, hosting);
             }
             catch (Exception e)
             {
                 End(e.Message);
             }
         }
-        void End(string message)
+        static Map FindMap(string mapId, string mapName)
+        {
+            if (string.IsNullOrEmpty(mapId))
+                return null;
+            if (MapRegistry.TryGetMap(mapId, out var target) && target)
+                return target;
+            foreach (var m in MapRegistry.GetAllMaps())
+            {
+                if (!m)
+                    continue;
+                if (m.UniqueIdentity == mapId || (!string.IsNullOrEmpty(mapName) && m.name == mapName))
+                    return m;
+            }
+            return null;
+        }
+        void SendMapSync()
+        {
+            if (link == null || !link.Ready || !Host)
+                return;
+            Send(MapSync, w =>
+            {
+                w.Write(mapSessionId);
+                w.Write(activeMapId ?? "");
+                w.Write(activeMapName ?? "");
+            });
+        }
+        void SyncHostMap(bool force)
+        {
+            bool inMap = InMap;
+            string curMap = inMap ? (MapLoaderBehaviour.CurrentMap.UniqueIdentity ?? "") : "";
+            if (switchingFromGlobal)
+            {
+                if (inMap && Global.main == switchingFromGlobal &&
+                    Time.realtimeSinceStartup - switchStartTime < 5f)
+                    return;
+                switchingFromGlobal = null;
+            }
+            if (!inMap)
+            {
+                if (force || !string.IsNullOrEmpty(activeMapId) || activeGlobal)
+                {
+                    ResetMapSession();
+                    activeGlobal = null;
+                    activeMapId = "";
+                    activeMapName = "";
+                    mapSessionId = 0;
+                    show = true;
+                    SendMapSync();
+                }
+                return;
+            }
+            bool mapChanged = curMap != activeMapId;
+            bool sceneChanged = activeGlobal != Global.main;
+            if (mapChanged && !sceneChanged && activeGlobal != null)
+            {
+                ResetMapSession();
+                switchingFromGlobal = activeGlobal;
+                switchStartTime = Time.realtimeSinceStartup;
+                activeGlobal = null;
+                activeMapId = "";
+                activeMapName = "";
+                return;
+            }
+            if (force || mapChanged || sceneChanged)
+            {
+                ResetMapSession();
+                activeGlobal = Global.main;
+                activeMapId = curMap;
+                activeMapName = CurrentMapLabel() ?? curMap;
+                mapSessionId++;
+                SendMapSync();
+            }
+        }
+        void LoadGuestMap(Map targetMap, int sessId, string mapId, string mapName)
+        {
+            loadingMapId = mapId;
+            loadingMapName = string.IsNullOrEmpty(mapName) ? mapId : mapName;
+            loadingMapSession = sessId;
+            loadingPrevGlobal = Global.main;
+            loadingReadyFrames = 0;
+            MapLoaderBehaviour.CurrentMap = targetMap;
+            MapLoaderBehaviour.SelectedMap = targetMap;
+            try
+            {
+                if (Global.main)
+                    Global.main.ClosePauseMenu();
+            }
+            catch
+            {
+            }
+            UnityEngine.SceneManagement.SceneManager.LoadScene(1);
+        }
+        internal void RejoinHostMap()
+        {
+            if (!Guest || link == null || !link.Ready || string.IsNullOrEmpty(activeMapId) ||
+                mapSessionId <= 0)
+                return;
+            var target = FindMap(activeMapId, activeMapName);
+            if (!target)
+            {
+                status = "Missing map: " + (string.IsNullOrEmpty(activeMapName) ? activeMapId : activeMapName);
+                return;
+            }
+            ResetMapSession();
+            LoadGuestMap(target, mapSessionId, activeMapId, activeMapName);
+        }
+        void HandleMapSync(int sessId, string mapId, string mapName)
+        {
+            ResetMapSession();
+            activeGlobal = null;
+            mapSessionId = sessId;
+            activeMapId = mapId ?? "";
+            activeMapName = string.IsNullOrEmpty(mapName) ? activeMapId : mapName;
+            if (string.IsNullOrEmpty(activeMapId) || sessId <= 0)
+            {
+                loadingMapId = null;
+                loadingMapName = null;
+                loadingMapSession = 0;
+                loadingPrevGlobal = null;
+                loadingReadyFrames = 0;
+                status = "Waiting for host to choose a map";
+                show = true;
+                return;
+            }
+            var target = FindMap(activeMapId, activeMapName);
+            if (!target)
+            {
+                loadingMapId = null;
+                loadingMapName = null;
+                loadingMapSession = 0;
+                loadingPrevGlobal = null;
+                loadingReadyFrames = 0;
+                status = "Missing map: " + activeMapName;
+                show = true;
+                Tell("Friend is missing map: " + activeMapName);
+                return;
+            }
+            if (InMap && MapLoaderBehaviour.CurrentMap.UniqueIdentity == activeMapId &&
+                !CatalogBehaviour.SpawnedGameObjects.Any(x => x))
+            {
+                loadingMapId = null;
+                loadingMapName = null;
+                loadingMapSession = 0;
+                loadingPrevGlobal = null;
+                loadingReadyFrames = 0;
+                activeGlobal = Global.main;
+                started = true;
+                EnterWorld();
+                show = false;
+                Send(MapReady, w =>
+                {
+                    w.Write(sessId);
+                    w.Write(activeMapId);
+                });
+                return;
+            }
+            LoadGuestMap(target, sessId, activeMapId, activeMapName);
+        }
+        void HandleMapReady(int sessId, string mapId)
+        {
+            if (sessId == 0)
+            {
+                if (started)
+                    ResetMapSession();
+                return;
+            }
+            if (sessId == mapSessionId && mapId == activeMapId && InMap &&
+                Global.main != switchingFromGlobal)
+            {
+                if (started)
+                    ResetMapSession();
+                peerMapReady = true;
+                started = true;
+                EnterWorld();
+                show = false;
+            }
+        }
+        void ResetMapSession()
         {
             try
             {
@@ -198,7 +399,7 @@ namespace PlayLink
             }
             catch (Exception e)
             {
-                Logger.LogWarning("PlayLink End LeaveWorld: " + e.Message);
+                Logger.LogWarning("PlayLink ResetMapSession LeaveWorld: " + e.Message);
             }
             repairs = 0;
             try
@@ -207,7 +408,7 @@ namespace PlayLink
             }
             catch (Exception e)
             {
-                Logger.LogWarning("PlayLink End ReleaseDragger: " + e.Message);
+                Logger.LogWarning("PlayLink ResetMapSession ReleaseDragger: " + e.Message);
             }
             try
             {
@@ -215,7 +416,7 @@ namespace PlayLink
             }
             catch (Exception e)
             {
-                Logger.LogWarning("PlayLink End ResetPointers: " + e.Message);
+                Logger.LogWarning("PlayLink ResetMapSession ResetPointers: " + e.Message);
             }
             dragGroup.Clear();
             gesture = activeGesture = groupGesture = 0;
@@ -225,7 +426,7 @@ namespace PlayLink
             }
             catch (Exception e)
             {
-                Logger.LogWarning("PlayLink End ClearExtras: " + e.Message);
+                Logger.LogWarning("PlayLink ResetMapSession ClearExtras: " + e.Message);
             }
             try
             {
@@ -233,7 +434,7 @@ namespace PlayLink
             }
             catch (Exception e)
             {
-                Logger.LogWarning("PlayLink End ClearWeapons: " + e.Message);
+                Logger.LogWarning("PlayLink ResetMapSession ClearWeapons: " + e.Message);
             }
             try
             {
@@ -241,19 +442,58 @@ namespace PlayLink
             }
             catch (Exception e)
             {
-                Logger.LogWarning("PlayLink End ClearAudio: " + e.Message);
+                Logger.LogWarning("PlayLink ResetMapSession ClearAudio: " + e.Message);
             }
             try
             {
-                if (Guest)
+                if (Guest && Global.main)
                     foreach (var x in items.Values)
                         if (x.root)
                             Erase(x.root);
             }
             catch (Exception e)
             {
-                Logger.LogWarning("PlayLink End Erase: " + e.Message);
+                Logger.LogWarning("PlayLink ResetMapSession Erase: " + e.Message);
             }
+            items.Clear();
+            ids.Clear();
+            commands.Clear();
+            ClearTimeline();
+            started = false;
+            peerMapReady = false;
+            clearingAll = false;
+            applying = false;
+            consecutiveStateErrors = 0;
+            held = -1;
+            serial = 0;
+            warnedBusy = false;
+            try
+            {
+                if (Global.main)
+                {
+                    SelectionController.Main?.ClearSelection();
+                    if (SelectionBoxBehaviour.Main)
+                        SelectionBoxBehaviour.Main.Hide();
+                    var tools = FindObjectOfType<ToolControllerBehaviour>();
+                    if (tools)
+                    {
+                        AccessTools.Field(typeof(ToolControllerBehaviour), "isSelecting")
+                            ?.SetValue(tools, false);
+                        AccessTools.Field(typeof(ToolControllerBehaviour), "isCurrentlyHolding")
+                            ?.SetValue(tools, false);
+                        if (tools.CurrentTool)
+                            tools.CurrentTool.ActiveSingleSelected = null;
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink ResetMapSession Tools: " + e.Message);
+            }
+        }
+        void End(string message)
+        {
+            ResetMapSession();
             try
             {
                 link?.Dispose();
@@ -264,39 +504,21 @@ namespace PlayLink
             }
             link = null;
             friends = null;
-            items.Clear();
-            ids.Clear();
-            started = false;
-            clearingAll = false;
-            applying = false;
-            consecutiveStateErrors = 0;
-            held = -1;
-            serial = 0;
-            commands.Clear();
-            ClearTimeline();
-            warnedBusy = false;
+            lobbyLinked = false;
+            mapSessionId = 0;
+            activeMapId = "";
+            activeMapName = "";
+            loadingMapId = null;
+            loadingMapName = null;
+            loadingMapSession = 0;
+            loadingPrevGlobal = null;
+            loadingReadyFrames = 0;
+            activeGlobal = null;
+            switchingFromGlobal = null;
+            keepAliveDue = 0f;
             try
             {
-                SelectionController.Main?.ClearSelection();
-                if (SelectionBoxBehaviour.Main)
-                    SelectionBoxBehaviour.Main.Hide();
-                var tools = FindObjectOfType<ToolControllerBehaviour>();
-                if (tools)
-                {
-                    AccessTools.Field(typeof(ToolControllerBehaviour), "isSelecting")?.SetValue(tools, false);
-                    AccessTools.Field(typeof(ToolControllerBehaviour), "isCurrentlyHolding")
-                        ?.SetValue(tools, false);
-                    if (tools.CurrentTool)
-                        tools.CurrentTool.ActiveSingleSelected = null;
-                }
-            }
-            catch (Exception e)
-            {
-                Logger.LogWarning("PlayLink End Tools: " + e.Message);
-            }
-            try
-            {
-                if (blocked && Global.main)
+                if (blocked && Global.main && blockedGlobal == Global.main)
                     Global.main.RemoveUiBlocker();
             }
             catch (Exception e)
@@ -304,6 +526,7 @@ namespace PlayLink
                 Logger.LogWarning("PlayLink End UiBlocker: " + e.Message);
             }
             blocked = false;
+            blockedGlobal = null;
             status = message;
         }
         void OnDestroy()
@@ -627,8 +850,10 @@ namespace PlayLink
                         else if (freeze && (flags & 16) == 0)
                             Destroy(freeze);
                         phys.IsWeightless = (flags & 32) != 0;
-                        if (phys.gameObject.layer == 9 || phys.gameObject.layer == 10)
-                            phys.gameObject.layer = (flags & 64) != 0 ? 10 : 9;
+                        int wantLayer = (flags & 64) != 0 ? 10 : 9;
+                        if ((phys.gameObject.layer == 9 || phys.gameObject.layer == 10) &&
+                            phys.gameObject.layer != wantLayer)
+                            Utils.SetLayer(phys.gameObject, wantLayer, true);
                         phys.Charge = charge;
                         phys.BurnProgress = burn;
                         phys.Temperature = temp;
@@ -674,6 +899,28 @@ namespace PlayLink
             using (var r = new BinaryReader(new MemoryStream(data)))
             {
                 byte op = r.ReadByte();
+                if (op == KeepAlive)
+                    return;
+                if (op == Notice)
+                {
+                    string msg = r.ReadString();
+                    if (msg.Length > 120)
+                        msg = msg.Substring(0, 120);
+                    Notify(msg);
+                    return;
+                }
+                if (op == MapSync && Guest)
+                {
+                    HandleMapSync(r.ReadInt32(), r.ReadString(), r.ReadString());
+                    return;
+                }
+                if (op == MapReady && Host)
+                {
+                    HandleMapReady(r.ReadInt32(), r.ReadString());
+                    return;
+                }
+                if (!started || !InMap || (Host && !peerMapReady))
+                    return;
                 if (Host && op == DragSet)
                 {
                     ReadGroup(r);
@@ -724,11 +971,6 @@ namespace PlayLink
                     if (IsAudioOp(op))
                     {
                         ReadAudio(op, r);
-                        return;
-                    }
-                    if (op == Notice)
-                    {
-                        NotificationControllerBehaviour.Show(r.ReadString());
                         return;
                     }
                     if (op >= Shot && op <= Damage)
@@ -873,15 +1115,20 @@ namespace PlayLink
         }
         void FixedUpdate()
         {
-            if (Host && started && Global.main && !Global.main.Paused)
+            if (Host && started && InMap && !Global.main.Paused)
                 FixedDragger();
         }
         void Update()
         {
             if (Input.GetKeyDown(KeyCode.F4))
                 show = !show;
-            if (pending != null && link == null && Global.main && CatalogBehaviour.Main && !lan &&
-                ulong.TryParse(pending, out var invite))
+            if (offerPrompt)
+            {
+                offerPrompt = false;
+                if (link == null)
+                    show = true;
+            }
+            if (pending != null && link == null && !lan && ulong.TryParse(pending, out var invite))
             {
                 pending = null;
                 show = true;
@@ -893,17 +1140,28 @@ namespace PlayLink
                 panel.x = Mathf.Max(0, (Screen.width - panel.width) * .5f);
             panel.x = Mathf.Clamp(panel.x, 0, Mathf.Max(0, Screen.width - panel.width));
             panel.y = Mathf.Clamp(panel.y, 0, Mathf.Max(0, Screen.height - panel.height));
+            if (blocked && (!Global.main || blockedGlobal != Global.main))
+            {
+                blocked = false;
+                blockedGlobal = null;
+            }
             Vector2 mp = Input.mousePosition;
             mp.y = Screen.height - mp.y;
             bool over = Global.main && show && panel.Contains(mp);
             if (over != blocked && Global.main)
             {
                 if (over)
+                {
                     Global.main.AddUiBlocker();
+                    blockedGlobal = Global.main;
+                }
                 else
+                {
                     Global.main.RemoveUiBlocker();
+                    blockedGlobal = null;
+                }
+                blocked = over;
             }
-            blocked = over;
             if (link == null)
                 return;
             if (link.Steam)
@@ -924,21 +1182,70 @@ namespace PlayLink
                 End(link.Status);
                 return;
             }
-            if (!Global.main || !MapLoaderBehaviour.CurrentMap ||
-                map != MapLoaderBehaviour.CurrentMap.UniqueIdentity)
-            {
-                End("Map changed");
-                return;
-            }
             if (!link.Ready)
                 return;
             try
             {
-                if (!started)
+                if (!lobbyLinked)
                 {
-                    started = true;
-                    EnterWorld();
-                    show = false;
+                    lobbyLinked = true;
+                    friends = null;
+                    keepAliveDue = Time.realtimeSinceStartup + 2f;
+                    if (!InMap)
+                        show = true;
+                    if (Host)
+                        SyncHostMap(true);
+                }
+                if (!started && Time.realtimeSinceStartup >= keepAliveDue)
+                {
+                    keepAliveDue = Time.realtimeSinceStartup + 2f;
+                    Send(KeepAlive, _ => { });
+                }
+                if (Host)
+                    SyncHostMap(false);
+                else if (loadingMapId != null)
+                {
+                    if (InMap && Global.main != loadingPrevGlobal &&
+                        MapLoaderBehaviour.CurrentMap.UniqueIdentity == loadingMapId)
+                    {
+                        if (++loadingReadyFrames >= 2)
+                        {
+                            int readySess = loadingMapSession;
+                            string readyMap = loadingMapId;
+                            loadingMapId = null;
+                            loadingMapName = null;
+                            loadingPrevGlobal = null;
+                            loadingReadyFrames = 0;
+                            activeGlobal = Global.main;
+                            started = true;
+                            EnterWorld();
+                            show = false;
+                            Send(MapReady, w =>
+                            {
+                                w.Write(readySess);
+                                w.Write(readyMap);
+                            });
+                        }
+                    }
+                    else
+                    {
+                        loadingReadyFrames = 0;
+                    }
+                }
+                else if (started)
+                {
+                    if (!InMap || Global.main != activeGlobal ||
+                        MapLoaderBehaviour.CurrentMap.UniqueIdentity != activeMapId)
+                    {
+                        ResetMapSession();
+                        activeGlobal = null;
+                        show = true;
+                        Send(MapReady, w =>
+                        {
+                            w.Write(0);
+                            w.Write("");
+                        });
+                    }
                 }
                 for (int i = 0; i < 256 && link.Receive(out var frame); i++)
                 {
@@ -971,6 +1278,8 @@ namespace PlayLink
                         }
                     }
                 }
+                if (!started || !InMap || (Host && !peerMapReady))
+                    return;
                 if (Host)
                 {
                     ProcessActions();
@@ -987,24 +1296,21 @@ namespace PlayLink
                 if (!Host || Time.frameCount == clearedFrame || Time.unscaledTime < next)
                     return;
                 next = Mathf.Max(next + (link.SteamCongested ? 1f / 30 : 1f / 50), Time.unscaledTime);
-                if (Host)
-                {
-                    Scan();
-                    WatchGuns();
-                    SendViews();
-                    WatchWounds();
-                    Send(State, Snapshot, true);
-                }
+                Scan();
+                WatchGuns();
+                SendViews();
+                WatchWounds();
+                Send(State, Snapshot, true);
             }
             catch (Exception e)
             {
                 Logger.LogError(e);
-                End("Sync failed • reopen an empty map");
+                End("Sync failed • reconnect from Main Menu");
             }
         }
         void LateUpdate()
         {
-            if (Guest && started)
+            if (Guest && started && InMap)
             {
                 RenderWorld();
                 DrawViews();
@@ -1014,9 +1320,11 @@ namespace PlayLink
             }
         }
         volatile string pending, offer;
+        volatile bool offerPrompt;
         void Offered(Steamworks.Friend friend, Steamworks.Data.Lobby lobby)
         {
             offer = ((ulong)lobby.Id).ToString();
+            offerPrompt = true;
         }
         Steamworks.Friend[] friends;
         Vector2 scroll;
@@ -1028,21 +1336,10 @@ namespace PlayLink
         internal void SteamStart(ulong id)
         {
             End("Offline");
-            if (!Global.main || !MapLoaderBehaviour.CurrentMap || !CatalogBehaviour.Main)
-            {
-                status = "Enter a map first";
-                return;
-            }
-            if (id != 0 && CatalogBehaviour.SpawnedGameObjects.Any(x => x))
-            {
-                status = "Join from an empty map";
-                return;
-            }
-            map = MapLoaderBehaviour.CurrentMap.UniqueIdentity;
             link = new Link();
             try
             {
-                link.OpenSteam(id, Application.version + "|" + map);
+                link.OpenSteam(id, Application.version);
                 pending = offer = null;
             }
             catch (Exception e)

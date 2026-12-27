@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Linq;
-using System.Security.Cryptography;
 using UnityEngine;
 using HarmonyLib;
 
@@ -11,22 +10,83 @@ namespace PlayLink
     public sealed partial class Session
     {
         const byte Connect = 13, Cut = 14, Paste = 15, Notice = 16;
-        static readonly Type[] Tools = { typeof(CableWireTool),   typeof(RigidWireTool),
-                                         typeof(FixedCableTool),  typeof(UseWireTool),
-                                         typeof(EnergyWireTool),  typeof(SpringWireTool),
-                                         typeof(BlueUseWireTool), typeof(RedUseWireTool),
-                                         typeof(BloodWireTool),   typeof(CopperWireTool) };
-        static readonly string[] Names = { "Cable",  "Rigid", "Fixed", "Activation", "Power",
-                                           "Spring", "Blue",  "Red",   "Blood",      "Copper" };
+        // Keep indices 0..9 identical for NetworkLab compatibility.
+        static readonly Type[] Tools = {
+            typeof(CableWireTool),              // 0
+            typeof(RigidWireTool),              // 1
+            typeof(FixedCableTool),             // 2
+            typeof(UseWireTool),                // 3
+            typeof(EnergyWireTool),             // 4
+            typeof(SpringWireTool),             // 5
+            typeof(BlueUseWireTool),            // 6
+            typeof(RedUseWireTool),             // 7
+            typeof(BloodWireTool),              // 8
+            typeof(CopperWireTool),             // 9
+            typeof(SteelBindingTool),           // 10
+            typeof(WoodenBindingTool),          // 11
+            typeof(ChainWireTool),              // 12
+            typeof(RopeTool),                   // 13
+            typeof(WoodStrutTool),              // 14
+            typeof(HeatPipeTool),               // 15
+            typeof(BandageWireTool),            // 16
+            typeof(StrongSpringWireTool),       // 17
+            typeof(DestructibleSpringWireTool), // 18
+            typeof(DestructibleUseWireTool),    // 19
+            typeof(DestructibleBlueUseWireTool),// 20
+            typeof(DestructibleRedUseWireTool), // 21
+            typeof(PhaseLinkTool),              // 22
+            typeof(ActivationLinkTool),         // 23
+            typeof(PinTool),                    // 24
+            typeof(WoodPinTool)                 // 25
+        };
+        static readonly string[] Names = {
+            "Cable",        "Rigid",          "Fixed",       "Activation",     "Power",
+            "Spring",       "Blue",           "Red",         "Blood",          "Copper",
+            "Steel Binding","Wood Binding",   "Chain",       "Rope",           "Wood Strut",
+            "Heat Pipe",    "Bandage",        "Strong Spring","Destr. Spring", "Destr. Activation",
+            "Destr. Blue",  "Destr. Red",     "Phase Link",  "Activation Link","Pin",
+            "Wood Pin"
+        };
+
         readonly Dictionary<int, LineRenderer> lines = new Dictionary<int, LineRenderer>();
         readonly Dictionary<int, WireBehaviour> wires = new Dictionary<int, WireBehaviour>();
         readonly List<WireBehaviour> found = new List<WireBehaviour>();
+
+        readonly Dictionary<int, LineRenderer> deviceLines = new Dictionary<int, LineRenderer>();
+        readonly Dictionary<int, LinkDeviceBehaviour> deviceLinks = new Dictionary<int, LinkDeviceBehaviour>();
+        readonly Dictionary<int, PathSample> devicePaths = new Dictionary<int, PathSample>();
+        readonly List<LinkDeviceBehaviour> foundDevices = new List<LinkDeviceBehaviour>();
+
+        sealed class PinVisual
+        {
+            public GameObject go;
+            public SpriteRenderer sr;
+            public Attachment attach;
+            public string spritePath;
+        }
+        readonly Dictionary<int, PinVisual> pinVisuals = new Dictionary<int, PinVisual>();
+        readonly Dictionary<int, PinBehaviour> pins = new Dictionary<int, PinBehaviour>();
+        readonly List<PinBehaviour> foundPins = new List<PinBehaviour>();
+        readonly Dictionary<string, Sprite> pinSprites = new Dictionary<string, Sprite>(StringComparer.Ordinal);
+
+        static readonly System.Reflection.FieldInfo
+            linkLineField = AccessTools.Field(typeof(LinkDeviceBehaviour), "lineRenderer");
         Material lineMaterial;
         LineRenderer preview;
         int mode = -1, startId = -1, startPart;
         Vector2 startAnchor;
         float refresh;
         internal int WireCount => Host ? wires.Count : lines.Count;
+
+        static bool IsFixedTool(Type t) => typeof(FixedWireTool).IsAssignableFrom(t);
+        static bool IsSpringTool(Type t) => typeof(SpringJointWireTool).IsAssignableFrom(t);
+        static bool IsLinkDeviceTool(Type t) => typeof(LinkDeviceTool).IsAssignableFrom(t);
+        static bool IsPinTool(Type t) => typeof(PinTool).IsAssignableFrom(t);
+        static bool RequiresSecondBody(Type t) =>
+            IsLinkDeviceTool(t) || typeof(UseWireTool).IsAssignableFrom(t) ||
+            typeof(EnergyWireTool).IsAssignableFrom(t) || typeof(BloodWireTool).IsAssignableFrom(t) ||
+            typeof(CopperWireTool).IsAssignableFrom(t) || typeof(HeatPipeTool).IsAssignableFrom(t);
+
         LineRenderer NewLine(string name)
         {
             if (!lineMaterial)
@@ -39,27 +99,73 @@ namespace PlayLink
             line.numCapVertices = 3;
             return line;
         }
+
+        Sprite ResolvePinSprite(string path)
+        {
+            if (string.IsNullOrEmpty(path))
+                path = "Sprites/Pin";
+            if (path.Length > 128)
+                path = "Sprites/Pin";
+            if (pinSprites.TryGetValue(path, out var s) && s)
+                return s;
+            s = Resources.Load<Sprite>(path);
+            if (!s && path != "Sprites/Pin")
+                s = Resources.Load<Sprite>("Sprites/Pin");
+            pinSprites[path] = s;
+            return s;
+        }
+
         void CollectWires()
         {
             if (Time.unscaledTime < refresh)
                 return;
             refresh = Time.unscaledTime + .12f;
             wires.Clear();
+            deviceLinks.Clear();
+            pins.Clear();
             foreach (var x in items.Values)
             {
                 if (!x.root)
                     continue;
-                x.root.GetComponentsInChildren(false, found);
-                foreach (var wire in found)
+                if (wires.Count < 512)
                 {
-                    if (!wire || !wire.lineRenderer || !wire.lineRenderer.enabled)
-                        continue;
-                    wires[wire.GetInstanceID()] = wire;
-                    if (wires.Count >= 512)
-                        return;
+                    x.root.GetComponentsInChildren(false, found);
+                    foreach (var wire in found)
+                    {
+                        if (!wire || !wire.lineRenderer || !wire.lineRenderer.enabled)
+                            continue;
+                        wires[wire.GetInstanceID()] = wire;
+                        if (wires.Count >= 512)
+                            break;
+                    }
+                }
+                if (deviceLinks.Count < 256)
+                {
+                    x.root.GetComponentsInChildren(false, foundDevices);
+                    foreach (var dev in foundDevices)
+                    {
+                        if (!dev || !dev.Other)
+                            continue;
+                        deviceLinks[dev.GetInstanceID()] = dev;
+                        if (deviceLinks.Count >= 256)
+                            break;
+                    }
+                }
+                if (pins.Count < 256)
+                {
+                    x.root.GetComponentsInChildren(false, foundPins);
+                    foreach (var pin in foundPins)
+                    {
+                        if (!pin)
+                            continue;
+                        pins[pin.GetInstanceID()] = pin;
+                        if (pins.Count >= 256)
+                            break;
+                    }
                 }
             }
         }
+
         // Send the attachment in body space. The sampled path preserves sag and shape,
         // but the joint endpoints must follow the poses actually drawn on the guest.
         struct Attachment
@@ -81,9 +187,11 @@ namespace PlayLink
             public string style;
             public float pulse;
             public MaterialPropertyBlock block;
+            public bool visible = true;
         }
         readonly Dictionary<int, PathSample> paths = new Dictionary<int, PathSample>();
         readonly Dictionary<Rigidbody2D, Attachment> bodyRefs = new Dictionary<Rigidbody2D, Attachment>();
+
         void WriteAttachment(BinaryWriter w, Rigidbody2D body, Vector2 local)
         {
             if (!body || !bodyRefs.TryGetValue(body, out var value))
@@ -100,12 +208,16 @@ namespace PlayLink
             int id = r.ReadInt32();
             return id == 0 ? default : new Attachment { id = id, index = r.ReadInt32(), local = Point(r) };
         }
-        void RenderWires()
+
+        void RenderLineSet(Dictionary<int, LineRenderer> set, Dictionary<int, PathSample> sampleMap)
         {
-            foreach (var pair in lines)
+            foreach (var pair in set)
             {
                 var line = pair.Value;
-                if (!line || !paths.TryGetValue(pair.Key, out var path))
+                if (!line || !sampleMap.TryGetValue(pair.Key, out var path))
+                    continue;
+                line.enabled = path.visible;
+                if (!path.visible || line.positionCount < 2 || path.samples < 2)
                     continue;
                 int last = line.positionCount - 1;
                 int sampleLast = path.samples - 1;
@@ -124,6 +236,28 @@ namespace PlayLink
                 line.SetPosition(last, b);
             }
         }
+
+        void RenderWires()
+        {
+            RenderLineSet(lines, paths);
+            RenderLineSet(deviceLines, devicePaths);
+            foreach (var pair in pinVisuals)
+            {
+                var pv = pair.Value;
+                if (!pv.go || !pv.sr)
+                    continue;
+                if (pv.attach.id != 0 && Body(pv.attach.id, pv.attach.index, out var b))
+                {
+                    pv.go.SetActive(true);
+                    pv.go.transform.position = b.transform.TransformPoint(pv.attach.local);
+                }
+                else
+                {
+                    pv.go.SetActive(false);
+                }
+            }
+        }
+
         readonly Dictionary<string, Material> styles = new Dictionary<string, Material>();
         MaterialPropertyBlock wireProperties;
         Material WireStyle(string name)
@@ -148,13 +282,13 @@ namespace PlayLink
             w.Write((bool)logic);
             if (!logic)
                 return;
-            w.Write(logic.Color.r);
-            w.Write(logic.Color.g);
-            w.Write(logic.Color.b);
+            w.Write(Finite(logic.Color.r, 2f));
+            w.Write(Finite(logic.Color.g, 2f));
+            w.Write(Finite(logic.Color.b, 2f));
             if (wireProperties == null)
                 wireProperties = new MaterialPropertyBlock();
             line.GetPropertyBlock(wireProperties);
-            w.Write(wireProperties.GetFloat("_Timestamp"));
+            w.Write(Finite(wireProperties.GetFloat("_Timestamp"), 1e9f));
         }
         void ReadStyle(BinaryReader r, LineRenderer line, PathSample path, int samples)
         {
@@ -183,16 +317,9 @@ namespace PlayLink
             path.pulse = stamp;
             line.SetPropertyBlock(path.block);
         }
-        void WriteWires(BinaryWriter w)
+
+        void RebuildBodyRefs()
         {
-            CollectWires();
-            var live = wires
-                           .Where(p => p.Value && p.Value.lineRenderer && p.Value.lineRenderer.enabled &&
-                                       p.Value.lineRenderer.positionCount >= 2)
-                           .ToArray();
-            w.Write(live.Length);
-            if (live.Length == 0)
-                return;
             bodyRefs.Clear();
             foreach (var item in items)
                 for (int i = 0; i < item.Value.bodies.Length; i++)
@@ -201,6 +328,25 @@ namespace PlayLink
                     if (body)
                         bodyRefs[body] = new Attachment { id = item.Key, index = i };
                 }
+        }
+
+        void WriteWires(BinaryWriter w)
+        {
+            CollectWires();
+            var live = wires
+                           .Where(p => p.Value && p.Value.lineRenderer && p.Value.lineRenderer.enabled &&
+                                       p.Value.lineRenderer.positionCount >= 2)
+                           .ToArray();
+            var liveDevices = deviceLinks
+                                  .Where(p => p.Value && p.Value.Other)
+                                  .ToArray();
+            var livePins = pins.Where(p => p.Value).ToArray();
+
+            if (live.Length > 0 || liveDevices.Length > 0 || livePins.Length > 0)
+                RebuildBodyRefs();
+
+            // 1. WireBehaviour entries
+            w.Write(live.Length);
             foreach (var p in live)
             {
                 var line = p.Value.lineRenderer;
@@ -215,7 +361,7 @@ namespace PlayLink
                 w.Write(color.g);
                 w.Write(color.b);
                 w.Write(color.a);
-                w.Write(line.widthMultiplier);
+                w.Write(Finite(line.widthMultiplier, 2f));
                 var joint = p.Value.untypedJoint;
                 if (joint)
                 {
@@ -238,9 +384,60 @@ namespace PlayLink
                     Point(w, line.useWorldSpace ? v : line.transform.TransformPoint(v));
                 }
             }
+
+            // 2. LinkDeviceBehaviour entries (PhaseLink, ActivationLink)
+            w.Write(liveDevices.Length);
+            foreach (var p in liveDevices)
+            {
+                var dev = p.Value;
+                var line = linkLineField?.GetValue(dev) as LineRenderer;
+                w.Write(p.Key);
+                bool visible = line && line.enabled && line.positionCount >= 2;
+                w.Write(visible);
+                string matName = line && line.sharedMaterial
+                                     ? line.sharedMaterial.name.Replace(" (Instance)", "")
+                                     : "";
+                w.Write(matName);
+                w.Write(line ? line.sortingLayerID : 0);
+                w.Write((short)(line ? line.sortingOrder : 0));
+                Color32 color = line ? (Color32)line.startColor : new Color32(255, 255, 255, 255);
+                w.Write(color.r);
+                w.Write(color.g);
+                w.Write(color.b);
+                w.Write(color.a);
+                w.Write(Finite(line ? line.widthMultiplier : 0.05f, 2f));
+                var bodyA = dev.GetComponent<Rigidbody2D>();
+                var bodyB = dev.Other.GetComponent<Rigidbody2D>();
+                WriteAttachment(w, bodyA, dev.LocalOffset);
+                WriteAttachment(w, bodyB, dev.OtherLocalOffset);
+                Vector2 worldA = dev.transform.TransformPoint(dev.LocalOffset);
+                Vector2 worldB = dev.Other.transform.TransformPoint(dev.OtherLocalOffset);
+                Point(w, worldA);
+                Point(w, worldB);
+            }
+
+            // 3. PinBehaviour entries (Pin, WoodPin)
+            w.Write(livePins.Length);
+            foreach (var p in livePins)
+            {
+                var pin = p.Value;
+                w.Write(p.Key);
+                var body = pin.GetComponent<Rigidbody2D>();
+                WriteAttachment(w, body, pin.LocalAnchor);
+                w.Write(string.IsNullOrEmpty(pin.PinSpritePath) ? "Sprites/Pin" : pin.PinSpritePath);
+                var sr = pin.SpriteRenderer;
+                w.Write(sr ? sr.sortingLayerID : 0);
+                w.Write((short)(sr ? sr.sortingOrder : 10));
+                w.Write(sr ? sr.enabled : true);
+                Vector3 ls = pin.SpriteChild ? pin.SpriteChild.lossyScale : Vector3.one;
+                w.Write(Finite(ls.x, 10f));
+                w.Write(Finite(ls.y, 10f));
+            }
         }
+
         void ReadWires(BinaryReader r)
         {
+            // 1. WireBehaviour entries
             var stale = new HashSet<int>(lines.Keys);
             int count = r.ReadInt32();
             if (count < 0 || count > 512)
@@ -256,6 +453,7 @@ namespace PlayLink
                 if (!paths.TryGetValue(id, out var path))
                     paths[id] = path = new PathSample();
                 path.samples = n;
+                path.visible = true;
                 ReadStyle(r, line, path, n);
                 int layer = r.ReadInt32();
                 if (SortingLayer.IsValid(layer))
@@ -271,11 +469,115 @@ namespace PlayLink
             }
             foreach (int id in stale)
             {
-                Destroy(lines[id].gameObject);
+                if (lines[id])
+                    Destroy(lines[id].gameObject);
                 lines.Remove(id);
                 paths.Remove(id);
             }
+
+            if (r.BaseStream.Position >= r.BaseStream.Length)
+                return;
+
+            // 2. LinkDeviceBehaviour entries
+            var staleDev = new HashSet<int>(deviceLines.Keys);
+            int devCount = r.ReadInt32();
+            if (devCount < 0 || devCount > 256)
+                throw new IOException();
+            for (int i = 0; i < devCount; i++)
+            {
+                int id = r.ReadInt32();
+                bool visible = r.ReadBoolean();
+                string matName = r.ReadString();
+                int layer = r.ReadInt32();
+                short order = r.ReadInt16();
+                var color = new Color32(r.ReadByte(), r.ReadByte(), r.ReadByte(), r.ReadByte());
+                float width = Mathf.Clamp(Number(r), .01f, 2f);
+                var attachA = ReadAttachment(r);
+                var attachB = ReadAttachment(r);
+                var worldA = Point(r);
+                var worldB = Point(r);
+                if (!deviceLines.TryGetValue(id, out var line))
+                {
+                    line = NewLine("Remote link");
+                    line.positionCount = 2;
+                    deviceLines[id] = line;
+                }
+                staleDev.Remove(id);
+                if (!devicePaths.TryGetValue(id, out var path))
+                    devicePaths[id] = path = new PathSample();
+                path.visible = visible;
+                path.samples = 2;
+                if (path.style != matName)
+                {
+                    line.sharedMaterial = WireStyle(matName);
+                    path.style = matName;
+                }
+                if (SortingLayer.IsValid(layer))
+                    line.sortingLayerID = layer;
+                line.sortingOrder = order;
+                line.startColor = line.endColor = color;
+                line.widthMultiplier = width;
+                line.positionCount = 2;
+                path.a = attachA;
+                path.b = attachB;
+                path.vertices[0] = worldA;
+                path.vertices[1] = worldB;
+            }
+            foreach (int id in staleDev)
+            {
+                if (deviceLines[id])
+                    Destroy(deviceLines[id].gameObject);
+                deviceLines.Remove(id);
+                devicePaths.Remove(id);
+            }
+
+            if (r.BaseStream.Position >= r.BaseStream.Length)
+                return;
+
+            // 3. PinBehaviour entries
+            var stalePins = new HashSet<int>(pinVisuals.Keys);
+            int pinCount = r.ReadInt32();
+            if (pinCount < 0 || pinCount > 256)
+                throw new IOException();
+            for (int i = 0; i < pinCount; i++)
+            {
+                int id = r.ReadInt32();
+                var attach = ReadAttachment(r);
+                string spritePath = r.ReadString();
+                int layer = r.ReadInt32();
+                short order = r.ReadInt16();
+                bool enabled = r.ReadBoolean();
+                float sx = Mathf.Clamp(Number(r, 10f), -10f, 10f);
+                float sy = Mathf.Clamp(Number(r, 10f), -10f, 10f);
+                if (!pinVisuals.TryGetValue(id, out var pv))
+                {
+                    var go = new GameObject("Remote pin");
+                    var sr = go.AddComponent<SpriteRenderer>();
+                    pv = new PinVisual { go = go, sr = sr };
+                    pinVisuals[id] = pv;
+                }
+                stalePins.Remove(id);
+                pv.attach = attach;
+                if (pv.spritePath != spritePath)
+                {
+                    pv.spritePath = spritePath;
+                    pv.sr.sprite = ResolvePinSprite(spritePath);
+                }
+                if (SortingLayer.IsValid(layer))
+                    pv.sr.sortingLayerID = layer;
+                pv.sr.sortingOrder = order;
+                pv.sr.enabled = enabled;
+                if (Mathf.Abs(sx) > 0.001f && Mathf.Abs(sy) > 0.001f)
+                    pv.go.transform.localScale = new Vector3(sx, sy, 1f);
+            }
+            foreach (int id in stalePins)
+            {
+                if (pinVisuals[id].go)
+                    Destroy(pinVisuals[id].go);
+                pinVisuals.Remove(id);
+            }
         }
+
         internal void RequestWire(int type, int a, int ai, Vector2 anchor, int b, int bi, Vector2 other)
         {
             Send(Connect, w =>
@@ -303,37 +605,137 @@ namespace PlayLink
             var anchor = Point(r);
             int b = r.ReadInt32(), bi = r.ReadInt32();
             var end = Point(r);
-            if (kind < 0 || kind >= Tools.Length || wires.Count >= 512 || !Body(a, ai, out var from) ||
-                anchor.magnitude > 50)
+            if (kind < 0 || kind >= Tools.Length || !Body(a, ai, out var from) || anchor.magnitude > 50)
+                return;
+            Type toolType = Tools[kind];
+            if (IsPinTool(toolType))
+            {
+                if (pins.Count >= 256)
+                    return;
+                AttachPin(toolType, from, anchor);
+                return;
+            }
+            if (IsLinkDeviceTool(toolType))
+            {
+                if (deviceLinks.Count >= 256 || b == -1 || !Body(b, bi, out var target) || target == from ||
+                    end.magnitude > 50)
+                    return;
+                AttachLinkDevice(toolType, from, anchor, target, end);
+                return;
+            }
+            if (wires.Count >= 512)
                 return;
             Rigidbody2D to = null;
             if (b != -1 && (!Body(b, bi, out to) || to == from || end.magnitude > 50))
                 return;
-            if (!to && (kind == 3 || kind == 4 || kind >= 6))
+            if (!to && RequiresSecondBody(toolType))
                 return;
             Attach(kind, from, anchor, to, end);
         }
+
+        void AttachPin(Type toolType, Rigidbody2D from, Vector2 anchor)
+        {
+            var physA = from.GetComponent<PhysicalBehaviour>();
+            if (!physA)
+                return;
+            var toolObject = new GameObject("PlayLink pin tool");
+            try
+            {
+                var tool = (PinTool)toolObject.AddComponent(toolType);
+                Vector2 worldPos = from.transform.TransformPoint(anchor);
+                PhysicalBehaviour physB = null;
+                var hits = Physics2D.OverlapPointAll(worldPos);
+                for (int i = 0; i < hits.Length; i++)
+                {
+                    var h = hits[i];
+                    if (!h || !h.attachedRigidbody || h.attachedRigidbody == from)
+                        continue;
+                    var candidate = h.attachedRigidbody.GetComponent<PhysicalBehaviour>();
+                    if (candidate && candidate.Selectable && !candidate.isDisintegrated)
+                    {
+                        physB = candidate;
+                        break;
+                    }
+                }
+                float breakThreshold =
+                    (float)AccessTools.Method(toolType, "GetBreakingThreshold").Invoke(tool, null);
+                tool.CreatePin(anchor, physA, physB, breakThreshold);
+                refresh = 0;
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning(e);
+                Tell("Pin placement failed");
+            }
+            finally
+            {
+                Destroy(toolObject);
+            }
+        }
+
+        void AttachLinkDevice(Type toolType, Rigidbody2D from, Vector2 anchor, Rigidbody2D to, Vector2 end)
+        {
+            var physA = from.GetComponent<PhysicalBehaviour>();
+            var physB = to.GetComponent<PhysicalBehaviour>();
+            if (!physA || !physB)
+                return;
+            var toolObject = new GameObject("PlayLink link tool");
+            try
+            {
+                var tool = toolObject.AddComponent(toolType);
+                var method = AccessTools.Method(toolType, "OnLinkCreate");
+                method.Invoke(tool, new object[] { anchor, end, physA, physB });
+                refresh = 0;
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning(e);
+                Tell("Link creation failed");
+            }
+            finally
+            {
+                Destroy(toolObject);
+            }
+        }
+
         void Attach(int kind, Rigidbody2D from, Vector2 anchor, Rigidbody2D to, Vector2 end,
                     float distance = 0, float strength = 2)
         {
+            var toolType = Tools[kind];
             var toolObject = new GameObject("PlayLink wire tool");
             AnchoredJoint2D joint = null;
             try
             {
-                var tool = toolObject.AddComponent(Tools[kind]);
-                if (kind == 2)
+                var tool = toolObject.AddComponent(toolType);
+                bool isFixed = IsFixedTool(toolType);
+                bool isSpring = IsSpringTool(toolType);
+                if (isFixed)
                     joint = from.gameObject.AddComponent<FixedJoint2D>();
-                else if (kind == 5)
+                else if (isSpring)
                     joint = from.gameObject.AddComponent<SpringJoint2D>();
                 else
                     joint = from.gameObject.AddComponent<DistanceJoint2D>();
-                joint.autoConfigureConnectedAnchor = false;
-                joint.anchor = anchor;
-                joint.connectedBody = to;
-                joint.connectedAnchor = end;
-                joint.enableCollision = true;
+
                 Vector2 world = to ? (Vector2)to.transform.TransformPoint(end) : end;
                 float length = Vector2.Distance(from.transform.TransformPoint(anchor), world);
+
+                joint.anchor = anchor;
+                joint.enableCollision = true;
+                if (isFixed && to)
+                {
+                    // Exact match to PPG FixedWireTool.OnDeselect: auto-configure connectedAnchor
+                    // BEFORE assigning connectedBody so Box2D locks the current relative offset
+                    // instead of teleporting the object onto body B's anchor!
+                    joint.autoConfigureConnectedAnchor = true;
+                    joint.connectedBody = to;
+                }
+                else
+                {
+                    joint.autoConfigureConnectedAnchor = false;
+                    joint.connectedBody = to;
+                    joint.connectedAnchor = end;
+                }
+
                 if (joint is DistanceJoint2D d)
                 {
                     d.autoConfigureDistance = false;
@@ -346,9 +748,9 @@ namespace PlayLink
                     s.distance = length;
                     s.frequency = 3;
                 }
-                var method = AccessTools.Method(Tools[kind], "OnJointCreate");
-                method.Invoke(tool, kind == 2 ? new object[] { joint, world } : new object[] { joint });
-                if (kind == 5 && distance > 0 && joint is SpringJoint2D spring)
+                var method = AccessTools.Method(toolType, "OnJointCreate");
+                method.Invoke(tool, isFixed ? new object[] { joint, world } : new object[] { joint });
+                if (isSpring && distance > 0 && joint is SpringJoint2D spring)
                 {
                     spring.distance = Mathf.Clamp(distance, .001f, 128);
                     var cables = from.GetComponents<SpringCableBehaviour>();
@@ -370,14 +772,13 @@ namespace PlayLink
                 Destroy(toolObject);
             }
         }
-        internal int FindWireAt(Vector2 point, float maxDist = .3f)
+
+        static void CheckLineSet(Dictionary<int, LineRenderer> set, Vector2 point, ref float best, ref int key)
         {
-            float best = maxDist;
-            int key = 0;
-            foreach (var pair in lines)
+            foreach (var pair in set)
             {
                 var line = pair.Value;
-                if (!line)
+                if (!line || !line.enabled)
                     continue;
                 for (int i = 1; i < line.positionCount; i++)
                 {
@@ -392,6 +793,26 @@ namespace PlayLink
                     }
                 }
             }
+        }
+
+        internal int FindWireAt(Vector2 point, float maxDist = .3f)
+        {
+            float best = maxDist;
+            int key = 0;
+            CheckLineSet(lines, point, ref best, ref key);
+            CheckLineSet(deviceLines, point, ref best, ref key);
+            foreach (var pair in pinVisuals)
+            {
+                var pv = pair.Value;
+                if (!pv.go || !pv.go.activeSelf)
+                    continue;
+                float dist = Vector2.Distance(point, pv.go.transform.position);
+                if (dist < best)
+                {
+                    key = pair.Key;
+                    best = dist;
+                }
+            }
             return key;
         }
         internal void CutAt(Vector2 point)
@@ -402,17 +823,34 @@ namespace PlayLink
         }
         internal void CutWire(int id)
         {
-            if (!wires.TryGetValue(id, out var wire) || !wire)
+            if (wires.TryGetValue(id, out var wire) && wire)
+            {
+                wire.OnUserDelete();
+                Destroy(wire);
+                wires.Remove(id);
+                refresh = 0;
                 return;
-            wire.OnUserDelete();
-            Destroy(wire);
-            wires.Remove(id);
-            refresh = 0;
+            }
+            if (deviceLinks.TryGetValue(id, out var dev) && dev)
+            {
+                dev.OnUserDelete();
+                Destroy(dev);
+                deviceLinks.Remove(id);
+                refresh = 0;
+                return;
+            }
+            if (pins.TryGetValue(id, out var pin) && pin)
+            {
+                pin.OnUserDelete();
+                Destroy(pin);
+                pins.Remove(id);
+                refresh = 0;
+            }
         }
         void WirePreview()
         {
-            if (!started || !Guest || mode < 0 || blocked || !InputSystem.Held("drag") ||
-                !Body(startId, startPart, out var from))
+            if (!started || !Guest || mode < 0 || mode >= Tools.Length || IsPinTool(Tools[mode]) || blocked ||
+                !InputSystem.Held("drag") || !Body(startId, startPart, out var from))
             {
                 if (preview)
                     preview.enabled = false;
@@ -426,7 +864,7 @@ namespace PlayLink
                 preview.startColor = preview.endColor = new Color(.2f, 1f, .77f, .9f);
             }
             preview.enabled = true;
-            if (mode == 5)
+            if (IsSpringTool(Tools[mode]))
             {
                 preview.sharedMaterial = WireStyle("SpringCable");
                 preview.startColor = preview.endColor = Color.white;
@@ -448,6 +886,15 @@ namespace PlayLink
             if (InputSystem.Down("delete"))
             {
                 CutAt(mouse);
+                return;
+            }
+            if (mode >= 0 && mode < Tools.Length && IsPinTool(Tools[mode]))
+            {
+                if (InputSystem.Down("drag") && Body(id, index, out var pinBody))
+                {
+                    Vector2 pinAnchor = pinBody.transform.InverseTransformPoint(mouse);
+                    RequestWire(mode, id, index, pinAnchor, -1, -1, Vector2.zero);
+                }
                 return;
             }
             if (InputSystem.Down("drag") && Body(id, index, out var a))
@@ -477,6 +924,12 @@ namespace PlayLink
             foreach (var line in lines.Values)
                 if (line)
                     Destroy(line.gameObject);
+            foreach (var line in deviceLines.Values)
+                if (line)
+                    Destroy(line.gameObject);
+            foreach (var pv in pinVisuals.Values)
+                if (pv.go)
+                    Destroy(pv.go);
             if (Guest)
                 foreach (var m in missiles.Values)
                     if (m)
@@ -485,6 +938,12 @@ namespace PlayLink
             wires.Clear();
             lines.Clear();
             paths.Clear();
+            deviceLinks.Clear();
+            deviceLines.Clear();
+            devicePaths.Clear();
+            pins.Clear();
+            pinVisuals.Clear();
+            pinSprites.Clear();
             bodyRefs.Clear();
             hits.Clear();
             resizingBodies.Clear();
