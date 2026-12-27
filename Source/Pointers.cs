@@ -311,7 +311,8 @@ namespace PlayLink
             if ((bits & Down) == 0 || mode >= 0)
             {
                 intent = -1;
-                if ((bits & Down) == 0)
+                // Keep startId alive through the mouse-up frame so Controls() -> WireInput() can complete the wire.
+                if ((bits & Away) != 0 || mode < 0 || ((bits & Down) == 0 && !InputSystem.Up("drag")))
                     startId = -1;
             }
             sbyte turnDir = 0;

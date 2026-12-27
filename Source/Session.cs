@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.0.0.0")]
+[assembly:System.Reflection.AssemblyVersion("3.0.1.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.0.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.0.1")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -552,8 +552,11 @@ namespace PlayLink
                             stream.SetLength(0);
                             w.Write(Appearance);
                         }
+                        var curSprite = s.sprite;
+                        bool hasCustomSprite = curSprite && curSprite != v.prefabSprite;
                         byte flags = (byte)((s.enabled && s.gameObject.activeInHierarchy ? 1 : 0) |
-                                            (s.flipX ? 2 : 0) | (s.flipY ? 4 : 0));
+                                            (s.flipX ? 2 : 0) | (s.flipY ? 4 : 0) |
+                                            (hasCustomSprite ? 8 : 0));
                         w.Write(pair.Key);
                         w.Write((byte)i);
                         w.Write(flags);
@@ -563,6 +566,8 @@ namespace PlayLink
                         w.Write(s.color.g);
                         w.Write(s.color.b);
                         w.Write(s.color.a);
+                        if (hasCustomSprite)
+                            w.Write(curSprite.name ?? "");
                     }
                 }
                 if (stream.Length > 1)

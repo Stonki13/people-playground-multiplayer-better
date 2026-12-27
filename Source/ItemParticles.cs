@@ -28,6 +28,9 @@ namespace PlayLink
         const byte ItemFxJetIntensity = 45;
         const byte ItemFxGenericState = 46;
         const byte ItemFxLineState = 47;
+        const byte ItemFxAcceleratorBall = 48;
+        const byte ItemFxBeamFlash = 49;
+        const byte ItemFxJavelinTakeOff = 50;
 
         // Sub-types for ItemFxMisc (kind 44)
         const byte MiscTankShot = 0;
@@ -66,6 +69,37 @@ namespace PlayLink
         }
 
         readonly Dictionary<int, ItemFxCache> itemFxCaches = new Dictionary<int, ItemFxCache>();
+        readonly HashSet<int> replicaAccelBolts = new HashSet<int>();
+        sealed class BeamFlash
+        {
+            public LineRenderer line;
+            public SpriteRenderer glow;
+            public float until;
+        }
+        readonly List<BeamFlash> beamFlashes = new List<BeamFlash>();
+        readonly Dictionary<JavelinBehaviour, float> javelinLastLengths =
+            new Dictionary<JavelinBehaviour, float>();
+        readonly Dictionary<LaserBehaviour, float> laserLastLengths =
+            new Dictionary<LaserBehaviour, float>();
+        static readonly System.Reflection.FieldInfo
+            javelinCoroThisField = AccessTools.Field(
+                AccessTools.EnumeratorMoveNext(AccessTools.Method(typeof(JavelinMissileBehaviour), "TakeOff"))
+                    ?.DeclaringType,
+                "<>8__1"),
+            beamRepeaterCoroThisField = AccessTools.Field(
+                AccessTools.EnumeratorMoveNext(
+                    AccessTools.Method(typeof(BeamRepeaterBehaviour), "FireCoroutine"))
+                    ?.DeclaringType,
+                "<>4__this"),
+            beamformerCoroThisField = AccessTools.Field(
+                AccessTools.EnumeratorMoveNext(
+                    AccessTools.Method(typeof(BeamformerBehaviour), "BeamRenderRoutine"))
+                    ?.DeclaringType,
+                "<>4__this");
+        static readonly System.Reflection.MethodInfo
+            beamCannonSetupGlowMethod =
+                AccessTools.Method(typeof(BeamCannonBehaviour), "SetupGlowSprite", new[] { typeof(float) });
+
         readonly Dictionary<GameObject, int> hostRocketIds = new Dictionary<GameObject, int>();
         readonly Dictionary<int, GameObject> replicaRockets = new Dictionary<int, GameObject>();
         readonly Dictionary<GameObject, int> hostFireballIds = new Dictionary<GameObject, int>();
@@ -199,6 +233,38 @@ namespace PlayLink
                          finalizer: new HarmonyMethod(typeof(Session), nameof(AfterRocketUpdate)));
             PatchIfFound(patch, AccessTools.Method(typeof(JavelinMissileBehaviour), "TakeOff"),
                          prefix: new HarmonyMethod(typeof(Session), nameof(BeforeJavelinTakeOff)));
+            PatchIfFound(patch,
+                         AccessTools.EnumeratorMoveNext(
+                             AccessTools.Method(typeof(JavelinMissileBehaviour), "TakeOff")),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeJavelinTakeOffStep)),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterJavelinTakeOffStep)));
+            PatchIfFound(patch, AccessTools.Method(typeof(AcceleratorGunBehaviour), "SpawnProjectile",
+                                                   new[] { typeof(float), typeof(float), typeof(float),
+                                                           typeof(float) }),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterAcceleratorSpawn)));
+            PatchIfFound(patch, AccessTools.Method(typeof(AcceleratorBoltBehaviour), "FixedUpdate"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeReplicaAccelFixed)));
+            PatchIfFound(patch, AccessTools.Method(typeof(AcceleratorBoltBehaviour), "OnLightningHit",
+                                                   new[] { typeof(Vector2) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeReplicaAccelLightning)));
+            PatchIfFound(patch, AccessTools.Method(typeof(AcceleratorBoltBehaviour), "OnHit",
+                                                   new[] { typeof(RaycastHit2D) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeReplicaAccelHit)));
+            PatchIfFound(patch,
+                         AccessTools.Method(typeof(BeamCannonBehaviour), "SetupGlowSprite",
+                                            new[] { typeof(float) }),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterBeamCannonGlow)));
+            PatchIfFound(patch,
+                         AccessTools.EnumeratorMoveNext(
+                             AccessTools.Method(typeof(BeamRepeaterBehaviour), "FireCoroutine")),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterBeamRepeaterStep)));
+            PatchIfFound(patch,
+                         AccessTools.EnumeratorMoveNext(
+                             AccessTools.Method(typeof(BeamformerBehaviour), "BeamRenderRoutine")),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterBeamformerStep)));
+            PatchIfFound(patch, AccessTools.Method(typeof(RailgunBehaviour), "GenerateShot",
+                                                   new[] { typeof(Vector2), typeof(Vector2), typeof(float) }),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterRailgunShot)));
             PatchIfFound(patch, AccessTools.Method(typeof(JavelinMissileBehaviour), "FixedUpdate"),
                          prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
             PatchIfFound(patch, AccessTools.Method(typeof(JavelinMissileBehaviour), "OnCollisionEnter2D",
@@ -690,6 +756,172 @@ namespace PlayLink
             return false;
         }
 
+        static System.Reflection.FieldInfo javelinHoistedThisField;
+        static JavelinMissileBehaviour GetJavelinFromTakeOffCoro(object coro)
+        {
+            if (coro == null || javelinCoroThisField == null)
+                return null;
+            var hoisted = javelinCoroThisField.GetValue(coro);
+            if (hoisted == null)
+                return null;
+            if (javelinHoistedThisField == null)
+                javelinHoistedThisField = AccessTools.Field(hoisted.GetType(), "<>4__this");
+            return javelinHoistedThisField?.GetValue(hoisted) as JavelinMissileBehaviour;
+        }
+        static void BeforeJavelinTakeOffStep(object __instance, out bool __state)
+        {
+            __state = false;
+            if (!Online || !Main.Host)
+                return;
+            var jav = GetJavelinFromTakeOffCoro(__instance);
+            if (jav && javelinTakenOffField != null)
+                __state = (bool)javelinTakenOffField.GetValue(jav);
+        }
+        static void AfterJavelinTakeOffStep(object __instance, bool __state)
+        {
+            if (!Online || !Main.Host || __state)
+                return;
+            var jav = GetJavelinFromTakeOffCoro(__instance);
+            if (!jav || javelinTakenOffField == null || !(bool)javelinTakenOffField.GetValue(jav))
+                return;
+            if (Main.TryLocateChildComponent(jav, out int id, out int index))
+            {
+                Main.Send(DebrisFx, w =>
+                                    {
+                                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                                        w.Write(ItemFxJavelinTakeOff);
+                                        w.Write(id);
+                                        w.Write(index);
+                                    });
+            }
+        }
+
+        static void AfterAcceleratorSpawn(AcceleratorGunBehaviour __instance, float __0, float __1,
+                                          float __2, float __3)
+        {
+            if (!Online || !Main.Host || !__instance ||
+                !Main.TryLocateChildComponent(__instance, out int id, out int index))
+                return;
+            Vector2 pos = __instance.BarrelPosition;
+            Vector2 dir = __instance.BarrelDirection;
+            float energy = Finite(__0, 1e6f), radius = Finite(__1, 100f),
+                  speed = Finite(__2, 500f), size = Finite(__3, 20f);
+            Main.Send(DebrisFx, w =>
+                                {
+                                    w.Write(Finite(Time.unscaledTime, 1e9f));
+                                    w.Write(ItemFxAcceleratorBall);
+                                    w.Write(id);
+                                    w.Write(index);
+                                    Point(w, pos);
+                                    Point(w, dir);
+                                    w.Write(energy);
+                                    w.Write(radius);
+                                    w.Write(speed);
+                                    w.Write(size);
+                                });
+        }
+        static bool BeforeReplicaAccelFixed(AcceleratorBoltBehaviour __instance)
+        {
+            if (!Main || !__instance || !Main.replicaAccelBolts.Contains(__instance.GetInstanceID()))
+                return true;
+            if (CameraShakeBehaviour.main)
+                CameraShakeBehaviour.main.Shake(__instance.CameraShakeAmount, __instance.transform.position, 1f);
+            return false;
+        }
+        static bool BeforeReplicaAccelLightning(AcceleratorBoltBehaviour __instance)
+        {
+            return !Main || !__instance || !Main.replicaAccelBolts.Contains(__instance.GetInstanceID());
+        }
+        static bool BeforeReplicaAccelHit(AcceleratorBoltBehaviour __instance, RaycastHit2D __0)
+        {
+            if (!Main || !__instance || !Main.replicaAccelBolts.Contains(__instance.GetInstanceID()))
+                return true;
+            var prefab = __instance.EnergyLevel > 100f ? __instance.LargeImpactEffect : __instance.ImpactEffect;
+            if (prefab)
+            {
+                var fx = Instantiate(prefab, (Vector3)__0.point, Quaternion.identity);
+                fx.transform.up = __0.normal;
+            }
+            Main.replicaAccelBolts.Remove(__instance.GetInstanceID());
+            Destroy(__instance.gameObject);
+            return false;
+        }
+
+        static void SendBeamFlash(byte sub, int id, int index, LineRenderer lr, float duration, float extra)
+        {
+            if (!lr || lr.positionCount < 2)
+                return;
+            int n = Math.Min(12, lr.positionCount);
+            bool world = lr.useWorldSpace;
+            float width = Finite(lr.widthMultiplier, 50f);
+            Color sc = lr.startColor, ec = lr.endColor;
+            var pts = new Vector2[n];
+            for (int i = 0; i < n; i++)
+            {
+                int src = n == 1 ? 0 : i * (lr.positionCount - 1) / (n - 1);
+                pts[i] = lr.GetPosition(src);
+            }
+            Main.Send(DebrisFx, w =>
+                                {
+                                    w.Write(Finite(Time.unscaledTime, 1e9f));
+                                    w.Write(ItemFxBeamFlash);
+                                    w.Write(id);
+                                    w.Write(index);
+                                    w.Write(sub);
+                                    w.Write(duration);
+                                    w.Write(extra);
+                                    w.Write(world);
+                                    w.Write(width);
+                                    w.Write(Finite(sc.r, 20f));
+                                    w.Write(Finite(sc.g, 20f));
+                                    w.Write(Finite(sc.b, 20f));
+                                    w.Write(Finite(sc.a, 2f));
+                                    w.Write(Finite(ec.r, 20f));
+                                    w.Write(Finite(ec.g, 20f));
+                                    w.Write(Finite(ec.b, 20f));
+                                    w.Write(Finite(ec.a, 2f));
+                                    w.Write((byte)n);
+                                    for (int i = 0; i < n; i++)
+                                        Point(w, pts[i]);
+                                });
+        }
+        static void AfterBeamCannonGlow(BeamCannonBehaviour __instance, float __0)
+        {
+            if (!Online || !Main.Host || !__instance || !__instance.LineRenderer ||
+                !Main.TryLocateChildComponent(__instance, out int id, out int index))
+                return;
+            SendBeamFlash(0, id, index, __instance.LineRenderer, 0.14f, Finite(__0, 2000f));
+        }
+        static void AfterBeamRepeaterStep(object __instance)
+        {
+            if (!Online || !Main.Host || __instance == null || beamRepeaterCoroThisField == null)
+                return;
+            var gun = beamRepeaterCoroThisField.GetValue(__instance) as BeamRepeaterBehaviour;
+            if (!gun || !gun.LaserRenderer || !gun.LaserRenderer.enabled ||
+                gun.LaserRenderer.positionCount < 2)
+                return;
+            if (Main.TryLocateChildComponent(gun, out int id, out int index))
+                SendBeamFlash(1, id, index, gun.LaserRenderer, 0.06f, gun.ScreenShake);
+        }
+        static void AfterBeamformerStep(object __instance)
+        {
+            if (!Online || !Main.Host || __instance == null || beamformerCoroThisField == null)
+                return;
+            var gun = beamformerCoroThisField.GetValue(__instance) as BeamformerBehaviour;
+            if (!gun || !gun.BeamLineRenderer || !gun.BeamLineRenderer.enabled ||
+                gun.BeamLineRenderer.positionCount < 2)
+                return;
+            if (Main.TryLocateChildComponent(gun, out int id, out int index))
+                SendBeamFlash(2, id, index, gun.BeamLineRenderer, 0.18f, 0f);
+        }
+        static void AfterRailgunShot(RailgunBehaviour __instance)
+        {
+            if (!Online || !Main.Host || !__instance || !__instance.TrailRenderer ||
+                !Main.TryLocateChildComponent(__instance, out int id, out int index))
+                return;
+            SendBeamFlash(3, id, index, __instance.TrailRenderer, 0.25f, __instance.ScreenShake);
+        }
+
         static bool BeforeJavelinExplode(JavelinMissileBehaviour __instance)
         {
             if (!Online)
@@ -999,9 +1231,9 @@ namespace PlayLink
 
         static void AfterRayCannonMoveNext(CoroStepState __state)
         {
-            if (Online && Main.Host && __state.state == 2 && activeRayCannonHit && activeRayCannon)
+            if (Online && Main.Host && activeRayCannon)
             {
-                if (activeRayCannon.ExplosionPrefab &&
+                if (__state.state == 2 && activeRayCannonHit && activeRayCannon.ExplosionPrefab &&
                     Main.TryLocateChildComponent(activeRayCannon, out int id, out int index))
                 {
                     Vector2 pos = activeRayCannonPos;
@@ -1014,6 +1246,14 @@ namespace PlayLink
                                             w.Write(MiscRayCannonBlast);
                                             Point(w, pos);
                                         });
+                }
+                if (activeRayCannon.RayRenderer && activeRayCannon.RayRenderer.enabled &&
+                    activeRayCannon.RayRenderer.positionCount >= 2 &&
+                    Main.TryLocateChildComponent(activeRayCannon, out int rid, out int rindex))
+                {
+                    SendBeamFlash(4, rid, rindex, activeRayCannon.RayRenderer,
+                                  Mathf.Max(0.15f, activeRayCannon.RayDuration),
+                                  activeRayCannon.ShakeIntensity);
                 }
             }
         }
@@ -1697,6 +1937,10 @@ namespace PlayLink
         void ClearItemParticles()
         {
             itemFxCaches.Clear();
+            replicaAccelBolts.Clear();
+            beamFlashes.Clear();
+            javelinLastLengths.Clear();
+            laserLastLengths.Clear();
             hostRocketIds.Clear();
             foreach (var go in replicaRockets.Values)
                 if (go)
@@ -1712,6 +1956,94 @@ namespace PlayLink
             activeRocketObj = null;
             activeRayCannon = null;
             activeRayCannonHit = false;
+        }
+
+        void RegisterBeamFlash(LineRenderer lr, SpriteRenderer glow, float duration)
+        {
+            float until = Time.unscaledTime + Mathf.Clamp(duration, 0.04f, 2f);
+            for (int i = 0; i < beamFlashes.Count; i++)
+            {
+                if (beamFlashes[i].line == lr)
+                {
+                    beamFlashes[i].glow = glow;
+                    beamFlashes[i].until = until;
+                    return;
+                }
+            }
+            if (beamFlashes.Count < 64)
+                beamFlashes.Add(new BeamFlash { line = lr, glow = glow, until = until });
+        }
+
+        void TickItemVisuals()
+        {
+            float now = Time.unscaledTime;
+            for (int i = beamFlashes.Count - 1; i >= 0; i--)
+            {
+                var f = beamFlashes[i];
+                if (!f.line || now >= f.until)
+                {
+                    if (f.line)
+                        f.line.enabled = false;
+                    if (f.glow)
+                        f.glow.enabled = false;
+                    beamFlashes.RemoveAt(i);
+                }
+            }
+            if (!Guest || !InMap)
+                return;
+            // Per-frame barrel-locked lasers eliminate snapshot lag on moving launchers & laser sights.
+            foreach (var pair in items)
+            {
+                var x = pair.Value;
+                if (!x.root)
+                    continue;
+                var javelins = x.root.GetComponentsInChildren<JavelinBehaviour>(true);
+                for (int i = 0; i < javelins.Length; i++)
+                {
+                    var j = javelins[i];
+                    if (!j || !j.Laser || !j.Laser.enabled || !j.RayStart)
+                        continue;
+                    Vector2 origin = j.RayStart.position;
+                    Vector2 dir = j.RayStart.right;
+                    float dist = 100f;
+                    var hit = Physics2D.Raycast(origin, dir, dist, j.LayerMask);
+                    if (hit.collider)
+                        dist = hit.distance;
+                    else if (javelinLastLengths.TryGetValue(j, out float prevLen))
+                        dist = Mathf.Clamp(prevLen, 1f, 200f);
+                    javelinLastLengths[j] = dist;
+                    Vector2 end = origin + dir * dist;
+                    j.Laser.useWorldSpace = true;
+                    j.Laser.positionCount = 2;
+                    j.Laser.SetPosition(0, origin);
+                    j.Laser.SetPosition(1, end);
+                }
+                var lasers = x.root.GetComponentsInChildren<LaserBehaviour>(true);
+                for (int i = 0; i < lasers.Length; i++)
+                {
+                    var l = lasers[i];
+                    if (!l || !l.Activated || !l.LineRenderer || !l.LineRenderer.enabled)
+                        continue;
+                    Vector2 origin = l.transform.TransformPoint(l.barrelPosition);
+                    Vector2 dir = l.transform.TransformDirection(l.barrelDirection).normalized;
+                    float dist = Mathf.Max(0.1f, l.Range);
+                    var hit = Physics2D.Raycast(origin, dir, dist, l.LayersToHit);
+                    if (hit.collider)
+                        dist = hit.distance;
+                    else if (laserLastLengths.TryGetValue(l, out float prevLen))
+                        dist = Mathf.Clamp(prevLen, 0.2f, l.Range);
+                    laserLastLengths[l] = dist;
+                    Vector2 end = origin + dir * dist;
+                    l.LineRenderer.useWorldSpace = true;
+                    l.LineRenderer.positionCount = 2;
+                    l.LineRenderer.SetPosition(0, origin);
+                    l.LineRenderer.SetPosition(1, end);
+                    if (l.ImpactParticles)
+                        l.ImpactParticles.transform.position = end;
+                    if (l.SmokeParticles)
+                        l.SmokeParticles.transform.position = end;
+                }
+            }
         }
 
         static T FindChildComponent<T>(Item x, int index) where T : Component
@@ -2058,6 +2390,154 @@ namespace PlayLink
                                   lr.SetPositions(pts);
                               });
             }
+            else if (kind == ItemFxAcceleratorBall)
+            {
+                var pos = Point(r);
+                var dir = Point(r);
+                float energy = Number(r, 1e6f), radius = Number(r, 100f),
+                      speed = Number(r, 500f), size = Number(r, 20f);
+                QueueFx(time, () =>
+                              {
+                                  if (!items.TryGetValue(id, out var x))
+                                      return;
+                                  var gun = FindChildComponent<AcceleratorGunBehaviour>(x, index);
+                                  if (!gun || !gun.ProjectilePrefab)
+                                      return;
+                                  var go = Instantiate(gun.ProjectilePrefab, (Vector3)pos, Quaternion.identity);
+                                  if (!go)
+                                      return;
+                                  go.transform.right = dir;
+                                  go.transform.localScale = Vector3.one * Mathf.Max(0.05f, size);
+                                  var bolt = go.GetComponent<AcceleratorBoltBehaviour>();
+                                  if (bolt)
+                                  {
+                                      replicaAccelBolts.Add(bolt.GetInstanceID());
+                                      bolt.EnergyLevel = energy;
+                                      bolt.AoERadius = radius;
+                                      bolt.Speed = speed;
+                                      bolt.ActivationDelay = speed > 0.001f ? radius / speed * 2f : 0f;
+                                      bolt.CameraShakeAmount = energy * 0.05f;
+                                  }
+                                  var audio = go.GetComponent<AudioSource>();
+                                  if (audio)
+                                      audio.Stop();
+                                  Destroy(go, 12f);
+                              });
+            }
+            else if (kind == ItemFxBeamFlash)
+            {
+                byte sub = r.ReadByte();
+                float duration = Number(r, 5f);
+                float extra = Number(r, 2000f);
+                bool world = r.ReadBoolean();
+                float width = Number(r, 50f);
+                var sc = new Color(Number(r, 20f), Number(r, 20f), Number(r, 20f), Number(r, 2f));
+                var ec = new Color(Number(r, 20f), Number(r, 20f), Number(r, 20f), Number(r, 2f));
+                int n = r.ReadByte();
+                if (n < 2 || n > 16)
+                    return;
+                var pts = new Vector3[n];
+                for (int i = 0; i < n; i++)
+                    pts[i] = Point(r);
+                QueueFx(time, () =>
+                              {
+                                  if (!items.TryGetValue(id, out var x) || !x.root)
+                                      return;
+                                  LineRenderer lr = null;
+                                  SpriteRenderer glow = null;
+                                  if (sub == 0)
+                                  {
+                                      var g = FindChildComponent<BeamCannonBehaviour>(x, index);
+                                      if (!g)
+                                          return;
+                                      lr = g.LineRenderer;
+                                      glow = g.GlowSprite;
+                                      if (glow)
+                                      {
+                                          glow.enabled = true;
+                                          beamCannonSetupGlowMethod?.Invoke(g, new object[] { extra });
+                                      }
+                                      if (CameraShakeBehaviour.main)
+                                          CameraShakeBehaviour.main.Shake(g.ScreenShake, pts[0], 1f);
+                                  }
+                                  else if (sub == 1)
+                                  {
+                                      var g = FindChildComponent<BeamRepeaterBehaviour>(x, index);
+                                      if (!g)
+                                          return;
+                                      lr = g.LaserRenderer;
+                                      if (g.Muzzleflash)
+                                          g.Muzzleflash.Play();
+                                      if (CameraShakeBehaviour.main)
+                                          CameraShakeBehaviour.main.Shake(extra, pts[0], 1f);
+                                  }
+                                  else if (sub == 2)
+                                  {
+                                      var g = FindChildComponent<BeamformerBehaviour>(x, index);
+                                      if (!g)
+                                          return;
+                                      lr = g.BeamLineRenderer;
+                                      if (g.MuzzleFlash)
+                                          g.MuzzleFlash.Play();
+                                  }
+                                  else if (sub == 3)
+                                  {
+                                      var g = FindChildComponent<RailgunBehaviour>(x, index);
+                                      if (!g)
+                                          return;
+                                      lr = g.TrailRenderer;
+                                      if (g.Muzzleflash)
+                                          g.Muzzleflash.Play();
+                                      if (CameraShakeBehaviour.main)
+                                          CameraShakeBehaviour.main.Shake(extra, pts[0], 1f);
+                                  }
+                                  else if (sub == 4)
+                                  {
+                                      var g = FindChildComponent<RayCannonBehaviour>(x, index);
+                                      if (!g)
+                                          return;
+                                      lr = g.RayRenderer;
+                                      glow = g.GlowSprite;
+                                      if (glow)
+                                          glow.enabled = true;
+                                      if (g.MuzzleParticles)
+                                          g.MuzzleParticles.Play();
+                                      if (CameraShakeBehaviour.main)
+                                          CameraShakeBehaviour.main.Shake(extra, pts[0], 1f);
+                                  }
+                                  if (!lr)
+                                      return;
+                                  lr.useWorldSpace = world;
+                                  lr.widthMultiplier = width;
+                                  lr.startColor = sc;
+                                  lr.endColor = ec;
+                                  lr.positionCount = pts.Length;
+                                  lr.SetPositions(pts);
+                                  lr.enabled = true;
+                                  RegisterBeamFlash(lr, glow, duration);
+                              });
+            }
+            else if (kind == ItemFxJavelinTakeOff)
+            {
+                QueueFx(time, () =>
+                              {
+                                  if (!items.TryGetValue(id, out var x) || !x.root)
+                                      return;
+                                  var jav = FindChildComponent<JavelinMissileBehaviour>(x, index);
+                                  if (!jav)
+                                      return;
+                                  if (jav.TrailParticleEffect)
+                                  {
+                                      jav.TrailParticleEffect.gameObject.SetActive(true);
+                                      jav.TrailParticleEffect.Clear();
+                                      jav.TrailParticleEffect.Play(true);
+                                  }
+                                  if (jav.Glow)
+                                      jav.Glow.SetActive(true);
+                                  if (CameraShakeBehaviour.main)
+                                      CameraShakeBehaviour.main.Shake(6f, jav.transform.position, 1f);
+                              });
+            }
             else if (kind == ItemFxMisc)
             {
                 ReadMiscItemFx(time, id, index, r);
@@ -2124,12 +2604,13 @@ namespace PlayLink
                                       bool active = (s & 1) != 0;
                                       bool playing = (s & 2) != 0;
                                       bool emit = (s & 4) != 0;
-                                      if (ps.gameObject.activeSelf != active && ps.transform != x.root.transform)
+                                      bool wasActive = ps.gameObject.activeSelf;
+                                      if (wasActive != active && ps.transform != x.root.transform)
                                           ps.gameObject.SetActive(active);
                                       var em = ps.emission;
                                       em.enabled = emit;
-                                      if (active && playing && !ps.isPlaying)
-                                          ps.Play(false);
+                                      if (active && playing && (!ps.isPlaying || !wasActive))
+                                          ps.Play(true);
                                       else if (!playing && ps.isPlaying)
                                           ps.Stop(false, ParticleSystemStopBehavior.StopEmitting);
                                   }

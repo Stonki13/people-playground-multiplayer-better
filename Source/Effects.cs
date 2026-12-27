@@ -1384,6 +1384,7 @@ namespace PlayLink
                     Logger.LogWarning(e.Message);
                 }
             }
+            TickItemVisuals();
         }
 
         void ClearEffects()

@@ -104,7 +104,7 @@ namespace PlayLink
         MaterialPropertyBlock previewProps;
         int previewMode = -2, hoveredWire;
         int mode = -1, startId = -1, startPart;
-        Vector2 startAnchor;
+        Vector2 startAnchor, startWorldAnchor;
         float refresh;
         internal int WireCount => Host ? wires.Count : lines.Count;
 
@@ -1529,8 +1529,10 @@ namespace PlayLink
 
         void WirePreview()
         {
+            Rigidbody2D from = null;
+            bool worldStart = startId == -2;
             if (!started || !Guest || mode < 0 || mode >= Tools.Length || IsPinTool(Tools[mode]) || blocked ||
-                !InputSystem.Held("drag") || !Body(startId, startPart, out var from))
+                !InputSystem.Held("drag") || (!worldStart && !Body(startId, startPart, out from)))
             {
                 if (preview)
                     preview.enabled = false;
@@ -1548,7 +1550,7 @@ namespace PlayLink
                 ConfigurePreview(mode);
             }
             preview.enabled = true;
-            Vector2 startWorld = from.transform.TransformPoint(startAnchor);
+            Vector2 startWorld = worldStart ? startWorldAnchor : (Vector2)from.transform.TransformPoint(startAnchor);
             Vector2 endWorld =
                 WireSnapController.GetTransformedWorldEndPoint(Global.main.MousePosition, startWorld);
             preview.SetPosition(0, startWorld);
@@ -1570,21 +1572,45 @@ namespace PlayLink
                 }
                 return;
             }
-            if (InputSystem.Down("drag") && Body(id, index, out var a))
+            if (InputSystem.Down("drag"))
             {
-                startId = id;
-                startPart = index;
-                startAnchor = a.transform.InverseTransformPoint(mouse);
+                if (Body(id, index, out var a))
+                {
+                    startId = id;
+                    startPart = index;
+                    startAnchor = a.transform.InverseTransformPoint(mouse);
+                }
+                else if (!RequiresSecondBody(Tools[mode]))
+                {
+                    startId = -2;
+                    startPart = -1;
+                    startWorldAnchor = mouse;
+                }
             }
-            if (InputSystem.Up("drag") && startId >= 0)
+            if (InputSystem.Up("drag") && startId != -1)
             {
-                Vector2 endWorld = mouse;
+                if (startId == -2)
+                {
+                    Vector2 endWorld = WireSnapController.GetTransformedWorldEndPoint(mouse, startWorldAnchor);
+                    if (id < 0)
+                        Identify(Pick(endWorld), out id, out index);
+                    if (Body(id, index, out var target))
+                    {
+                        Vector2 endAnchor = target.transform.InverseTransformPoint(endWorld);
+                        RequestWire(mode, id, index, endAnchor, -1, -1, startWorldAnchor);
+                    }
+                    startId = -1;
+                    return;
+                }
+                Vector2 endWorld2 = mouse;
                 if (Body(startId, startPart, out var startBody))
-                    endWorld = WireSnapController.GetTransformedWorldEndPoint(
+                    endWorld2 = WireSnapController.GetTransformedWorldEndPoint(
                         mouse, startBody.transform.TransformPoint(startAnchor));
+                if (id < 0)
+                    Identify(Pick(endWorld2), out id, out index);
                 Vector2 end =
-                    Body(id, index, out var b) ? (Vector2)b.transform.InverseTransformPoint(endWorld)
-                                               : endWorld;
+                    Body(id, index, out var b) ? (Vector2)b.transform.InverseTransformPoint(endWorld2)
+                                               : endWorld2;
                 RequestWire(mode, startId, startPart, startAnchor, id, index, end);
                 startId = -1;
             }

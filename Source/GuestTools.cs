@@ -115,7 +115,119 @@ namespace PlayLink
                 AccessTools.Method(typeof(ObjectStateConverter), "Convert",
                                    new[] { typeof(IEnumerable<ObjectState>), typeof(Vector3), typeof(bool) }),
                 prefix: new HarmonyMethod(typeof(Session), nameof(PasteOnHost)));
+            patch.Patch(AccessTools.Method(typeof(ThermalVisionBehaviour), "Update"),
+                        prefix: new HarmonyMethod(typeof(Session), nameof(BeforeThermalVisionUpdate)));
+            patch.Patch(AccessTools.Method(typeof(ThermalVisionTempDisplayBehaviour), "Update"),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(AfterThermalTempDisplayUpdate)));
             PatchDriving(patch);
+        }
+        static readonly FieldInfo thermalTexField = AccessTools.Field(typeof(ThermalVisionBehaviour), "tex"),
+                                  thermalTField = AccessTools.Field(typeof(ThermalVisionBehaviour), "t"),
+                                  thermalDataField = AccessTools.Field(typeof(ThermalVisionBehaviour), "data");
+        static readonly MethodInfo
+            thermalSetupMethod = AccessTools.Method(typeof(ThermalVisionBehaviour), "SetupTexture"),
+            thermalCelsiusMethod = AccessTools.Method(typeof(ThermalVisionBehaviour), "CelsiusToData"),
+            thermalSetHeatMethod = AccessTools.Method(typeof(ThermalVisionBehaviour), "SetHeatAt"),
+            thermalSetAlphaMethod = AccessTools.Method(typeof(ThermalVisionBehaviour), "SetAlphaAt"),
+            thermalGetAlphaMethod = AccessTools.Method(typeof(ThermalVisionBehaviour), "GetAlphaFor"),
+            thermalSetTextMethod = AccessTools.Method(typeof(ThermalVisionTempDisplayBehaviour), "SetText");
+        static bool BeforeThermalVisionUpdate(ThermalVisionBehaviour __instance)
+        {
+            if (!IsReplica || !__instance)
+                return true;
+            if (!DialogBox.IsAnyDialogboxOpen && !Global.ActiveUiBlock &&
+                InputSystem.Up("toggleThermalVision"))
+                __instance.ToggleThermalVision();
+            if (!__instance.ThermalVisionEnabled)
+                return false;
+            var tex = thermalTexField?.GetValue(__instance) as Texture2D;
+            if (!tex && thermalSetupMethod != null)
+            {
+                thermalSetupMethod.Invoke(__instance, null);
+                tex = thermalTexField?.GetValue(__instance) as Texture2D;
+            }
+            float acc = thermalTField != null ? (float)thermalTField.GetValue(__instance) : 0f;
+            acc += Time.unscaledDeltaTime;
+            int rate = Mathf.Max(1, UserPreferenceManager.Current.ThermalVisionUpdateRate);
+            if (acc <= 1f / rate)
+            {
+                thermalTField?.SetValue(__instance, acc);
+                return false;
+            }
+            var data = thermalDataField?.GetValue(__instance) as byte[];
+            if (tex && data != null && thermalCelsiusMethod != null && thermalSetHeatMethod != null &&
+                thermalSetAlphaMethod != null && thermalGetAlphaMethod != null)
+            {
+                var tr = __instance.transform;
+                var map = Global.main.PhysicalObjectsInWorldByTransform;
+                bool useGrid = UserPreferenceManager.Current.AmbientTemperatureTransfer &&
+                               AmbientTemperatureGridBehaviour.Instance;
+                float ambient = PhysicalBehaviour.AmbientTemperature;
+                var mask = (int)__instance.ToRead;
+                int idx = 0;
+                for (int y = 0; y < 64; y++)
+                {
+                    float vy = y / 63f - 0.5f;
+                    for (int x = 0; x < 64; x++, idx++)
+                    {
+                        Vector2 wp = tr.TransformPoint(x / 63f - 0.5f, vy, 0f);
+                        if (LavaBehaviour.TryGetLavaAtPoint(wp, out var lava) && lava)
+                        {
+                            byte heat = (byte)thermalCelsiusMethod.Invoke(__instance, new object[] { lava.LavaTemperature });
+                            thermalSetHeatMethod.Invoke(__instance, new object[] { idx, heat });
+                            thermalSetAlphaMethod.Invoke(__instance, new object[] { idx, (byte)255 });
+                            continue;
+                        }
+                        PhysicalBehaviour phys = null;
+                        var hit = Physics2D.OverlapPoint(wp, mask);
+                        if (hit && hit.transform)
+                            map.TryGetValue(hit.transform, out phys);
+                        if (!phys)
+                            phys = Main.Pick(wp);
+                        if (phys)
+                        {
+                            float temp = phys.SimulateTemperature ? phys.Temperature : ambient;
+                            byte heat = (byte)thermalCelsiusMethod.Invoke(__instance, new object[] { temp });
+                            byte alpha = (byte)thermalGetAlphaMethod.Invoke(null, new object[] { temp, 1f });
+                            thermalSetHeatMethod.Invoke(__instance, new object[] { idx, heat });
+                            thermalSetAlphaMethod.Invoke(__instance, new object[] { idx, alpha });
+                        }
+                        else if (useGrid)
+                        {
+                            float gt = AmbientTemperatureGridBehaviour.Instance.GetTemperatureAtPoint(wp);
+                            byte heat = (byte)thermalCelsiusMethod.Invoke(__instance, new object[] { gt });
+                            byte alpha = (byte)thermalGetAlphaMethod.Invoke(null, new object[] { gt, 0.5f });
+                            thermalSetHeatMethod.Invoke(__instance, new object[] { idx, heat });
+                            thermalSetAlphaMethod.Invoke(__instance, new object[] { idx, alpha });
+                        }
+                        else
+                        {
+                            byte heat = (byte)thermalCelsiusMethod.Invoke(__instance, new object[] { ambient });
+                            thermalSetHeatMethod.Invoke(__instance, new object[] { idx, heat });
+                            thermalSetAlphaMethod.Invoke(__instance, new object[] { idx, (byte)0 });
+                        }
+                    }
+                }
+                tex.SetPixelData(data, 0, 0);
+                tex.Apply(false);
+            }
+            thermalTField?.SetValue(__instance, 0f);
+            return false;
+        }
+        static void AfterThermalTempDisplayUpdate(ThermalVisionTempDisplayBehaviour __instance)
+        {
+            if (!IsReplica || !__instance || !ThermalVisionBehaviour.Instance ||
+                !ThermalVisionBehaviour.Instance.ThermalVisionEnabled || thermalSetTextMethod == null)
+                return;
+            Vector2 mouse = Global.main.MousePosition;
+            if (Physics2D.OverlapPoint(mouse, __instance.ToRead))
+                return;
+            var phys = Main.Pick(mouse);
+            if (phys)
+            {
+                float temp = phys.SimulateTemperature ? phys.Temperature : PhysicalBehaviour.AmbientTemperature;
+                thermalSetTextMethod.Invoke(__instance, new object[] { temp });
+            }
         }
         static void PatchDriving(Harmony patch)
         {
@@ -720,7 +832,10 @@ namespace PlayLink
             if (mode >= 0)
             {
                 WireInput(mouse, id, index);
-                return;
+                // Allow pressing/holding F (activateDirect) even while a wire/cable tool is selected.
+                if (!fire && !repeat)
+                    return;
+                del = false;
             }
             if (intent >= 0)
             {
