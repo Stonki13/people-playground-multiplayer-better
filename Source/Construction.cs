@@ -243,6 +243,21 @@ namespace PlayLink
                     for (int i = 0; i < stale.Count; i++)
                         fixedWallEndpoints.Remove(stale[i]);
             }
+            int sig = unchecked(wires.Count * 1009 ^ deviceLinks.Count * 1013 ^
+                                pins.Count * 1019 ^ belts.Count * 1021);
+            foreach (var k in wires.Keys)
+                sig = unchecked(sig * 397 ^ k);
+            foreach (var k in deviceLinks.Keys)
+                sig = unchecked(sig * 397 ^ k);
+            foreach (var k in pins.Keys)
+                sig = unchecked(sig * 397 ^ k);
+            foreach (var k in belts.Keys)
+                sig = unchecked(sig * 397 ^ k);
+            if (sig != lastWireSignature)
+            {
+                lastWireSignature = sig;
+                forceFullWires = true;
+            }
         }
 
         // Send the attachment in body space. The sampled path preserves sag and shape,
@@ -273,6 +288,17 @@ namespace PlayLink
         readonly Dictionary<Rigidbody2D, Attachment> bodyRefs = new Dictionary<Rigidbody2D, Attachment>();
         readonly Dictionary<FixedJointWireBehaviour, Vector2> fixedWallEndpoints =
             new Dictionary<FixedJointWireBehaviour, Vector2>();
+        bool forceFullWires = true;
+        float nextWireSnapshotAt;
+        int lastWireSignature;
+        readonly List<KeyValuePair<int, WireBehaviour>> liveWireBuf =
+            new List<KeyValuePair<int, WireBehaviour>>();
+        readonly List<KeyValuePair<int, LinkDeviceBehaviour>> liveDeviceBuf =
+            new List<KeyValuePair<int, LinkDeviceBehaviour>>();
+        readonly List<KeyValuePair<int, PinBehaviour>> livePinBuf =
+            new List<KeyValuePair<int, PinBehaviour>>();
+        readonly List<KeyValuePair<int, SerpentineBeltBehaviour>> liveBeltBuf =
+            new List<KeyValuePair<int, SerpentineBeltBehaviour>>();
 
         static void BeforeFixedWireUpdate(FixedJointWireBehaviour __instance)
         {
@@ -683,28 +709,49 @@ namespace PlayLink
         void WriteWires(BinaryWriter w)
         {
             CollectWires();
-            var live = wires
-                           .Where(p => p.Value && p.Value.lineRenderer &&
-                                       p.Value.lineRenderer.positionCount >= 2)
-                           .ToArray();
-            var liveDevices = deviceLinks
-                                  .Where(p => p.Value && p.Value.Other)
-                                  .ToArray();
-            var livePins = pins.Where(p => p.Value).ToArray();
-            var liveBelts = belts.Where(p => p.Value && p.Value.Self && p.Value.Other && p.Value.LineRenderer &&
-                                             p.Value.LineRenderer.positionCount >= 3)
-                                .ToArray();
+            bool hasAny = wires.Count > 0 || deviceLinks.Count > 0 || pins.Count > 0 || belts.Count > 0;
+            bool sendFull = forceFullWires || sendOverridePeer > 0 ||
+                            (hasAny && Time.unscaledTime >= nextWireSnapshotAt);
+            if (!sendFull)
+            {
+                w.Write(false);
+                return;
+            }
+            w.Write(true);
+            if (sendOverridePeer == 0)
+            {
+                forceFullWires = false;
+                nextWireSnapshotAt = Time.unscaledTime + (wires.Count > 24 ? 0.085f : 0.055f);
+            }
+            liveWireBuf.Clear();
+            foreach (var p in wires)
+                if (p.Value && p.Value.lineRenderer && p.Value.lineRenderer.positionCount >= 2)
+                    liveWireBuf.Add(p);
+            liveDeviceBuf.Clear();
+            foreach (var p in deviceLinks)
+                if (p.Value && p.Value.Other)
+                    liveDeviceBuf.Add(p);
+            livePinBuf.Clear();
+            foreach (var p in pins)
+                if (p.Value)
+                    livePinBuf.Add(p);
+            liveBeltBuf.Clear();
+            foreach (var p in belts)
+                if (p.Value && p.Value.Self && p.Value.Other && p.Value.LineRenderer &&
+                    p.Value.LineRenderer.positionCount >= 3)
+                    liveBeltBuf.Add(p);
 
-            if (live.Length > 0 || liveDevices.Length > 0 || livePins.Length > 0)
+            if (liveWireBuf.Count > 0 || liveDeviceBuf.Count > 0 || livePinBuf.Count > 0)
                 RebuildBodyRefs();
 
             // 1. WireBehaviour entries
-            w.Write(live.Length);
-            foreach (var p in live)
+            w.Write(liveWireBuf.Count);
+            for (int wi = 0; wi < liveWireBuf.Count; wi++)
             {
+                var p = liveWireBuf[wi];
                 var line = p.Value.lineRenderer;
                 w.Write(p.Key);
-                int n = Math.Min(line.positionCount, 16);
+                int n = Math.Min(line.positionCount, 8);
                 w.Write((byte)n);
                 Color32 color = line.startColor;
                 WriteStyle(w, p.Value, line);
@@ -771,9 +818,10 @@ namespace PlayLink
             }
 
             // 2. LinkDeviceBehaviour entries (PhaseLink, ActivationLink)
-            w.Write(liveDevices.Length);
-            foreach (var p in liveDevices)
+            w.Write(liveDeviceBuf.Count);
+            for (int di = 0; di < liveDeviceBuf.Count; di++)
             {
+                var p = liveDeviceBuf[di];
                 var dev = p.Value;
                 var line = linkLineField?.GetValue(dev) as LineRenderer;
                 var initialMat = linkInitialMatField?.GetValue(dev) as Material;
@@ -830,9 +878,10 @@ namespace PlayLink
             }
 
             // 3. PinBehaviour entries (Pin, WoodPin)
-            w.Write(livePins.Length);
-            foreach (var p in livePins)
+            w.Write(livePinBuf.Count);
+            for (int pi = 0; pi < livePinBuf.Count; pi++)
             {
+                var p = livePinBuf[pi];
                 var pin = p.Value;
                 w.Write(p.Key);
                 var body = pin.GetComponent<Rigidbody2D>();
@@ -849,9 +898,10 @@ namespace PlayLink
             }
 
             // 4. SerpentineBeltBehaviour entries
-            w.Write(liveBelts.Length);
-            foreach (var p in liveBelts)
+            w.Write(liveBeltBuf.Count);
+            for (int bi = 0; bi < liveBeltBuf.Count; bi++)
             {
+                var p = liveBeltBuf[bi];
                 var belt = p.Value;
                 var line = belt.LineRenderer;
                 w.Write(p.Key);
@@ -879,6 +929,8 @@ namespace PlayLink
 
         void ReadWires(BinaryReader r)
         {
+            if (!r.ReadBoolean())
+                return;
             // 1. WireBehaviour entries
             var stale = new HashSet<int>(lines.Keys);
             int count = r.ReadInt32();
@@ -1229,6 +1281,7 @@ namespace PlayLink
                 belt.Other = physB;
                 UndoControllerBehaviour.RegisterAction(new ObjectCreationAction(belt, "mechanical belt"));
                 refresh = 0;
+                forceFullWires = true;
             }
             catch (Exception e)
             {
@@ -1266,6 +1319,7 @@ namespace PlayLink
                     (float)AccessTools.Method(toolType, "GetBreakingThreshold").Invoke(tool, null);
                 tool.CreatePin(anchor, physA, physB, breakThreshold);
                 refresh = 0;
+                forceFullWires = true;
             }
             catch (Exception e)
             {
@@ -1291,6 +1345,7 @@ namespace PlayLink
                 var method = AccessTools.Method(toolType, "OnLinkCreate");
                 method.Invoke(tool, new object[] { anchor, end, physA, physB });
                 refresh = 0;
+                forceFullWires = true;
             }
             catch (Exception e)
             {
@@ -1394,6 +1449,7 @@ namespace PlayLink
                             cable.SpringStrength = Mathf.Clamp(strength, 0, 100);
                 }
                 refresh = 0;
+                forceFullWires = true;
             }
             catch (Exception e)
             {
@@ -1469,6 +1525,7 @@ namespace PlayLink
                 Destroy(wire);
                 wires.Remove(id);
                 refresh = 0;
+                forceFullWires = true;
                 return;
             }
             if (deviceLinks.TryGetValue(id, out var dev) && dev)
@@ -1477,6 +1534,7 @@ namespace PlayLink
                 Destroy(dev);
                 deviceLinks.Remove(id);
                 refresh = 0;
+                forceFullWires = true;
                 return;
             }
             if (pins.TryGetValue(id, out var pin) && pin)
@@ -1485,6 +1543,7 @@ namespace PlayLink
                 Destroy(pin);
                 pins.Remove(id);
                 refresh = 0;
+                forceFullWires = true;
                 return;
             }
             if (belts.TryGetValue(id, out var belt) && belt)
@@ -1493,6 +1552,7 @@ namespace PlayLink
                 Destroy(belt);
                 belts.Remove(id);
                 refresh = 0;
+                forceFullWires = true;
             }
         }
 
@@ -1793,6 +1853,13 @@ namespace PlayLink
             beltPaths.Clear();
             bodyRefs.Clear();
             fixedWallEndpoints.Clear();
+            liveWireBuf.Clear();
+            liveDeviceBuf.Clear();
+            livePinBuf.Clear();
+            liveBeltBuf.Clear();
+            forceFullWires = true;
+            nextWireSnapshotAt = 0f;
+            lastWireSignature = 0;
             hits.Clear();
             resizingBodies.Clear();
             contextWire = 0;

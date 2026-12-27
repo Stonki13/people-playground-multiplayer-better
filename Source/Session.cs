@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.1.4.0")]
+[assembly:System.Reflection.AssemblyVersion("3.1.5.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.1.4")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.1.5")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -33,6 +33,8 @@ namespace PlayLink
             public bool repair;
             public FirearmBehaviour[] guns;
             public ProjectileLauncherBehaviour[] launchers;
+            public JavelinBehaviour[] javelins;
+            public LaserBehaviour[] lasers;
             public int[] damage;
             public bool first = true;
             public View[] views;
@@ -836,6 +838,7 @@ namespace PlayLink
             RefreshPeerMapReady();
             Notify(name + " left");
         }
+        int lastSnapshotBytes;
         void ResetMapSession()
         {
             try
@@ -959,6 +962,7 @@ namespace PlayLink
             consecutiveStateErrors = 0;
             held = -1;
             serial = 0;
+            lastSnapshotBytes = 0;
             fixedStepped = false;
             try
             {
@@ -1069,6 +1073,8 @@ namespace PlayLink
                 payload(w);
                 data = s.ToArray();
             }
+            if (Host && type == State)
+                lastSnapshotBytes = data.Length;
             if (Host && sendOverridePeer > 0)
             {
                 link.SendTo(sendOverridePeer, data, transient);
@@ -1115,6 +1121,7 @@ namespace PlayLink
             }
         }
         static SpawnableAsset Lookup(string key) => LookupSpawnable(key);
+        static SpawnableAsset LookupAny(string key) => LookupSpawnable(key, true);
         internal static GameObject Create(SpawnableAsset asset, Vector2 p, bool flip) =>
             CreateSpawnable(asset, p, flip);
         Item Track(int id, GameObject root, SpawnableAsset asset = null, string spawnKey = null,
@@ -1125,6 +1132,8 @@ namespace PlayLink
                                parts = bodies.Select(b => b.GetComponent<PhysicalBehaviour>()).ToArray() };
             x.limbs = bodies.Select(b => b.GetComponent<LimbBehaviour>()).ToArray();
             x.person = root.GetComponent<PersonBehaviour>();
+            x.javelins = root.GetComponentsInChildren<JavelinBehaviour>(true);
+            x.lasers = root.GetComponentsInChildren<LaserBehaviour>(true);
             x.removed = new bool[bodies.Length];
             if (!asset && !isDebris)
             {
@@ -1173,27 +1182,42 @@ namespace PlayLink
                 }
             }
             foreach (var root in CatalogBehaviour.SpawnedGameObjects)
+                TryTrackSpawnedRoot(root);
+            if (Global.main && Global.main.PhysicalObjectsInWorld != null)
             {
-                if (!root || ids.ContainsKey(root) || items.Count >= MaxWorldItems)
-                    continue;
-                var info = root.GetComponent<SerialiseInstructions>();
-                if (!info || !info.OriginalSpawnableAsset)
-                    continue;
-                var a = Lookup(info.OriginalSpawnableAsset.name);
-                if (!a)
-                    continue;
-                var x = Track(++serial, root);
-                Send(Spawn, w =>
-                            {
-                                w.Write(serial);
-                                w.Write(a.name);
-                                Point(w, root.transform.position);
-                                w.Write(Finite(root.transform.localScale.x));
-                                w.Write(Finite(root.transform.localScale.y));
-                                w.Write(Finite(root.transform.eulerAngles.z, 360f));
-                                w.Write(x.bodies.Length);
-                            });
+                var physList = Global.main.PhysicalObjectsInWorld;
+                for (int i = 0; i < physList.Count; i++)
+                {
+                    var p = physList[i];
+                    if (p && p.transform)
+                        TryTrackSpawnedRoot(p.transform.root.gameObject);
+                }
             }
+        }
+        void TryTrackSpawnedRoot(GameObject root)
+        {
+            if (!root || ids.ContainsKey(root) || items.Count >= MaxWorldItems)
+                return;
+            var info = root.GetComponent<SerialiseInstructions>();
+            if (!info || !info.OriginalSpawnableAsset)
+                return;
+            var orig = info.OriginalSpawnableAsset;
+            var a = LookupAny(orig.name);
+            if (!a && (orig.Prefab || orig.InstantiateOverride != null))
+                a = orig;
+            if (!a)
+                return;
+            var x = Track(++serial, root, a);
+            Send(Spawn, w =>
+                        {
+                            w.Write(serial);
+                            w.Write(a.name);
+                            Point(w, root.transform.position);
+                            w.Write(Finite(root.transform.localScale.x));
+                            w.Write(Finite(root.transform.localScale.y));
+                            w.Write(Finite(root.transform.eulerAngles.z, 360f));
+                            w.Write(x.bodies.Length);
+                        });
         }
         internal int repairs;
         Item RestoreItem(int id, Item old, Vector2 position, Vector2 scale, float angle)
@@ -1828,7 +1852,7 @@ namespace PlayLink
                                               shatterSentBodies);
                         return;
                     }
-                    var a = Lookup(spawnKey);
+                    var a = LookupAny(spawnKey);
                     if (!a)
                     {
                         skippedItemIds.Add(id);
@@ -2239,8 +2263,15 @@ namespace PlayLink
                 // carry smoothly interpolated render poses aligned to Time.unscaledTime (no 50-vs-60 Hz
                 // beat-frequency micro-stutter).
                 bool activeDrag = IsAnyPeerDragging || InputSystem.Held("drag");
-                float interval = link.SteamCongested ? 1f / 30f
-                               : (!link.Steam ? 1f / 120f : 1f / 65f);
+                float interval;
+                if (!link.Steam)
+                    interval = lastSnapshotBytes > 16384 ? 1f / 60f : 1f / 120f;
+                else if (link.SteamCongested)
+                    interval = lastSnapshotBytes > 8192 ? 1f / 20f : 1f / 30f;
+                else
+                    interval = lastSnapshotBytes > 12288 ? 1f / 30f
+                             : lastSnapshotBytes > 5120  ? 1f / 45f
+                                                         : 1f / 65f;
                 if (paused && !activeDrag && !fixedStepped && now < next + 0.05f)
                     return;
                 fixedStepped = false;

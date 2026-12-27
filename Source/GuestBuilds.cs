@@ -1215,7 +1215,7 @@ namespace PlayLink
             asset = null;
             if (string.IsNullOrEmpty(assetName))
                 return false;
-            asset = LookupSpawnable(assetName);
+            asset = LookupSpawnable(assetName, true);
             // ObjectState.CreateNew instantiates spawnableAsset.Prefab directly.
             return asset != null && asset.Prefab != null;
         }

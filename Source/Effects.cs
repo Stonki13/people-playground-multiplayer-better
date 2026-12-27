@@ -1401,8 +1401,13 @@ namespace PlayLink
                 if (!x.root)
                     continue;
                 int id = pair.Key;
+                if (!itemFxCaches.TryGetValue(id, out var fxCache))
+                {
+                    fxCache = BuildItemFxCache(x.root);
+                    itemFxCaches[id] = fxCache;
+                }
 
-                var lasers = x.root.GetComponentsInChildren<LaserBehaviour>(true);
+                var lasers = fxCache.lasers;
                 for (int i = 0; i < lasers.Length; i++)
                 {
                     var l = lasers[i];
@@ -1457,28 +1462,28 @@ namespace PlayLink
                     }
                 }
 
-                var ions = x.root.GetComponentsInChildren<IonThrusterBehaviour>(true);
+                var ions = fxCache.ions;
                 for (int i = 0; i < ions.Length; i++)
                     CheckToggle(ions[i], 1, id, i, ions[i] && ions[i].Activated, Color.white, now);
 
-                var hovers = x.root.GetComponentsInChildren<HoverThrusterBehaviour>(true);
+                var hovers = fxCache.hovers;
                 for (int i = 0; i < hovers.Length; i++)
                     CheckToggle(hovers[i], 2, id, i, hovers[i] && hovers[i].Activated, Color.white, now);
 
-                var beds = x.root.GetComponentsInChildren<ThrusterbedBehaviour>(true);
+                var beds = fxCache.beds;
                 for (int i = 0; i < beds.Length; i++)
                     CheckToggle(beds[i], 3, id, i, beds[i] && beds[i].Activated, Color.white, now);
 
-                var swords = x.root.GetComponentsInChildren<EnergySwordBehaviour>(true);
+                var swords = fxCache.swords;
                 for (int i = 0; i < swords.Length; i++)
                     CheckToggle(swords[i], 4, id, i, swords[i] && swords[i].Activated,
                                 swords[i] ? swords[i].Color : Color.white, now);
 
-                var teslas = x.root.GetComponentsInChildren<TeslaCoilBehaviour>(true);
+                var teslas = fxCache.teslas;
                 for (int i = 0; i < teslas.Length; i++)
                     CheckToggle(teslas[i], 5, id, i, teslas[i] && teslas[i].Activated, Color.white, now);
 
-                var flames = x.root.GetComponentsInChildren<FlamethrowerBehaviour>(true);
+                var flames = fxCache.flames;
                 for (int i = 0; i < flames.Length; i++)
                 {
                     var f = flames[i];
@@ -1486,7 +1491,7 @@ namespace PlayLink
                     CheckToggle(f, 6, id, i, on, Color.white, now);
                 }
 
-                var lguns = x.root.GetComponentsInChildren<LightningGunBehaviour>(true);
+                var lguns = fxCache.lguns;
                 for (int i = 0; i < lguns.Length; i++)
                 {
                     var g = lguns[i];

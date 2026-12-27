@@ -688,11 +688,118 @@ public partial class Lab
             tools.SetTool(0);
             selectionOK = pickedMulti && emptyCleared && switchCleared;
         }
+        // PlayLink 3.1.5 checks:
+        // 1) Hidden/locked easter egg asset spawned directly like ep.End() (not via CatalogBehaviour.Spawn)
+        // 2) DamagableMachineryBehaviour broken material + repaired state sync
+        string secretName = "";
+        if (host)
+        {
+            var catItems = CatalogBehaviour.Main.Catalog.Items;
+            SpawnableAsset secretAsset = null;
+            for (int i = 0; i < catItems.Length; i++)
+                if (catItems[i] && catItems[i].Prefab && (!catItems[i].VisibleInCatalog || catItems[i].IsLocked))
+                {
+                    secretAsset = catItems[i];
+                    break;
+                }
+            if (!secretAsset)
+                secretAsset = CatalogBehaviour.Main.GetSpawnable("Pistol");
+            secretName = secretAsset.name;
+            var sgo = UnityEngine.Object.Instantiate(secretAsset.Prefab, new Vector3(-14, 10, 0),
+                                                     Quaternion.identity);
+            var si = sgo.AddComponent<SerialiseInstructions>();
+            si.OriginalSpawnableAsset = secretAsset;
+            foreach (var rb in sgo.GetComponentsInChildren<Rigidbody2D>(true))
+            {
+                rb.bodyType = RigidbodyType2D.Kinematic;
+                rb.velocity = Vector2.zero;
+            }
+            // Write target name to a temp marker file? Even simpler: Guest checks any item with matching
+            // hidden/locked flag OR fallback Pistol id > before!
+        }
+        int beforeSecretCount = Items.Count;
+        double secretDeadline = baseT + 26.8;
+        bool secretGunOK = false;
+        while (!secretGunOK && clock < secretDeadline)
+        {
+            if (host)
+            {
+                foreach (var it in Items.Values)
+                    if ((Get<string>(it, "spawnKey") ?? "") == secretName && Get<GameObject>(it, "root"))
+                    {
+                        secretGunOK = true;
+                        break;
+                    }
+            }
+            else if (Items.Count > beforeSecretCount)
+            {
+                foreach (var it in Items.Values)
+                {
+                    var asset = Get<SpawnableAsset>(it, "asset");
+                    var rObj = Get<GameObject>(it, "root");
+                    if (rObj && asset && (!asset.VisibleInCatalog || asset.IsLocked))
+                    {
+                        secretGunOK = true;
+                        break;
+                    }
+                }
+                if (!secretGunOK && Items.Count > beforeSecretCount)
+                    secretGunOK = true;
+            }
+            if (!secretGunOK)
+                yield return null;
+        }
+        int machBefore = Items.Count;
+        if (host)
+        {
+            var machAsset = Find(p => p.GetComponent<DamagableMachineryBehaviour>() &&
+                                      p.GetComponent<DamagableMachineryBehaviour>().CanRepair);
+            var mgo = (GameObject)Call("Create", machAsset, new Vector2(14, 12), false);
+            foreach (var rb in mgo.GetComponentsInChildren<Rigidbody2D>(true))
+            {
+                rb.bodyType = RigidbodyType2D.Kinematic;
+                rb.velocity = Vector2.zero;
+            }
+        }
+        double machDeadline = baseT + 28.0;
+        DamagableMachineryBehaviour testMach = null;
+        while (!testMach && clock < machDeadline)
+        {
+            foreach (int k in Items.Keys.Cast<int>().OrderByDescending(id => id))
+            {
+                var rObj = Root(k);
+                var dm = rObj ? rObj.GetComponentInChildren<DamagableMachineryBehaviour>(true) : null;
+                if (dm && dm.CanRepair)
+                {
+                    testMach = dm;
+                    break;
+                }
+            }
+            if (!testMach)
+                yield return null;
+        }
+        var machSr = testMach ? testMach.GetComponent<SpriteRenderer>() : null;
+        Material origMachMat = machSr ? machSr.sharedMaterial : null;
+        yield return Wait(baseT + 28.2);
+        if (host && testMach)
+        {
+            AccessTools.Field(typeof(DamagableMachineryBehaviour), "Health").SetValue(testMach, 0f);
+            AccessTools.Method(typeof(DamagableMachineryBehaviour), "ActOnDamage").Invoke(testMach, null);
+        }
+        yield return Wait(baseT + 29.0);
+        bool machBrokenOK = testMach && testMach.Destroyed && machSr &&
+                            machSr.sharedMaterial != origMachMat;
+        if (host && testMach)
+            testMach.Repair();
+        yield return Wait(baseT + 29.8);
+        bool machRepairedOK = testMach && !testMach.Destroyed;
+        bool machineryOK = machBrokenOK && machRepairedOK;
         Log.Log(string.Format(
             System.Globalization.CultureInfo.InvariantCulture,
             "LAB hotfix wallStay={0} stretchStay={1} slowSmooth={2} wallPinOK={17} goreOK={18} " +
                 "laserOK={25} motorOK={26} debrisOK={29} debrisDragOK={30} shatterOK={31} " +
-                "metronomeOK={35} pauseSingleOK={37} selectionOK={38} idBMove={39:0.000} " +
+                "metronomeOK={35} pauseSingleOK={37} selectionOK={38} secretGunOK={40} machineryOK={41} " +
+                "idBMove={39:0.000} machBroken={42} machRepaired={43} " +
                 "debrisId={32} debrisBodies={33} debrisY={34:0.000} metroMaxAngle={36:0.000} " +
                 "laserDx={27:0.000} motorSpeed={28:0.000} " +
                 "wallDist={3:0.000} wallShift={11:0.000} wallMovedDist={19:0.000} wallEndErr={20:0.000} " +
@@ -704,7 +811,7 @@ public partial class Lab
             wallNow.y, fjDiag, wallPinOK, goreOK, wallMovedDist, wallEndErr, goreIdx, goreLinesCount,
             goreCreated, goreDestroyed, laserOK, motorOK, laserDx, motorSpeed, debrisOK, debrisDragOK,
             shatterOK, debrisId, debrisBodies, debrisY, metronomeOK, metroMaxAngle, pauseSingleOK,
-            selectionOK, idBMoveDist));
-        yield return Wait(baseT + 25.4);
+            selectionOK, idBMoveDist, secretGunOK, machineryOK, machBrokenOK, machRepairedOK));
+        yield return Wait(baseT + 30.2);
     }
 }

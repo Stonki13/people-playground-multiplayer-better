@@ -671,7 +671,8 @@ namespace PlayLink
         }
 
         // Supports BOTH vanilla and Workshop modded items, including InstantiateOverride != null.
-        internal static SpawnableAsset LookupSpawnable(string key)
+        // Set allowHiddenOrLocked=true when resolving host-spawned world items (e.g. keypad easter eggs).
+        internal static SpawnableAsset LookupSpawnable(string key, bool allowHiddenOrLocked = false)
         {
             if (string.IsNullOrEmpty(key) || key.Length > 160)
                 return null;
@@ -684,12 +685,24 @@ namespace PlayLink
                 asset = cat.GetSpawnable(key);
                 if (!asset)
                     asset = ModdingApi.FindSpawnable(key);
+                if (!asset && allowHiddenOrLocked && cat.Catalog != null && cat.Catalog.Items != null)
+                {
+                    var all = cat.Catalog.Items;
+                    for (int i = 0; i < all.Length; i++)
+                        if (all[i] && string.Equals(all[i].name, key, StringComparison.Ordinal))
+                        {
+                            asset = all[i];
+                            break;
+                        }
+                }
             }
             catch
             {
                 return null;
             }
-            if (!asset || !asset.VisibleInCatalog || asset.IsLocked)
+            if (!asset)
+                return null;
+            if (!allowHiddenOrLocked && (!asset.VisibleInCatalog || asset.IsLocked))
                 return null;
             if (!asset.Prefab && asset.InstantiateOverride == null)
                 return null;

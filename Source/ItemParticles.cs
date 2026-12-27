@@ -83,6 +83,28 @@ namespace PlayLink
             public bool[] flareStates;
             public JetEngineBehaviour[] jets;
             public byte[] jetStates;
+            // Cached per-item FX & special-weapon component lists (eliminates repeated GetComponentsInChildren)
+            public LaserBehaviour[] lasers;
+            public IonThrusterBehaviour[] ions;
+            public HoverThrusterBehaviour[] hovers;
+            public ThrusterbedBehaviour[] beds;
+            public EnergySwordBehaviour[] swords;
+            public TeslaCoilBehaviour[] teslas;
+            public FlamethrowerBehaviour[] flames;
+            public LightningGunBehaviour[] lguns;
+            public PhysicsGunBehaviour[] physGuns;
+            public WormStaffBehaviour[] wormStaffs;
+            public TemperatureRayGunBehaviour[] tempRays;
+            public AdhesiveCouplerBehaviour[] couplers;
+            public DulcamarusBehaviour[] dulcs;
+            public ExhaustEffectsBehaviour[] exhausts;
+            public ChainsawBehaviour[] chainsaws;
+            public TelevisionBehaviour[] tvs;
+            public JukeboxBehaviour[] jukeboxes;
+            public RadioBehaviour[] radios;
+            public CosmeticRotationBehaviour[] cosmeticRots;
+            public MetronomeBehaviour[] metronomes;
+            public DamagableMachineryBehaviour[] machinery;
             public bool initialized;
         }
 
@@ -151,6 +173,7 @@ namespace PlayLink
             fireballHitOnceField = AccessTools.Field(typeof(FireballBehaviour), "hitOnce"),
             machineryDestroyedField = AccessTools.Field(typeof(DamagableMachineryBehaviour), "Destroyed"),
             machineryHealthField = AccessTools.Field(typeof(DamagableMachineryBehaviour), "Health"),
+            machineryInitHealthField = AccessTools.Field(typeof(DamagableMachineryBehaviour), "initialHealth"),
             sentryExplodedField = AccessTools.Field(typeof(SentryTurretBehaviour), "exploded"),
 #pragma warning disable 612
             raygunTargetPosField = AccessTools.Field(typeof(RaygunBehaviour), "targetPosition"),
@@ -179,7 +202,12 @@ namespace PlayLink
                 "<>1__state");
         static readonly System.Reflection.MethodInfo
             jetSetIntensityMethod = AccessTools.Method(typeof(JetEngineBehaviour), "SetVisualJetIntensity",
-                                                       new[] { typeof(float) });
+                                                       new[] { typeof(float) }),
+            machinerySetBrokenMethod = AccessTools.Method(typeof(DamagableMachineryBehaviour), "SetAsBroken",
+                                                          new[] { typeof(bool) }),
+            machineryActRepairMethod = AccessTools.Method(typeof(DamagableMachineryBehaviour), "ActOnRepair");
+        readonly Dictionary<DamagableMachineryBehaviour, bool> hostMachineryStates =
+            new Dictionary<DamagableMachineryBehaviour, bool>();
 
         static IEnumerator EmptyRoutine()
         {
@@ -343,7 +371,7 @@ namespace PlayLink
             PatchIfFound(patch, AccessTools.Method(typeof(DamagableMachineryBehaviour), "FixedUpdate"),
                          prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
             PatchIfFound(patch, AccessTools.Method(typeof(DamagableMachineryBehaviour), "Update"),
-                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeMachineryUpdate)));
             PatchIfFound(patch, AccessTools.Method(typeof(TankBarrelBehaviour), "Shoot"),
                          prefix: new HarmonyMethod(typeof(Session), nameof(BeforeTankBarrelShoot)));
             PatchIfFound(patch, AccessTools.EnumeratorMoveNext(
@@ -1328,6 +1356,14 @@ namespace PlayLink
             return true;
         }
 
+        static bool BeforeMachineryUpdate(DamagableMachineryBehaviour __instance)
+        {
+            if (!IsReplica)
+                return true;
+            // Allow broken-electronics sparks to emit naturally on destroyed replica machines.
+            return __instance && __instance.Destroyed;
+        }
+
         static bool BeforeMachineryEmp(DamagableMachineryBehaviour __instance)
         {
             if (!Online)
@@ -1818,7 +1854,28 @@ namespace PlayLink
                 lines = lrList.ToArray(),
                 lineHashes = new int[lrList.Count],
                 flares = root.GetComponentsInChildren<FlareBehaviour>(true),
-                jets = root.GetComponentsInChildren<JetEngineBehaviour>(true)
+                jets = root.GetComponentsInChildren<JetEngineBehaviour>(true),
+                lasers = root.GetComponentsInChildren<LaserBehaviour>(true),
+                ions = root.GetComponentsInChildren<IonThrusterBehaviour>(true),
+                hovers = root.GetComponentsInChildren<HoverThrusterBehaviour>(true),
+                beds = root.GetComponentsInChildren<ThrusterbedBehaviour>(true),
+                swords = root.GetComponentsInChildren<EnergySwordBehaviour>(true),
+                teslas = root.GetComponentsInChildren<TeslaCoilBehaviour>(true),
+                flames = root.GetComponentsInChildren<FlamethrowerBehaviour>(true),
+                lguns = root.GetComponentsInChildren<LightningGunBehaviour>(true),
+                physGuns = root.GetComponentsInChildren<PhysicsGunBehaviour>(true),
+                wormStaffs = root.GetComponentsInChildren<WormStaffBehaviour>(true),
+                tempRays = root.GetComponentsInChildren<TemperatureRayGunBehaviour>(true),
+                couplers = root.GetComponentsInChildren<AdhesiveCouplerBehaviour>(true),
+                dulcs = root.GetComponentsInChildren<DulcamarusBehaviour>(true),
+                exhausts = root.GetComponentsInChildren<ExhaustEffectsBehaviour>(true),
+                chainsaws = root.GetComponentsInChildren<ChainsawBehaviour>(true),
+                tvs = root.GetComponentsInChildren<TelevisionBehaviour>(true),
+                jukeboxes = root.GetComponentsInChildren<JukeboxBehaviour>(true),
+                radios = root.GetComponentsInChildren<RadioBehaviour>(true),
+                cosmeticRots = root.GetComponentsInChildren<CosmeticRotationBehaviour>(true),
+                metronomes = root.GetComponentsInChildren<MetronomeBehaviour>(true),
+                machinery = root.GetComponentsInChildren<DamagableMachineryBehaviour>(true)
             };
             cache.trailStates = new byte[cache.trails.Length];
             cache.lightStates = new uint[cache.lights.Length];
@@ -1868,7 +1925,7 @@ namespace PlayLink
                 // Only actively emitting/burning/lit components trigger an initial sync packet.
                 bool first = !cache.initialized;
                 cache.initialized = true;
-                WatchSpecialWeaponItem(id, item, now, first);
+                WatchSpecialWeaponItem(id, item, cache, now, first);
 
                 if (changedPs != null) changedPs.Clear();
                 if (changedTr != null) changedTr.Clear();
@@ -2180,7 +2237,8 @@ namespace PlayLink
                 var x = pair.Value;
                 if (!x.root)
                     continue;
-                var javelins = x.root.GetComponentsInChildren<JavelinBehaviour>(true);
+                var javelins = x.javelins;
+                if (javelins != null)
                 for (int i = 0; i < javelins.Length; i++)
                 {
                     var j = javelins[i];
@@ -2202,7 +2260,8 @@ namespace PlayLink
                     j.Laser.SetPosition(0, origin);
                     j.Laser.SetPosition(1, end);
                 }
-                var lasers = x.root.GetComponentsInChildren<LaserBehaviour>(true);
+                var lasers = x.lasers;
+                if (lasers != null)
                 for (int i = 0; i < lasers.Length; i++)
                 {
                     var l = lasers[i];
@@ -4652,14 +4711,14 @@ namespace PlayLink
 
         // ---- Host per-item watcher (zero idle traffic, late-joiner friendly) ----
 
-        void WatchSpecialWeaponItem(int id, Item item, float now, bool forceFirst)
+        void WatchSpecialWeaponItem(int id, Item item, ItemFxCache cache, float now, bool forceFirst)
         {
             var root = item.root;
             if (!root)
                 return;
 
             // 4. PhysicsGunBehaviour
-            var physGuns = root.GetComponentsInChildren<PhysicsGunBehaviour>(true);
+            var physGuns = cache.physGuns;
             for (int i = 0; i < physGuns.Length; i++)
             {
                 var pg = physGuns[i];
@@ -4708,7 +4767,7 @@ namespace PlayLink
             }
 
             // 5. WormStaffBehaviour
-            var staffs = root.GetComponentsInChildren<WormStaffBehaviour>(true);
+            var staffs = cache.wormStaffs;
             for (int i = 0; i < staffs.Length; i++)
             {
                 var ws = staffs[i];
@@ -4775,7 +4834,7 @@ namespace PlayLink
             }
 
             // 6. TemperatureRayGunBehaviour
-            var tempRays = root.GetComponentsInChildren<TemperatureRayGunBehaviour>(true);
+            var tempRays = cache.tempRays;
             for (int i = 0; i < tempRays.Length; i++)
             {
                 var tr = tempRays[i];
@@ -4825,7 +4884,7 @@ namespace PlayLink
             }
 
             // 7b. AdhesiveCouplerBehaviour (broken connections & late-join sync)
-            var couplers = root.GetComponentsInChildren<AdhesiveCouplerBehaviour>(true);
+            var couplers = cache.couplers;
             for (int i = 0; i < couplers.Length; i++)
             {
                 var c = couplers[i];
@@ -4871,7 +4930,7 @@ namespace PlayLink
             }
 
             // 7c. DulcamarusBehaviour (active siphon tendrils only)
-            var dulcs = root.GetComponentsInChildren<DulcamarusBehaviour>(true);
+            var dulcs = cache.dulcs;
             for (int i = 0; i < dulcs.Length; i++)
             {
                 var d = dulcs[i];
@@ -4945,7 +5004,7 @@ namespace PlayLink
             }
 
             // 8c. ExhaustEffectsBehaviour
-            var exhausts = root.GetComponentsInChildren<ExhaustEffectsBehaviour>(true);
+            var exhausts = cache.exhausts;
             for (int i = 0; i < exhausts.Length; i++)
             {
                 var ex = exhausts[i];
@@ -4996,7 +5055,7 @@ namespace PlayLink
             }
 
             // 8d. ChainsawBehaviour
-            var saws = root.GetComponentsInChildren<ChainsawBehaviour>(true);
+            var saws = cache.chainsaws;
             for (int i = 0; i < saws.Length; i++)
             {
                 var cs = saws[i];
@@ -5038,7 +5097,7 @@ namespace PlayLink
             }
 
             // 8e. TelevisionBehaviour
-            var tvs = root.GetComponentsInChildren<TelevisionBehaviour>(true);
+            var tvs = cache.tvs;
             for (int i = 0; i < tvs.Length; i++)
             {
                 var tv = tvs[i];
@@ -5080,7 +5139,7 @@ namespace PlayLink
             }
 
             // 8f. JukeboxBehaviour
-            var jukes = root.GetComponentsInChildren<JukeboxBehaviour>(true);
+            var jukes = cache.jukeboxes;
             for (int i = 0; i < jukes.Length; i++)
             {
                 var jb = jukes[i];
@@ -5123,7 +5182,7 @@ namespace PlayLink
             }
 
             // 8g. RadioBehaviour
-            var radios = root.GetComponentsInChildren<RadioBehaviour>(true);
+            var radios = cache.radios;
             for (int i = 0; i < radios.Length; i++)
             {
                 var rd = radios[i];
@@ -5165,7 +5224,7 @@ namespace PlayLink
             }
 
             // 8h. CosmeticRotationBehaviour (BoatMotor, Fan, Centrifuge, Hovercar)
-            var rots = root.GetComponentsInChildren<CosmeticRotationBehaviour>(true);
+            var rots = cache.cosmeticRots;
             for (int i = 0; i < rots.Length; i++)
             {
                 var cr = rots[i];
@@ -5207,7 +5266,7 @@ namespace PlayLink
             }
 
             // 8i. MetronomeBehaviour
-            var metros = root.GetComponentsInChildren<MetronomeBehaviour>(true);
+            var metros = cache.metronomes;
             for (int i = 0; i < metros.Length; i++)
             {
                 var mb = metros[i];
@@ -5247,6 +5306,40 @@ namespace PlayLink
                                    w.Write(act);
                                    w.Write(tempo);
                                    w.Write(anim);
+                               });
+            }
+
+            // 8j. DamagableMachineryBehaviour (broken shader + toggled sub-objects + repair)
+            var machs = cache.machinery;
+            for (int i = 0; i < machs.Length; i++)
+            {
+                var dm = machs[i];
+                if (!dm)
+                    continue;
+                bool dead = dm.Destroyed;
+                if (!hostMachineryStates.TryGetValue(dm, out bool prev))
+                {
+                    hostMachineryStates[dm] = dead;
+                    if (!dead)
+                        continue;
+                }
+                else if (prev == dead && !(forceFirst && dead))
+                {
+                    continue;
+                }
+                hostMachineryStates[dm] = dead;
+                int idx = i;
+                Vector4 ro = dm.RandomOffset;
+                Send(DebrisFx, w =>
+                               {
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(ItemFxDeviceVisual);
+                                   w.Write(id);
+                                   w.Write(idx);
+                                   w.Write((byte)6); // damagable machinery broken/repaired
+                                   w.Write(dead);
+                                   w.Write(Finite(ro.x, 100f));
+                                   w.Write(Finite(ro.y, 100f));
                                });
             }
         }
@@ -5722,6 +5815,7 @@ namespace PlayLink
             hostRadios.Clear();
             hostCosmeticRots.Clear();
             hostMetronomes.Clear();
+            hostMachineryStates.Clear();
             replicaPhysGuns.Clear();
             replicaWormStaffs.Clear();
             replicaTempRays.Clear();
@@ -6698,6 +6792,40 @@ namespace PlayLink
                         st.tempo = tempo;
                         st.animTimer = anim;
                         mb.Activated = act;
+                    });
+                }
+                else if (sub == 6) // DamagableMachineryBehaviour
+                {
+                    bool dead = r.ReadBoolean();
+                    float rx = Number(r, 100f);
+                    float ry = Number(r, 100f);
+                    QueueFx(time, () =>
+                    {
+                        if (!items.TryGetValue(id, out var x))
+                            return;
+                        var dm = FindChildComponent<DamagableMachineryBehaviour>(x, index);
+                        if (!dm)
+                            return;
+                        dm.RandomOffset = new Vector4(rx, ry, 0f, 0f);
+                        bool prevApp = applying;
+                        applying = true;
+                        try
+                        {
+                            if (dead && !dm.Destroyed)
+                            {
+                                machinerySetBrokenMethod?.Invoke(dm, new object[] { false });
+                            }
+                            else if (!dead && dm.Destroyed)
+                            {
+                                if (machineryHealthField != null && machineryInitHealthField != null)
+                                    machineryHealthField.SetValue(dm, machineryInitHealthField.GetValue(dm));
+                                machineryActRepairMethod?.Invoke(dm, null);
+                            }
+                        }
+                        finally
+                        {
+                            applying = prevApp;
+                        }
                     });
                 }
             }
