@@ -1996,7 +1996,13 @@ namespace PlayLink
                     return;
                 }
                 var source = peer.copied ?? copied;
-                if (source != null && source.Length + items.Count <= 256)
+                if (source != null && !HasPerm(HostPerms.AllowExplosives) &&
+                    source.Any(x => IsExplosiveAsset(LookupAny(x.SpawnableAssetName))))
+                {
+                    DenyGuest(peerId, "Explosives");
+                    return;
+                }
+                if (source != null && source.Length + items.Count <= MaxWorldItems)
                     Remember(ObjectStateConverter.Convert(source, point, flip));
                 else
                     TellPeer(peerId, "Copy a selection in this session first or check the object limit");

@@ -1,6 +1,6 @@
 param([string]$Game="C:\Program Files (x86)\Steam\steamapps\common\People Playground",
       [string]$LabRoot=(Join-Path ([IO.Path]::GetTempPath()) "PlayLink-$([guid]::NewGuid())"),
-      [ValidateSet('actions','world')][string[]]$Scenario=@('actions','world'),
+      [ValidateSet('actions','world','builds')][string[]]$Scenario=@('actions','world','builds'),
       [ValidateRange(0,254)][int]$Slot=0, # Different slots can run at the same time.
       [string]$Plugin)
 $ErrorActionPreference='Stop'
@@ -38,7 +38,7 @@ $processes=@()
 try{
     foreach($name in $Scenario){foreach($role in 'host','guest'){
         $dir="$LabRoot\$name\$role"
-        $processes+=Start-Process -FilePath "$dir\People Playground.exe" -WorkingDirectory $dir -WindowStyle Hidden -PassThru -ArgumentList "-batchmode -nosound -logFile run.log -screen-width 640 -screen-height 480 -lab-$name -lab-address=127.0.$Slot.$(1+[array]::IndexOf(@('actions','world'),$name))"
+        $processes+=Start-Process -FilePath "$dir\People Playground.exe" -WorkingDirectory $dir -WindowStyle Hidden -PassThru -ArgumentList "-batchmode -nosound -logFile run.log -screen-width 640 -screen-height 480 -lab-$name -lab-address=127.0.$Slot.$(1+[array]::IndexOf(@('actions','world','builds'),$name))"
     }}
     $limit=(Get-Date).AddSeconds(180)
     foreach($process in $processes){
@@ -100,6 +100,18 @@ if($Scenario -contains 'world'){
     $state=$results | Where-Object {$_ -like 'LAB world *'}
     if(!$state -or (Read-Number $state 'differs') -ne 0 -or (Read-Number $state 'wounds') -lt 1){$problems+='Worlds differ'}
     else{foreach($field in 'position','angle','health','wound'){if((Read-Number $state $field) -gt $(if($field -eq 'health'){0.1}else{0.01})){$problems+="Worlds differ in $field"}}}
+}
+if($Scenario -contains 'builds'){
+    $results=$logs['builds/guest']
+    foreach($k in 0..3){
+        $motion=$results | Where-Object {$_ -like "LAB lowfps k=$k *"}
+        if(!$motion -or (Read-Number $motion 'frozen') -gt 0.08 -or (Read-Number $motion 'jump') -gt 0.25){$problems+="Motion stutters with a slow host in window $k"}
+    }
+    foreach($role in 'host','guest'){
+        $lines=$logs["builds/$role"]
+        if(!($lines -like 'LAB people settled alive=15/15 *')){$problems+="People in a build died on $role"}
+        if(!($lines -like 'LAB format lost=0 *')){$problems+="A guest paste loses saved values on $role"}
+    }
 }
 if($problems){throw ($problems -join '; ')}
 Write-Host 'PASS two-player network lab'

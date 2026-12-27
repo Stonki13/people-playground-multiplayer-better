@@ -25,14 +25,15 @@ public partial class Lab : BaseUnityPlugin
                                  .Select(a => a.Substring(13))
                                  .DefaultIfEmpty("127.0.0.1")
                                  .First();
-    static int profile => world ? (clock < 8.5  ? 0
+    static int profile => builds ? 0 : world ? (clock < 8.5  ? 0
                                    : clock < 14 ? 1
                                                 : 2)
                                 : Math.Max(0, Math.Min(2, (int)(clock / 13)));
     // Milliseconds left of the current total outage, or zero.
     static int Outage()
     {
-        double left = world                ? cuts.Select(c => clock >= c ? c + .67 - clock : 0).Max()
+        double left = builds               ? 0
+                      : world              ? cuts.Select(c => clock >= c ? c + .67 - clock : 0).Max()
                       : clock % 13 >= 1.55 ? 2.22 - clock % 13
                                            : 0;
         return (int)(Math.Max(0, left) * 1000);
@@ -115,6 +116,8 @@ public partial class Lab : BaseUnityPlugin
     {
         if (!armed)
             return true;
+        if (builds)
+            return false;
         if (world)
             return WorldPointer();
         double t = clock % 13;
@@ -147,6 +150,7 @@ public partial class Lab : BaseUnityPlugin
         MuteAudio();
         if (!armed)
             return;
+        Stall();
         long now = Now;
         pending.Sort((a, b) => a.Item1.CompareTo(b.Item1));
         try
@@ -187,11 +191,19 @@ public partial class Lab : BaseUnityPlugin
         h.Patch(send, prefix: new HarmonyMethod(typeof(Lab), "Queue"));
         h.Patch(AccessTools.Method(st, "TickPointer"), prefix: new HarmonyMethod(typeof(Lab), "Pointer"));
         h.Patch(AccessTools.Method(st, "Read"), prefix: new HarmonyMethod(typeof(Lab), "Read"));
+        if (builds)
+        {
+            yield return PreparePeople();
+            h.Patch(AccessTools.Method(st, "LateUpdate"), prefix: new HarmonyMethod(typeof(Lab), "CostStart"),
+                    postfix: new HarmonyMethod(typeof(Lab), "CostStop"));
+        }
         if (host)
         {
             if (world)
                 BuildWorld();
-            for (int i = 0; i < 3 && !world; i++)
+            if (builds)
+                Place(CatalogBehaviour.Main.GetSpawnable("Pistol"), new Vector2(0, 12));
+            for (int i = 0; i < 3 && !world && !builds; i++)
             {
                 var root = (GameObject)Call("Create", CatalogBehaviour.Main.GetSpawnable("Pistol"),
                                             new Vector2(i == 0 ? 0 : 10 + i * 3, 7), false);
@@ -210,9 +222,9 @@ public partial class Lab : BaseUnityPlugin
             Call("Begin", false, File.ReadAllText(file));
         }
         link = Field("link");
-        for (int i = 0; i < 350 && (int)Prop("Count") < (world ? 22 : 3); i++)
+        for (int i = 0; i < 350 && (int)Prop("Count") < (builds ? 1 : world ? 22 : 3); i++)
             yield return new WaitForSecondsRealtime(.1f);
-        if ((int)Prop("Count") < (world ? 22 : 3))
+        if ((int)Prop("Count") < (builds ? 1 : world ? 22 : 3))
         {
             Log.LogError("LAB no connection");
             Application.Quit();
@@ -232,10 +244,15 @@ public partial class Lab : BaseUnityPlugin
         }
         armed = true;
         Log.Log("LAB ready");
-        if (world)
+        if (world || builds)
         {
-            yield return World();
-            yield return Parity();
+            if (builds)
+                yield return Builds();
+            else
+            {
+                yield return World();
+                yield return Parity();
+            }
             Log.Log("LAB finished");
             yield return new WaitForSecondsRealtime(.7f);
             Application.Quit();

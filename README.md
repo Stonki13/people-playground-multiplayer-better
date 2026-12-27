@@ -1,6 +1,6 @@
 # People Playground Multiplayer Better
 
-**PlayLink 3.1.5** is an unofficial up-to-12-player co-op mod for People Playground on Windows x64. One player hosts the physics simulation. Up to 11 friends can join, drag objects, fire weapons, drive vehicles, build connections, use shared Workshop mods, chat, and spawn items in the same scene.
+**PlayLink 3.1.6** is an unofficial up-to-12-player co-op mod for People Playground on Windows x64. One player hosts the physics simulation. Up to 11 friends can join, drag objects, fire weapons, drive vehicles, build connections, use shared Workshop mods, chat, and spawn items in the same scene.
 
 **[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-3.1.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
@@ -33,7 +33,7 @@ You play as the cursor. Your local cursor stays unchanged. Every connected playe
 
 Cursor updates run independently of the world stream (up to 120 Hz on LAN, 65 Hz on Steam, falling back to 30 Hz when congested), up to 133 Hz while actively dragging. On Steam (`SteamNetworkingSockets`), button transitions use reliable no-nagle messages and motion uses unreliable no-delay samples. Every sample includes the current grab target. A release, loss of focus or 450 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
 
-The guest shows the world slightly late, by 12 to 120 ms beyond the network delay, depending on how unevenly packets arrive. That buffer keeps motion continuous on a poor connection. After a stall the guest plays the missed motion back quickly instead of teleporting. Clicks that arrive together are queued and run in order.
+The guest shows the world slightly late, by 12 to 120 ms beyond the network delay, depending on how unevenly packets arrive. When the host's frame rate drops, the buffer grows with it so that motion slows down evenly instead of freezing between frames. That buffer keeps motion continuous on a poor connection. After a stall the guest plays the missed motion back quickly instead of teleporting. Clicks that arrive together are queued and run in order.
 
 ## Play
 
@@ -55,7 +55,7 @@ Both players use their usual input bindings. The host simulates physics and hold
 ## Scope and testing
 
 - This release targets ordinary unlocked vanilla items. Modded content, custom tools, arbitrary machine state, specialty weapons and exact particles, blood, lighting and audio are outside the verified set. Replicas may differ visually. Save on the host.
-- Limits are 256 tracked roots, 512 visible wires, 128 live launcher projectiles and 256 KiB per frame. Complex builds can reach the frame limit first. If a session loses sync, reconnect from an empty map.
+- Limits are 1024 tracked objects, 2048 visible wires, 128 live launcher projectiles and 256 KiB per frame. Complex builds can reach the frame limit first. If a session loses sync, reconnect from an empty map.
 - Tested with two local game processes: spawning, dragging, deletion, gunfire and impacts, ten wire types, cutting and flipped contraption pastes. The Steam login and private lobby were tested live.
 - `NetworkLab` repeats those sessions with simulated round trips of about 80, 180 and 300 ms, jitter, 2 to 12% packet loss and 670 ms outages. It then pauses the host and compares every body, limb, wound, flame, wire and shot count on both sides.
 - A two-account internet session remains unverified. The lab and the in-memory transport tests do not exercise Valve's network.
@@ -76,7 +76,7 @@ dotnet run --project Tests/Transport.csproj
 .\NetworkLab\Run.ps1
 ```
 
-The network lab starts four hidden copies of the game for about a minute and keeps their logs in a temporary folder of about 2 GB, which you can delete afterwards. Install PlayLink first.
+The network lab starts six hidden copies of the game for about a minute, needs about 5 GB of free memory, and keeps their logs in a temporary folder of about 3 GB, which you can delete afterwards. Install PlayLink first.
 
 For a release, match the plugin, assembly and manager versions, then publish the generated `PlayLink-27681857.dll` with the manager, setup alias and ZIP under a stable `vMAJOR.MINOR.PATCH` tag. Older managers use the build-specific DLL for in-place updates.
 

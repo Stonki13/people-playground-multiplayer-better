@@ -11,12 +11,14 @@ namespace PlayLink
     internal sealed class Playback
     {
         const int Window = 60;
-        const float MinDelay = .012f, MaxSpacing = .028f, Cushion = .004f, Most = .12f;
-        readonly float[] late = new float[Window], sorted = new float[Window];
+        const float MinDelay = .012f, Cushion = .004f;
+        // Most covers network jitter. A slow host adds its own frame time on top, up to MaxSpacing.
+        const float Most = .12f, MaxSpacing = .3f, Usual = 1f / 60;
+        readonly float[] late = new float[Window], wait = new float[Window], sorted = new float[Window];
         int count, slot;
         bool hasLast;
-        float offset, lastHostTime, avgInterval = 1f / 60, delay = MinDelay + Cushion,
-                                    averageFrame = 1f / 60;
+        float offset, lastHostTime, avgInterval = Usual, delay = MinDelay + Cushion,
+                                    averageFrame = Usual;
         public bool Started { get; private set; }
         public float Head { get; private set; }
         public float Delay => delay;
@@ -25,21 +27,20 @@ namespace PlayLink
             count = slot = 0;
             hasLast = false;
             offset = lastHostTime = Head = 0;
-            avgInterval = averageFrame = 1f / 60;
+            avgInterval = averageFrame = Usual;
             delay = MinDelay + Cushion;
             Started = false;
         }
         public void Arrived(float hostTime, float now)
         {
-            if (hasLast)
-            {
-                float dt = hostTime - lastHostTime;
-                if (dt > 0.002f && dt < 0.08f)
-                    avgInterval = Mathf.Lerp(avgInterval, dt, dt < avgInterval ? .2f : .08f);
-            }
+            float gap = hasLast ? Mathf.Clamp(hostTime - lastHostTime, 0, MaxSpacing) : 0;
+            if (gap > .002f)
+                avgInterval = Mathf.Lerp(avgInterval, gap, gap < avgInterval ? .2f : .08f);
             hasLast = true;
             lastHostTime = hostTime;
             late[slot] = now - hostTime;
+            // How far behind the host the guest had to be to still have motion left when this arrived.
+            wait[slot] = late[slot] + gap;
             slot = (slot + 1) % Window;
             count = Math.Min(count + 1, Window);
             Array.Copy(late, sorted, count);
@@ -49,11 +50,13 @@ namespace PlayLink
             float targetOffset = sorted[0];
             offset = !Started || targetOffset < offset ? targetOffset
                                                        : Mathf.Lerp(offset, targetOffset, .1f);
-            // Cover 95th-percentile jitter + measured host snapshot spacing + small phase cushion
-            // so moving objects almost never underrun and freeze on the newest sample.
-            float usual = sorted[(count - 1) * 95 / 100] - offset;
-            float spacing = Mathf.Clamp(avgInterval, MinDelay, MaxSpacing);
-            float targetDelay = Mathf.Clamp(spacing + usual + Cushion, MinDelay, Most);
+            // Cover the wait for all but the slowest 5% of snapshots, so moving objects almost never
+            // run out of motion and freeze, whether the network or the host's frame rate is slow.
+            Array.Copy(wait, sorted, count);
+            Array.Sort(sorted, 0, count);
+            float needed = sorted[(count - 1) * 95 / 100] - offset + Cushion;
+            float targetDelay =
+                Mathf.Clamp(needed, MinDelay, Most + 1.5f * Mathf.Max(0, avgInterval - Usual));
             delay = !Started || targetDelay >= delay ? targetDelay : Mathf.Lerp(delay, targetDelay, .12f);
             if (Started)
                 return;

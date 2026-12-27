@@ -15,7 +15,7 @@ namespace PlayLink
         // Local matching contraptions use the host's own file via SHA-256.
         // Non-matching contraptions transfer a strict, whitelisted, Deflate-compressed ObjectState[]
         // representation (never raw Ceras bytes) and reconstruct via PPG's native ObjectStateConverter.
-        const byte BuildFormatVersion = 1;
+        const byte BuildFormatVersion = 2;
         const int MaxBuildRoots = MaxWorldItems;
         const int MaxBuildChildrenPerRoot = 1024;
         const int MaxBuildTotalChildren = 16384;
@@ -70,8 +70,19 @@ namespace PlayLink
             Vector2Int = 25,
             Vector3Int = 26,
             Bounds = 27,
-            Rect = 28
+            Rect = 28,
+            Struct = 29
         }
+
+        // Small game structs saved inside components, sent field by field. The index is the wire format, so
+        // only add to the end. Without the first, people arrive with no blood and die on the spot.
+        static readonly Type[] BuildStructs = { typeof(BloodContainer.SerialisableDistribution),
+                                                typeof(SharpAxis), typeof(ExplosionCreator.ExplosionParameters) };
+        static readonly FieldInfo[][] buildStructFields =
+            BuildStructs.Select(t => t.GetFields(BindingFlags.Instance | BindingFlags.Public)
+                                         .OrderBy(f => f.Name, StringComparer.Ordinal)
+                                         .ToArray())
+                .ToArray();
 
         static readonly Assembly GameAssembly = typeof(PhysicalBehaviour).Assembly;
         static readonly Dictionary<string, Type> buildMonoCache = new Dictionary<string, Type>();
@@ -379,6 +390,8 @@ namespace PlayLink
                 return BuildValueTag.Rect;
             if (IsAllowedEnumType(t))
                 return BuildValueTag.Enum;
+            if (Array.IndexOf(BuildStructs, t) >= 0)
+                return BuildValueTag.Struct;
             return BuildValueTag.Null;
         }
 
@@ -425,6 +438,11 @@ namespace PlayLink
                 return value is Bounds b && IsSafeFinite(b);
             case BuildValueTag.Rect:
                 return value is Rect rect && IsSafeFinite(rect);
+            case BuildValueTag.Struct:
+                foreach (var part in buildStructFields[Array.IndexOf(BuildStructs, value.GetType())])
+                    if (!CanWriteScalar(part.GetValue(value), ClassifyScalarType(part.FieldType)))
+                        return false;
+                return true;
             default:
                 return false;
             }
@@ -611,6 +629,14 @@ namespace PlayLink
                 w.Write(rect.height);
                 break;
             }
+            case BuildValueTag.Struct:
+            {
+                int index = Array.IndexOf(BuildStructs, value.GetType());
+                w.Write((byte)index);
+                foreach (var f in buildStructFields[index])
+                    WriteBuildScalar(w, f.GetValue(value), f.FieldType);
+                break;
+            }
             default:
                 throw new InvalidDataException("Unsupported value tag");
             }
@@ -685,10 +711,29 @@ namespace PlayLink
             case BuildValueTag.Rect:
                 return new Rect(ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r), ReadBuildFiniteFloat(r),
                                 ReadBuildFiniteFloat(r));
+            case BuildValueTag.Struct:
+            {
+                int index = r.ReadByte();
+                if (index >= BuildStructs.Length || (enumType != null && enumType != BuildStructs[index]))
+                    throw new InvalidDataException("Unsupported struct");
+                object value = Activator.CreateInstance(BuildStructs[index]);
+                foreach (var f in buildStructFields[index])
+                {
+                    object part = ReadBuildScalar(r);
+                    if (part != null && part.GetType() != f.FieldType)
+                        throw new InvalidDataException("Unexpected struct field type");
+                    f.SetValue(value, part);
+                }
+                return value;
+            }
             default:
                 throw new InvalidDataException("Unsupported value tag");
             }
         }
+
+        static Type ResolveBuildStruct(int index) =>
+            index < BuildStructs.Length ? BuildStructs[index]
+                                        : throw new InvalidDataException("Unsupported struct");
 
         static Type ElementTypeForTag(BuildValueTag tag)
         {
@@ -768,16 +813,28 @@ namespace PlayLink
                 w.Write((byte)elemTag);
                 if (elemTag == BuildValueTag.Enum)
                     WriteBuildString(w, elemType.FullName, MaxBuildNameLength);
+                else if (elemTag == BuildValueTag.Struct)
+                    w.Write((byte)Array.IndexOf(BuildStructs, elemType));
                 w.Write(arr.Length);
                 for (int i = 0; i < arr.Length; i++)
                     WriteScalarBody(w, arr.GetValue(i), elemTag);
                 return;
             }
+            WriteBuildScalar(w, value, t);
+        }
+        static void WriteBuildScalar(BinaryWriter w, object value, Type t)
+        {
             var tag = ClassifyScalarType(t);
             w.Write((byte)tag);
             if (tag == BuildValueTag.Enum)
                 WriteBuildString(w, t.FullName, MaxBuildNameLength);
             WriteScalarBody(w, value, tag);
+        }
+        static object ReadBuildScalar(BinaryReader r)
+        {
+            var tag = (BuildValueTag)r.ReadByte();
+            return ReadScalarBody(
+                r, tag, tag == BuildValueTag.Enum ? ResolveEnumType(ReadBuildString(r, MaxBuildNameLength)) : null);
         }
 
         static object ReadBuildValue(BinaryReader r)
@@ -792,7 +849,8 @@ namespace PlayLink
                     throw new InvalidDataException("Invalid array element tag");
                 Type elemType = elemTag == BuildValueTag.Enum
                                     ? ResolveEnumType(ReadBuildString(r, MaxBuildNameLength))
-                                    : ElementTypeForTag(elemTag);
+                                : elemTag == BuildValueTag.Struct ? ResolveBuildStruct(r.ReadByte())
+                                                                  : ElementTypeForTag(elemTag);
                 int len = r.ReadInt32();
                 if (len < 0 || len > MaxBuildArrayLength)
                     throw new InvalidDataException("Array length out of bounds");

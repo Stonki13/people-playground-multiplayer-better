@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.1.5.0")]
+[assembly:System.Reflection.AssemblyVersion("3.1.6.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.1.5")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.1.6")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -299,6 +299,8 @@ namespace PlayLink
                             w.Write(flip);
                         });
         }
+        // The network format changes between releases, so both players need the same game and the same mod.
+        string BothVersions => Application.version + "+" + Info.Metadata.Version;
         internal void Begin(bool hosting, string text)
         {
             End("Offline");
@@ -306,7 +308,7 @@ namespace PlayLink
             link = new Link();
             try
             {
-                link.Start(text, Application.version, hosting);
+                link.Start(text, BothVersions, hosting);
             }
             catch (Exception e)
             {
@@ -2319,7 +2321,7 @@ namespace PlayLink
             link = new Link();
             try
             {
-                link.OpenSteam(id, Application.version);
+                link.OpenSteam(id, BothVersions);
                 pending = offer = null;
             }
             catch (Exception e)
