@@ -17,12 +17,12 @@ using Microsoft.Win32;
 
 [assembly:AssemblyTitle("PlayLink Manager")]
 [assembly:AssemblyProduct("PlayLink")]
-[assembly:AssemblyVersion("3.1.2.0")]
-[assembly:AssemblyFileVersion("3.1.2.0")]
+[assembly:AssemblyVersion("3.1.3.0")]
+[assembly:AssemblyFileVersion("3.1.3.0")]
 
 static partial class Setup
 {
-    public const string Version = "3.1.2";
+    public const string Version = "3.1.3";
     const string GameHash = "D27C34AE29805CD1EBC4419F8C6BA3621357C7BA38FF16706FB6E85674DD1D97";
     const string LoaderHash = "F752CE4E838F4C305B9DA1404B6745F2CFF23B8BFD494F79F0C84D0A01F59B46";
     const string Url =

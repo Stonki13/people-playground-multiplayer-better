@@ -869,8 +869,12 @@ namespace PlayLink
         bool Identify(PhysicalBehaviour p, out int id, out int index)
         {
             id = index = -1;
-            return p && ids.TryGetValue(p.transform.root.gameObject, out id) &&
-                   items.TryGetValue(id, out var item) && (index = Array.IndexOf(item.parts, p)) >= 0;
+            if (!p)
+                return false;
+            if (!ids.TryGetValue(p.transform.root.gameObject, out id) &&
+                !partToItemId.TryGetValue(p, out id))
+                return false;
+            return items.TryGetValue(id, out var item) && (index = Array.IndexOf(item.parts, p)) >= 0;
         }
         static bool BeginHold(DragTool __instance)
         {
@@ -1726,7 +1730,19 @@ namespace PlayLink
                 if (kind == ActionId.All)
                     Button<ClearButtonBehaviour>()?.ClearEverything();
                 else if (kind == ActionId.Debris)
-                    Button<ClearDebrisBehaviour>()?.Clear();
+                {
+                    if (Guest)
+                    {
+                        foreach (var dc in FindObjectsOfType<DebrisComponent>())
+                            if (dc && !ids.ContainsKey(dc.gameObject) &&
+                                !ids.ContainsKey(dc.transform.root.gameObject))
+                                Destroy(dc.gameObject);
+                    }
+                    else
+                    {
+                        Button<ClearDebrisBehaviour>()?.Clear();
+                    }
+                }
                 else if (kind == ActionId.Living)
                     Button<ClearLivingBehaviour>()?.Clear();
             }

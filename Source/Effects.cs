@@ -117,7 +117,21 @@ namespace PlayLink
                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaBreak)));
             patch.Patch(AccessTools.Method(typeof(DestroyableBehaviour), "OnDebrisCreated",
                                            new[] { typeof(GameObject), typeof(Vector2) }),
-                        prefix: new HarmonyMethod(typeof(Session), nameof(OnDestroyableDebris)));
+                        postfix: new HarmonyMethod(typeof(Session), nameof(AfterDestroyableDebris)));
+            PatchIfFound(patch, AccessTools.Method(typeof(DestroyableBehaviour), "ApplyAncestorProperties",
+                                                   new[] { typeof(Rigidbody2D), typeof(PhysicalBehaviour),
+                                                           typeof(Vector2), typeof(GameObject) }),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterApplyAncestorProperties)));
+            PatchIfFound(patch, AccessTools.Method(typeof(LimbBehaviour), "ShatterProcedurally",
+                                                   new[] { typeof(LimbBehaviour.ShatterFlags) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeLimbShatter)),
+                         finalizer: new HarmonyMethod(typeof(Session), nameof(FinalizeLimbShatter)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ShatteredObjectGenerator), "Generate",
+                                                   new[] { typeof(Transform), typeof(Rigidbody2D),
+                                                           typeof(GameObject[]) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeShatterGenerate)),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterShatterGenerate)),
+                         finalizer: new HarmonyMethod(typeof(Session), nameof(FinalizeShatterGenerate)));
             patch.Patch(AccessTools.Method(typeof(BulbBehaviour), "Break", new[] { typeof(Vector2) }),
                         prefix: new HarmonyMethod(typeof(Session), nameof(OnBulbBreak)));
             patch.Patch(AccessTools.Method(typeof(BalloonBehaviour), "Pop"),
@@ -606,11 +620,174 @@ namespace PlayLink
 
         static bool BlockReplicaBreak() => !IsReplica || Main.applying;
 
-        static void OnDestroyableDebris(DestroyableBehaviour __instance, Vector2 __1)
+        static LimbBehaviour activeShatterLimb;
+        static int activeShatterItemId = -1, activeShatterLimbIdx = -1;
+        struct ShatterGenState
         {
-            if (!Online || !Main.Host || Main.applying || !__instance || !__instance.DebrisPrefab)
+            public bool active, savedRandom;
+            public int genKind, seed;
+            public float brightness;
+            public UnityEngine.Random.State prevState;
+        }
+
+        static bool BeforeLimbShatter(LimbBehaviour __instance)
+        {
+            if (IsReplica)
+                return Main.applying;
+            if (Online && Main.Host && __instance && Main.TryLocateLimb(__instance, out int lid, out int lidx))
+            {
+                activeShatterLimb = __instance;
+                activeShatterItemId = lid;
+                activeShatterLimbIdx = lidx;
+            }
+            return true;
+        }
+
+        static Exception FinalizeLimbShatter(Exception __exception)
+        {
+            activeShatterLimb = null;
+            activeShatterItemId = -1;
+            activeShatterLimbIdx = -1;
+            return __exception;
+        }
+
+        static void BeforeShatterGenerate(ShatteredObjectGenerator __instance, GameObject[] __2,
+                                          out ShatterGenState __state)
+        {
+            __state = default;
+            if (!Online || !Main.Host || Main.applying || !activeShatterLimb || !__instance || __2 == null)
                 return;
-            if (!Main.TryLocateComponent(__instance, out int id, out int index))
+            var init = activeShatterLimb.ShatteredObjectGenerators;
+            if (!init)
+                return;
+            int genKind = __instance == init.BoneGenerator   ? 0
+                          : __instance == init.FleshGenerator ? 1
+                          : __instance == init.SkinGenerator  ? 2
+                                                              : -1;
+            if (genKind < 0)
+                return;
+            __state.active = true;
+            __state.genKind = genKind;
+            __state.brightness = __instance.Brightness;
+            __state.seed = Main.NextFxSeed();
+            __state.prevState = UnityEngine.Random.state;
+            __state.savedRandom = true;
+            UnityEngine.Random.InitState(__state.seed);
+        }
+
+        static void AfterShatterGenerate(GameObject[] __2, int __result, ShatterGenState __state)
+        {
+            if (!__state.active || __result <= 0 || __2 == null || !Online || !Main.Host ||
+                Main.items.Count >= MaxWorldItems)
+                return;
+            var container = new GameObject("PlayLinkShatter");
+            container.GetOrAddComponent<DebrisComponent>();
+            for (int i = 0; i < __result && i < __2.Length; i++)
+                if (__2[i])
+                    __2[i].transform.SetParent(container.transform, true);
+            string key = "shatter:" + activeShatterItemId + ":" + activeShatterLimbIdx + ":" +
+                         __state.genKind + ":" + __state.seed + ":" +
+                         Mathf.RoundToInt(__state.brightness * 1000f);
+            Main.TrackAndSpawnDebris(container, key, null);
+        }
+
+        static Exception FinalizeShatterGenerate(ShatterGenState __state, Exception __exception)
+        {
+            if (__state.savedRandom)
+                UnityEngine.Random.state = __state.prevState;
+            return __exception;
+        }
+
+        GameObject InstantiateShatterReplica(string spawnKey)
+        {
+            if (UserPreferenceManager.Current.GorelessMode)
+                return null;
+            var parts = spawnKey.Split(':');
+            if (parts.Length != 6 ||
+                !int.TryParse(parts[1], out int srcId) ||
+                !int.TryParse(parts[2], out int limbIdx) ||
+                !int.TryParse(parts[3], out int genKind) ||
+                !int.TryParse(parts[4], out int seed) ||
+                !int.TryParse(parts[5], out int brightMilli))
+                return null;
+            if (!items.TryGetValue(srcId, out var srcItem) || limbIdx < 0 || limbIdx >= srcItem.limbs.Length)
+                return null;
+            var limb = srcItem.limbs[limbIdx];
+            var init = limb ? limb.ShatteredObjectGenerators : null;
+            if (!init)
+                return null;
+            var gen = genKind == 0   ? init.BoneGenerator
+                      : genKind == 1 ? init.FleshGenerator
+                      : genKind == 2 ? init.SkinGenerator
+                                     : null;
+            if (!gen)
+                return null;
+            var container = new GameObject("PlayLinkShatter");
+            container.GetOrAddComponent<DebrisComponent>();
+            var prevState = UnityEngine.Random.state;
+            float prevBrightness = gen.Brightness;
+            bool prevApplying = applying;
+            var buf = new GameObject[Math.Max(1, gen.PartCount)];
+            int count = 0;
+            applying = true;
+            UnityEngine.Random.InitState(seed);
+            gen.Brightness = brightMilli * 0.001f;
+            try
+            {
+                count = gen.Generate(limb.transform, null, buf);
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink InstantiateShatterReplica: " + e.Message);
+            }
+            finally
+            {
+                gen.Brightness = prevBrightness;
+                UnityEngine.Random.state = prevState;
+                applying = prevApplying;
+            }
+            if (count <= 0)
+            {
+                Destroy(container);
+                return null;
+            }
+            for (int i = 0; i < count; i++)
+            {
+                var go = buf[i];
+                if (!go)
+                    continue;
+                go.transform.SetParent(container.transform, true);
+                var joints = go.GetComponents<Joint2D>();
+                for (int j = 0; j < joints.Length; j++)
+                    if (joints[j])
+                        Destroy(joints[j]);
+            }
+            return container;
+        }
+
+        static void AfterApplyAncestorProperties(GameObject __3)
+        {
+            if (!Online || !Main.Host || Main.applying || !__3 || Main.ids.ContainsKey(__3))
+                return;
+            if (__3.name.StartsWith("SentryTurretDebris", StringComparison.Ordinal))
+            {
+                __3.GetOrAddComponent<DebrisComponent>();
+                var prefab = Main.LookupDebrisPrefab("debris:res/Prefabs/SentryTurretDebris");
+                if (prefab)
+                    Main.TrackAndSpawnDebris(__3, "debris:res/Prefabs/SentryTurretDebris", prefab);
+            }
+        }
+
+        static void AfterDestroyableDebris(DestroyableBehaviour __instance, GameObject __0, Vector2 __1)
+        {
+            if (!Online || !Main.Host || Main.applying || !__instance || !__0 || !__instance.DebrisPrefab)
+                return;
+            if (Main.TryGetDebrisKey(__instance.DebrisPrefab, out string key))
+            {
+                Main.TrackAndSpawnDebris(__0, key, __instance.DebrisPrefab);
+                return;
+            }
+            if (!Main.TryLocateChildComponent(__instance, out int id, out int index))
                 return;
             var t = __instance.transform;
             Vector2 pos = t.position;
@@ -1700,11 +1877,10 @@ namespace PlayLink
                 Sprite vaseSprite = null;
                 float burn = 0f, burnIntensity = 0f, charge = 0f, temp = 0f;
                 bool onFire = false, simTemp = false;
-                if (items.TryGetValue(id, out var x) && index >= 0 && index < x.bodies.Length)
+                if (items.TryGetValue(id, out var x))
                 {
-                    var b = x.bodies[index];
-                    var phys = index < x.parts.Length ? x.parts[index] : null;
-                    var dest = b ? b.GetComponent<DestroyableBehaviour>() : null;
+                    var dest = FindChildComponent<DestroyableBehaviour>(x, index);
+                    var phys = dest ? dest.GetComponent<PhysicalBehaviour>() : null;
                     if (dest)
                     {
                         debrisPrefab = dest.DebrisPrefab;

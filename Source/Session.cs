@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.1.2.0")]
+[assembly:System.Reflection.AssemblyVersion("3.1.3.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.1.2")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.1.3")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -26,6 +26,9 @@ namespace PlayLink
             public LimbBehaviour[] limbs;
             public PersonBehaviour person;
             public SpawnableAsset asset;
+            public string spawnKey;
+            public GameObject prefab;
+            public bool isDebris;
             public bool[] removed;
             public bool repair;
             public FirearmBehaviour[] guns;
@@ -526,10 +529,125 @@ namespace PlayLink
                 SendFullWorldTo(peerId);
             }
         }
+        readonly Dictionary<string, GameObject> debrisPrefabByKey =
+            new Dictionary<string, GameObject>(StringComparer.Ordinal);
+        readonly Dictionary<GameObject, string> debrisKeyByPrefab = new Dictionary<GameObject, string>();
+        int debrisRegistryCatalogCount = -1;
+        readonly Dictionary<PhysicalBehaviour, int> partToItemId = new Dictionary<PhysicalBehaviour, int>();
+
+        void EnsureDebrisRegistry()
+        {
+            var catalog = CatalogBehaviour.Main ? CatalogBehaviour.Main.Catalog : null;
+            int count = catalog != null && catalog.Items != null ? catalog.Items.Length : 0;
+            if (debrisRegistryCatalogCount == count && debrisPrefabByKey.Count > 0)
+                return;
+            debrisRegistryCatalogCount = count;
+            debrisPrefabByKey.Clear();
+            debrisKeyByPrefab.Clear();
+            if (catalog != null && catalog.Items != null)
+            {
+                var sorted = catalog.Items.Where(a => a && a.Prefab && !string.IsNullOrEmpty(a.name))
+                                 .OrderBy(a => a.name, StringComparer.Ordinal)
+                                 .ToArray();
+                var queue = new Queue<KeyValuePair<GameObject, string>>();
+                for (int i = 0; i < sorted.Length; i++)
+                    queue.Enqueue(new KeyValuePair<GameObject, string>(sorted[i].Prefab, sorted[i].name));
+                while (queue.Count > 0)
+                {
+                    var cur = queue.Dequeue();
+                    var prefab = cur.Key;
+                    var prefix = cur.Value;
+                    var dests = prefab.GetComponentsInChildren<DestroyableBehaviour>(true);
+                    for (int i = 0; i < dests.Length; i++)
+                    {
+                        var dp = dests[i] ? dests[i].DebrisPrefab : null;
+                        if (!dp || debrisKeyByPrefab.ContainsKey(dp))
+                            continue;
+                        string key = "debris:" + prefix + "#" + i;
+                        debrisKeyByPrefab[dp] = key;
+                        debrisPrefabByKey[key] = dp;
+                        queue.Enqueue(new KeyValuePair<GameObject, string>(dp, prefix + "#" + i));
+                    }
+                }
+            }
+            var sentryDebris = Resources.Load<GameObject>("Prefabs/SentryTurretDebris");
+            if (sentryDebris && !debrisKeyByPrefab.ContainsKey(sentryDebris))
+            {
+                debrisKeyByPrefab[sentryDebris] = "debris:res/Prefabs/SentryTurretDebris";
+                debrisPrefabByKey["debris:res/Prefabs/SentryTurretDebris"] = sentryDebris;
+            }
+        }
+
+        bool TryGetDebrisKey(GameObject prefab, out string key)
+        {
+            key = null;
+            if (!prefab)
+                return false;
+            EnsureDebrisRegistry();
+            return debrisKeyByPrefab.TryGetValue(prefab, out key);
+        }
+
+        GameObject LookupDebrisPrefab(string key)
+        {
+            if (string.IsNullOrEmpty(key))
+                return null;
+            EnsureDebrisRegistry();
+            return debrisPrefabByKey.TryGetValue(key, out var go) ? go : null;
+        }
+
+        void TrackAndSpawnDebris(GameObject debrisGo, string spawnKey, GameObject prefab)
+        {
+            if (!Host || !started || !debrisGo || string.IsNullOrEmpty(spawnKey) ||
+                ids.ContainsKey(debrisGo) || items.Count >= MaxWorldItems)
+                return;
+            var x = Track(++serial, debrisGo, null, spawnKey, prefab, true);
+            int id = serial;
+            Send(Spawn, w => WriteSpawnItem(w, id, x));
+        }
+
+        GameObject InstantiateDebrisReplica(GameObject prefab, Vector2 pos, float angle, Vector2 scale)
+        {
+            bool prev = applying;
+            applying = true;
+            try
+            {
+                var go = Instantiate(prefab, (Vector3)pos, Quaternion.Euler(0, 0, angle));
+                go.GetOrAddComponent<DebrisComponent>();
+                go.transform.localScale = new Vector3(scale.x, scale.y, go.transform.localScale.z);
+                return go;
+            }
+            finally
+            {
+                applying = prev;
+            }
+        }
+
+        void UnregisterItemParts(Item x, int id)
+        {
+            if (x == null || x.parts == null)
+                return;
+            for (int i = 0; i < x.parts.Length; i++)
+            {
+                var p = x.parts[i];
+                if (p != null && partToItemId.TryGetValue(p, out int mapped) && mapped == id)
+                    partToItemId.Remove(p);
+            }
+        }
+
+        static bool AllBodiesGone(Item x)
+        {
+            if (x == null || x.bodies == null || x.bodies.Length == 0)
+                return true;
+            for (int i = 0; i < x.bodies.Length; i++)
+                if (x.bodies[i])
+                    return false;
+            return true;
+        }
+
         void WriteSpawnItem(BinaryWriter w, int id, Item x)
         {
             w.Write(id);
-            w.Write(x.asset ? x.asset.name : "");
+            w.Write(!string.IsNullOrEmpty(x.spawnKey) ? x.spawnKey : (x.asset ? x.asset.name : ""));
             Point(w, x.root.transform.position);
             w.Write(Finite(x.root.transform.localScale.x));
             w.Write(Finite(x.root.transform.localScale.y));
@@ -552,7 +670,27 @@ namespace PlayLink
                         var v = views[i];
                         var s = v.renderer;
                         if (!s)
+                        {
+                            if (v.ready && (v.flags & 1) == 0)
+                            {
+                                if (stream.Length > 48000)
+                                {
+                                    link.SendTo(peerId, stream.ToArray(), false);
+                                    stream.SetLength(0);
+                                    w.Write(Appearance);
+                                }
+                                w.Write(pair.Key);
+                                w.Write((byte)i);
+                                w.Write((byte)0);
+                                w.Write(v.layer);
+                                w.Write((short)v.order);
+                                w.Write(1f);
+                                w.Write(1f);
+                                w.Write(1f);
+                                w.Write(1f);
+                            }
                             continue;
+                        }
                         if (stream.Length > 48000)
                         {
                             link.SendTo(peerId, stream.ToArray(), false);
@@ -626,10 +764,10 @@ namespace PlayLink
             sendOverridePeer = peerId;
             try
             {
-                foreach (var pair in items)
+                foreach (var pair in items.OrderBy(p => p.Key))
                 {
                     var x = pair.Value;
-                    if (!x.root || !x.asset)
+                    if (!x.root || (string.IsNullOrEmpty(x.spawnKey) && !x.asset))
                         continue;
                     int id = pair.Key;
                     SendTo(peerId, Spawn, w => WriteSpawnItem(w, id, x));
@@ -796,6 +934,7 @@ namespace PlayLink
             }
             items.Clear();
             ids.Clear();
+            partToItemId.Clear();
             skippedItemIds.Clear();
             commands.Clear();
             continuousTargets.Clear();
@@ -978,7 +1117,8 @@ namespace PlayLink
         static SpawnableAsset Lookup(string key) => LookupSpawnable(key);
         internal static GameObject Create(SpawnableAsset asset, Vector2 p, bool flip) =>
             CreateSpawnable(asset, p, flip);
-        Item Track(int id, GameObject root)
+        Item Track(int id, GameObject root, SpawnableAsset asset = null, string spawnKey = null,
+                   GameObject prefab = null, bool isDebris = false)
         {
             var bodies = root.GetComponentsInChildren<Rigidbody2D>(true);
             var x = new Item { root = root, bodies = bodies,
@@ -986,12 +1126,23 @@ namespace PlayLink
             x.limbs = bodies.Select(b => b.GetComponent<LimbBehaviour>()).ToArray();
             x.person = root.GetComponent<PersonBehaviour>();
             x.removed = new bool[bodies.Length];
-            x.asset = root.GetComponent<SerialiseInstructions>().OriginalSpawnableAsset;
+            if (!asset && !isDebris)
+            {
+                var si = root.GetComponent<SerialiseInstructions>();
+                asset = si ? si.OriginalSpawnableAsset : null;
+            }
+            x.asset = asset;
+            x.isDebris = isDebris;
+            x.spawnKey = !string.IsNullOrEmpty(spawnKey) ? spawnKey : (asset ? asset.name : "");
+            x.prefab = prefab ? prefab : (asset ? asset.Prefab : null);
             Arm(x);
             x.views = Views(x);
             x.damage = new int[bodies.Length];
             items.Add(id, x);
             ids.Add(root, id);
+            for (int i = 0; i < x.parts.Length; i++)
+                if (x.parts[i])
+                    partToItemId[x.parts[i]] = id;
             if (Guest)
                 foreach (var b in bodies)
                     b.simulated = false;
@@ -1001,7 +1152,7 @@ namespace PlayLink
         {
             List<int> dead = null;
             foreach (var pair in items)
-                if (!pair.Value.root)
+                if (!pair.Value.root || (pair.Value.isDebris && AllBodiesGone(pair.Value)))
                     (dead ?? (dead = new List<int>())).Add(pair.Key);
             if (dead != null)
             {
@@ -1011,7 +1162,13 @@ namespace PlayLink
                     var gone = items[id];
                     Send(Remove, w => w.Write(id));
                     Disarm(gone);
-                    ids.Remove(gone.root);
+                    UnregisterItemParts(gone, id);
+                    if (gone.root)
+                    {
+                        ids.Remove(gone.root);
+                        if (gone.isDebris)
+                            Destroy(gone.root);
+                    }
                     items.Remove(id);
                 }
             }
@@ -1042,14 +1199,29 @@ namespace PlayLink
         Item RestoreItem(int id, Item old, Vector2 position, Vector2 scale, float angle)
         {
             Disarm(old);
-            ids.Remove(old.root);
+            UnregisterItemParts(old, id);
+            if (old.root)
+                ids.Remove(old.root);
             items.Remove(id);
             if (old.root)
                 Erase(old.root);
-            var replica = Create(old.asset, position, false);
-            replica.transform.localScale = new Vector3(scale.x, scale.y, replica.transform.localScale.z);
-            replica.transform.rotation = Quaternion.Euler(0, 0, angle);
-            var x = Track(id, replica);
+            GameObject replica;
+            if (old.asset)
+            {
+                replica = Create(old.asset, position, false);
+                replica.transform.localScale = new Vector3(scale.x, scale.y, replica.transform.localScale.z);
+                replica.transform.rotation = Quaternion.Euler(0, 0, angle);
+            }
+            else if (old.prefab)
+            {
+                replica = InstantiateDebrisReplica(old.prefab, position, angle, scale);
+            }
+            else
+            {
+                replica = new GameObject("PlayLinkShatter");
+                replica.GetOrAddComponent<DebrisComponent>();
+            }
+            var x = Track(id, replica, old.asset, old.spawnKey, old.prefab, old.isDebris);
             if (x.bodies.Length != old.bodies.Length)
                 Logger.LogWarning("PlayLink restored item " + id + " with body count " + x.bodies.Length +
                                   " (was " + old.bodies.Length + ")");
@@ -1599,7 +1771,9 @@ namespace PlayLink
                         if (!items.TryGetValue(id, out var removed))
                             return;
                         var root = removed.root;
-                        ids.Remove(root);
+                        UnregisterItemParts(removed, id);
+                        if (root)
+                            ids.Remove(root);
                         items.Remove(id);
                         if (root)
                             Erase(root);
@@ -1609,9 +1783,44 @@ namespace PlayLink
                         throw new IOException();
                     clearingAll = false;
                     string spawnKey = r.ReadString();
-                    var a = Lookup(spawnKey);
                     var pos = Point(r);
                     float sx = Number(r), sy = Number(r), angle = Number(r);
+                    if (spawnKey.StartsWith("debris:", StringComparison.Ordinal))
+                    {
+                        var dp = LookupDebrisPrefab(spawnKey);
+                        if (!dp)
+                        {
+                            skippedItemIds.Add(id);
+                            WarnMissingAsset(spawnKey);
+                            return;
+                        }
+                        skippedItemIds.Remove(id);
+                        var debReplica = InstantiateDebrisReplica(dp, pos, angle, new Vector2(sx, sy));
+                        var debItem = Track(id, debReplica, null, spawnKey, dp, true);
+                        int debSentBodies = r.ReadInt32();
+                        if (debItem.bodies.Length != debSentBodies)
+                            Logger.LogWarning("PlayLink debris body count diff for " + spawnKey +
+                                              ": local=" + debItem.bodies.Length + " host=" + debSentBodies);
+                        return;
+                    }
+                    if (spawnKey.StartsWith("shatter:", StringComparison.Ordinal))
+                    {
+                        var shatterReplica = InstantiateShatterReplica(spawnKey);
+                        if (!shatterReplica)
+                        {
+                            skippedItemIds.Add(id);
+                            return;
+                        }
+                        skippedItemIds.Remove(id);
+                        var shatterItem = Track(id, shatterReplica, null, spawnKey, null, true);
+                        int shatterSentBodies = r.ReadInt32();
+                        if (shatterItem.bodies.Length != shatterSentBodies)
+                            Logger.LogWarning("PlayLink shatter body count diff for " + spawnKey +
+                                              ": local=" + shatterItem.bodies.Length + " host=" +
+                                              shatterSentBodies);
+                        return;
+                    }
+                    var a = Lookup(spawnKey);
                     if (!a)
                     {
                         skippedItemIds.Add(id);
@@ -1622,7 +1831,7 @@ namespace PlayLink
                     var replica = Create(a, pos, false);
                     replica.transform.localScale = new Vector3(sx, sy, replica.transform.localScale.z);
                     replica.transform.rotation = Quaternion.Euler(0, 0, angle);
-                    var item = Track(id, replica);
+                    var item = Track(id, replica, a);
                     int sentBodyCount = r.ReadInt32();
                     if (item.bodies.Length != sentBodyCount)
                         Logger.LogWarning("PlayLink body count diff for " + a.name + ": local=" +

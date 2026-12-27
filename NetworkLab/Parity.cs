@@ -464,10 +464,189 @@ public partial class Lab
             motorSpeed = testMotor.CosmeticRotation.CurrentSpeed;
             motorOK = testMotor.CosmeticRotation.ShouldRotate && Mathf.Abs(motorSpeed) > 10f;
         }
+        // PlayLink 3.1.3 checks:
+        // 1) Destructible debris (e.g. Wooden Box) spawns as tracked Item on both Host & Guest.
+        // 2) Client can identify & drag the debris plank.
+        // 3) Procedural limb shatter chunks spawn as tracked shatter: Item on both Host & Guest.
+        int boxBefore = Items.Count;
+        if (host)
+        {
+            var boxAsset = Find(p => p.GetComponent<DestroyableBehaviour>() &&
+                                     p.GetComponent<DestroyableBehaviour>().DebrisPrefab &&
+                                     p.GetComponent<DestroyableBehaviour>().DestroyWhenBroken);
+            var bgo = (GameObject)Call("Create", boxAsset, new Vector2(-10, 10), false);
+            foreach (var rb in bgo.GetComponentsInChildren<Rigidbody2D>(true))
+            {
+                rb.gravityScale = 0f;
+                rb.velocity = Vector2.zero;
+                rb.angularVelocity = 0f;
+            }
+        }
+        double boxDeadline = baseT + 17.8;
+        while (Items.Count <= boxBefore && clock < boxDeadline)
+            yield return null;
+        int boxId = -1;
+        foreach (int k in Items.Keys.Cast<int>().OrderByDescending(id => id))
+        {
+            var rObj = Root(k);
+            var db = rObj ? rObj.GetComponent<DestroyableBehaviour>() : null;
+            if (db && db.DebrisPrefab && db.DestroyWhenBroken)
+            {
+                boxId = k;
+                break;
+            }
+        }
+        yield return Wait(baseT + 18.0);
+        if (host && boxId > 0 && Root(boxId))
+        {
+            var db = Root(boxId).GetComponent<DestroyableBehaviour>();
+            if (db)
+                db.Break(Vector2.zero);
+        }
+        double debrisDeadline = baseT + 19.2;
+        int debrisId = -1, debrisBodies = 0;
+        while (debrisId < 0 && clock < debrisDeadline)
+        {
+            foreach (int k in Items.Keys.Cast<int>().OrderByDescending(id => id))
+            {
+                object it = Items[k];
+                bool isDeb = Get<bool>(it, "isDebris");
+                string sk = Get<string>(it, "spawnKey") ?? "";
+                if (isDeb && sk.StartsWith("debris:", StringComparison.Ordinal))
+                {
+                    debrisId = k;
+                    debrisBodies = Get<Rigidbody2D[]>(it, "bodies").Length;
+                    break;
+                }
+            }
+            if (debrisId < 0)
+                yield return null;
+        }
+        bool debrisOK = debrisId > 0 && debrisBodies >= 2;
+        Rigidbody2D debrisDragRb = null;
+        if (debrisOK)
+        {
+            var debRbs = Get<Rigidbody2D[]>(Items[debrisId], "bodies");
+            if (host)
+            {
+                foreach (var rb in debRbs)
+                    if (rb)
+                    {
+                        rb.gravityScale = 0f;
+                        rb.velocity = Vector2.zero;
+                        rb.angularVelocity = 0f;
+                    }
+            }
+            debrisDragRb = debRbs.FirstOrDefault(rb => rb);
+        }
+        bool debrisIdentOK = false;
+        float debrisStartY = debrisDragRb ? debrisDragRb.transform.position.y : 0f;
+        yield return Wait(baseT + 19.4);
+        if (!host && debrisOK && debrisDragRb)
+        {
+            var phys = debrisDragRb.GetComponent<PhysicalBehaviour>();
+            object[] identArgs = { phys, -1, -1 };
+            debrisIdentOK = (bool)AccessTools.Method(st, "Identify").Invoke(s, identArgs) &&
+                            (int)identArgs[1] == debrisId && (int)identArgs[2] == 0;
+            hotfixDragTarget = new Vector2(-10, 14);
+            hotfixDragReleased = false;
+            hotfixDragStart = baseT + 19.4;
+            Call("Command", debrisId, 0, (Vector2)debrisDragRb.transform.position, "grab");
+        }
+        yield return Wait(baseT + 21.2);
+        float debrisY = debrisDragRb ? debrisDragRb.transform.position.y : 0f;
+        bool debrisDragOK = debrisOK && (debrisY - debrisStartY) > 0.5f && (host || debrisIdentOK);
+        bool prevProc = UserPreferenceManager.Current.ProceduralFragments;
+        bool prevGoreless = UserPreferenceManager.Current.GorelessMode;
+        UserPreferenceManager.Current.ProceduralFragments = true;
+        UserPreferenceManager.Current.GorelessMode = false;
+        if (host && goreHumanId > 0 && Root(goreHumanId))
+        {
+            var limbs = Root(goreHumanId).GetComponentsInChildren<LimbBehaviour>(true);
+            foreach (var lb in limbs)
+            {
+                if (lb && lb.ShatteredObjectGenerators && lb.PhysicalBehaviour &&
+                    !lb.PhysicalBehaviour.isDisintegrated)
+                {
+                    lb.ShatteredObjectChance = 1f;
+                    lb.Crush();
+                    break;
+                }
+            }
+        }
+        double shatterDeadline = baseT + 22.4;
+        bool shatterOK = false;
+        while (!shatterOK && clock < shatterDeadline)
+        {
+            foreach (int k in Items.Keys.Cast<int>().OrderByDescending(id => id))
+            {
+                object it = Items[k];
+                bool isDeb = Get<bool>(it, "isDebris");
+                string sk = Get<string>(it, "spawnKey") ?? "";
+                if (isDeb && sk.StartsWith("shatter:", StringComparison.Ordinal) &&
+                    Get<Rigidbody2D[]>(it, "bodies").Length > 0)
+                {
+                    shatterOK = true;
+                    break;
+                }
+            }
+            if (!shatterOK)
+                yield return null;
+        }
+        UserPreferenceManager.Current.ProceduralFragments = prevProc;
+        UserPreferenceManager.Current.GorelessMode = prevGoreless;
+        // MetronomeBehaviour sync & client activation check
+        if (host)
+        {
+            var metroAsset = Find(p => p.GetComponent<MetronomeBehaviour>());
+            var mtgo = (GameObject)Call("Create", metroAsset, new Vector2(10, 12), false);
+            foreach (var rb in mtgo.GetComponentsInChildren<Rigidbody2D>(true))
+            {
+                rb.bodyType = RigidbodyType2D.Kinematic;
+                rb.velocity = Vector2.zero;
+            }
+        }
+        int metroId = -1;
+        MetronomeBehaviour testMetro = null;
+        double metroDeadline = baseT + 23.6;
+        while (!testMetro && clock < metroDeadline)
+        {
+            foreach (int k in Items.Keys.Cast<int>().OrderByDescending(id => id))
+            {
+                var rObj = Root(k);
+                var mb = rObj ? rObj.GetComponentInChildren<MetronomeBehaviour>(true) : null;
+                if (mb)
+                {
+                    metroId = k;
+                    testMetro = mb;
+                    break;
+                }
+            }
+            if (!testMetro)
+                yield return null;
+        }
+        yield return Wait(baseT + 23.8);
+        if (!host && metroId > 0 && testMetro)
+            Call("Command", metroId, 0, (Vector2)testMetro.transform.position, "use");
+        float metroMaxAngle = 0f;
+        yield return Wait(baseT + 24.1);
+        while (clock < baseT + 25.0)
+        {
+            if (testMetro && testMetro.Hand)
+            {
+                float a = Mathf.Abs(Mathf.DeltaAngle(0f, testMetro.Hand.localEulerAngles.z));
+                if (a > metroMaxAngle)
+                    metroMaxAngle = a;
+            }
+            yield return null;
+        }
+        bool metronomeOK = testMetro && testMetro.Activated && metroMaxAngle > 1.0f;
         Log.Log(string.Format(
             System.Globalization.CultureInfo.InvariantCulture,
             "LAB hotfix wallStay={0} stretchStay={1} slowSmooth={2} wallPinOK={17} goreOK={18} " +
-                "laserOK={25} motorOK={26} laserDx={27:0.000} motorSpeed={28:0.000} " +
+                "laserOK={25} motorOK={26} debrisOK={29} debrisDragOK={30} shatterOK={31} metronomeOK={35} " +
+                "debrisId={32} debrisBodies={33} debrisY={34:0.000} metroMaxAngle={36:0.000} " +
+                "laserDx={27:0.000} motorSpeed={28:0.000} " +
                 "wallDist={3:0.000} wallShift={11:0.000} wallMovedDist={19:0.000} wallEndErr={20:0.000} " +
                 "goreIdx={21} goreLines={22} goreCreated={23} goreDestroyed={24} " +
                 "wallStart=({12:0.000},{13:0.000}) wallNow=({14:0.000},{15:0.000}){16} stretchDist={4:0.000} " +
@@ -475,7 +654,8 @@ public partial class Lab
             wallStay, stretchStay, slowSmooth, wallDist, stretchDist, hotWires, slowDx, slowRatio,
             slowMaxJump, slowXs.Count, Time.timeScale, wallShift, wallStart.x, wallStart.y, wallNow.x,
             wallNow.y, fjDiag, wallPinOK, goreOK, wallMovedDist, wallEndErr, goreIdx, goreLinesCount,
-            goreCreated, goreDestroyed, laserOK, motorOK, laserDx, motorSpeed));
-        yield return Wait(baseT + 17.2);
+            goreCreated, goreDestroyed, laserOK, motorOK, laserDx, motorSpeed, debrisOK, debrisDragOK,
+            shatterOK, debrisId, debrisBodies, debrisY, metronomeOK, metroMaxAngle));
+        yield return Wait(baseT + 25.4);
     }
 }

@@ -549,7 +549,14 @@ namespace PlayLink
             {
                 var s = renderer;
                 if (!s)
+                {
+                    if (ready && (flags & 1) != 0)
+                    {
+                        flags = (byte)(flags & ~1);
+                        return true;
+                    }
                     return false;
+                }
                 var curSprite = s.sprite;
                 bool hasCustomSprite = curSprite && curSprite != prefabSprite;
                 byte f = (byte)((s.enabled && s.gameObject.activeInHierarchy ? 1 : 0) | (s.flipX ? 2 : 0) |
@@ -623,7 +630,10 @@ namespace PlayLink
         }
         static View[] Views(Item x)
         {
-            var prefab = x.asset.Prefab.transform;
+            var prefabGo = x.prefab ? x.prefab : (x.asset ? x.asset.Prefab : null);
+            if (!prefabGo)
+                return new View[0];
+            var prefab = prefabGo.transform;
             return prefab.GetComponentsInChildren<SpriteRenderer>(true)
                 .Take(128)
                 .Select(s =>

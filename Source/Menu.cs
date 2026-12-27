@@ -1243,7 +1243,7 @@ namespace PlayLink
             GUI.DrawTexture(new Rect(1f, 1f, MenuWidth - 2f, HeaderHeight - 1f), texPanel);
             GUI.DrawTexture(new Rect(1f, HeaderHeight, MenuWidth - 2f, 1f), texBorder);
 
-            GUI.Label(new Rect(10f, 0f, 180f, HeaderHeight), "PLAYLINK 3.1.2", stHeaderTitle);
+            GUI.Label(new Rect(10f, 0f, 180f, HeaderHeight), "PLAYLINK 3.1.3", stHeaderTitle);
             GUI.Label(new Rect(MenuWidth - 58f, 0f, 24f, HeaderHeight), "F4", stHint);
             if (FlatButton(new Rect(MenuWidth - 26f, 5f, 20f, 20f), "x", stCloseBtn))
                 show = false;

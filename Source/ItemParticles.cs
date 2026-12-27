@@ -3158,12 +3158,6 @@ namespace PlayLink
                                   var expPrefab = Resources.Load<GameObject>("Prefabs/Explosion");
                                   if (expPrefab)
                                       Instantiate(expPrefab, (Vector3)pos, Quaternion.identity);
-                                  var debrisPrefab = Resources.Load<GameObject>("Prefabs/SentryTurretDebris");
-                                  if (debrisPrefab)
-                                  {
-                                      var go = Instantiate(debrisPrefab, (Vector3)pos, Quaternion.Euler(0, 0, rot));
-                                      go.transform.localScale = new Vector3(sx, sy, 1f);
-                                  }
                               });
             }
             else if (sub == MiscLavaSplash)
@@ -3439,6 +3433,53 @@ namespace PlayLink
             return true;
         }
 
+        static readonly System.Reflection.FieldInfo metronomeAnimTimerField =
+            AccessTools.Field(typeof(MetronomeBehaviour), "animationTimer");
+        static readonly System.Reflection.MethodInfo metronomeCurrentTempoGetter =
+            AccessTools.PropertyGetter(typeof(MetronomeBehaviour), "CurrentTempo");
+
+        sealed class MetronomeWatch
+        {
+            public bool activated;
+            public float tempo;
+            public float lastSent;
+        }
+        sealed class ReplicaMetronome
+        {
+            public bool activated;
+            public float tempo;
+            public float animTimer;
+        }
+        readonly Dictionary<MetronomeBehaviour, MetronomeWatch> hostMetronomes =
+            new Dictionary<MetronomeBehaviour, MetronomeWatch>();
+        readonly Dictionary<MetronomeBehaviour, ReplicaMetronome> replicaMetronomes =
+            new Dictionary<MetronomeBehaviour, ReplicaMetronome>();
+
+        static bool BeforeMetronomeUpdate(MetronomeBehaviour __instance)
+        {
+            if (!IsReplica)
+                return true;
+            if (!__instance)
+                return false;
+            if (Main.replicaMetronomes.TryGetValue(__instance, out var st))
+            {
+                float dt = Time.deltaTime;
+                if (st.activated)
+                    st.animTimer += dt * st.tempo;
+                if (__instance.Hand)
+                {
+                    float eval = __instance.HandCurve != null ? __instance.HandCurve.Evaluate(st.animTimer) : 0.5f;
+                    float targetZ = st.activated
+                                        ? Mathf.Lerp(-__instance.TickAngleBound, __instance.TickAngleBound, eval)
+                                        : 0f;
+                    var euler = __instance.Hand.localEulerAngles;
+                    euler.z += Mathf.DeltaAngle(euler.z, targetZ) * dt * 6f;
+                    __instance.Hand.localEulerAngles = euler;
+                }
+            }
+            return false;
+        }
+
         sealed class TvWatch
         {
             public bool activated;
@@ -3567,6 +3608,8 @@ namespace PlayLink
                          prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
             PatchIfFound(patch, AccessTools.Method(typeof(FanBehaviour), "FixedUpdate"),
                          prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(MetronomeBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeMetronomeUpdate)));
 
             // 1. ArchelixCasterBehaviour & ArchelixCasterBoltBehaviour
             PatchIfFound(patch, AccessTools.Method(typeof(ArchelixCasterBehaviour), "Use",
@@ -5162,6 +5205,50 @@ namespace PlayLink
                                    w.Write(damp);
                                });
             }
+
+            // 8i. MetronomeBehaviour
+            var metros = root.GetComponentsInChildren<MetronomeBehaviour>(true);
+            for (int i = 0; i < metros.Length; i++)
+            {
+                var mb = metros[i];
+                if (!mb)
+                    continue;
+                bool act = mb.Activated;
+                float tempo = metronomeCurrentTempoGetter != null
+                                  ? Finite((float)metronomeCurrentTempoGetter.Invoke(mb, null), 64f)
+                                  : Finite(mb.TempoModifier, 64f);
+                float anim = metronomeAnimTimerField != null
+                                 ? Finite((float)metronomeAnimTimerField.GetValue(mb), 1e7f)
+                                 : 0f;
+                if (!hostMetronomes.TryGetValue(mb, out var st))
+                {
+                    st = new MetronomeWatch { activated = act, tempo = tempo };
+                    hostMetronomes[mb] = st;
+                    if (!act)
+                        continue;
+                }
+                bool changed = act != st.activated ||
+                               Mathf.Abs(tempo - st.tempo) >= 0.05f ||
+                               (act && now - st.lastSent >= 1.5f) ||
+                               (forceFirst && act);
+                if (!changed)
+                    continue;
+                st.activated = act;
+                st.tempo = tempo;
+                st.lastSent = now;
+                int idx = i;
+                Send(DebrisFx, w =>
+                               {
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(ItemFxDeviceVisual);
+                                   w.Write(id);
+                                   w.Write(idx);
+                                   w.Write((byte)5); // metronome
+                                   w.Write(act);
+                                   w.Write(tempo);
+                                   w.Write(anim);
+                               });
+            }
         }
 
         // ---- Guest per-frame visual update (bolts) ----
@@ -5634,11 +5721,13 @@ namespace PlayLink
             hostJukeboxes.Clear();
             hostRadios.Clear();
             hostCosmeticRots.Clear();
+            hostMetronomes.Clear();
             replicaPhysGuns.Clear();
             replicaWormStaffs.Clear();
             replicaTempRays.Clear();
             replicaChainsaws.Clear();
             replicaCosmeticRots.Clear();
+            replicaMetronomes.Clear();
             replicaJukeboxChaos.Clear();
             cachedReactorArcs = null;
             cachedReactorArcCount = -1;
@@ -6586,6 +6675,29 @@ namespace PlayLink
                         cr.ShouldRotate = rotOn;
                         cr.RotationSpeedTarget = spd;
                         cr.Dampening = damp;
+                    });
+                }
+                else if (sub == 5) // MetronomeBehaviour
+                {
+                    bool act = r.ReadBoolean();
+                    float tempo = Number(r, 64f);
+                    float anim = Number(r, 1e7f);
+                    QueueFx(time, () =>
+                    {
+                        if (!items.TryGetValue(id, out var x))
+                            return;
+                        var mb = FindChildComponent<MetronomeBehaviour>(x, index);
+                        if (!mb)
+                            return;
+                        if (!replicaMetronomes.TryGetValue(mb, out var st))
+                        {
+                            st = new ReplicaMetronome();
+                            replicaMetronomes[mb] = st;
+                        }
+                        st.activated = act;
+                        st.tempo = tempo;
+                        st.animTimer = anim;
+                        mb.Activated = act;
                     });
                 }
             }
