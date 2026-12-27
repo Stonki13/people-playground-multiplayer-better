@@ -14,7 +14,7 @@ namespace PlayLink
         const float Least = .045f, Most = .25f;
         readonly float[] late = new float[Window], sorted = new float[Window];
         int count, slot;
-        float offset, delay = Least;
+        float offset, delay = Least, averageFrame = 1f / 60;
         public bool Started { get; private set; }
         public float Head { get; private set; }
         public float Delay => delay;
@@ -23,6 +23,7 @@ namespace PlayLink
             count = slot = 0;
             offset = Head = 0;
             delay = Least;
+            averageFrame = 1f / 60;
             Started = false;
         }
         public void Arrived(float hostTime, float now)
@@ -49,7 +50,12 @@ namespace PlayLink
             float target = now - offset - delay, error = target - Head;
             // Correct through playback speed. After a stall this replays the missed motion quickly.
             float rate = error > 0 ? 1 + Mathf.Min(error * 4, 2) : Mathf.Max(1 + error * 4, .7f);
-            Head = Math.Abs(error) > 1.5f ? target : Head + Math.Max(0, elapsed) * rate;
+            // A single long render frame during catch-up must not spend the entire queued delay.
+            // Adapt to sustained low frame rates, but spread isolated stalls over several paints.
+            averageFrame = Mathf.Lerp(averageFrame, Mathf.Clamp(elapsed, .003f, .15f), .06f);
+            float budget = Mathf.Max(.018f, averageFrame * 1.65f);
+            float step = Mathf.Min(Mathf.Max(0, elapsed) * rate, budget);
+            Head = error > 1.5f ? Math.Max(Head, target) : Head + step;
             Head = Math.Min(Head, newest);
         }
     }

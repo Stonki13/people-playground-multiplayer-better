@@ -58,6 +58,18 @@ public partial class Lab
     static bool WorldPointer()
     {
         double t = clock;
+        if (!host && ((t >= 56 && t < 58) || (t >= 60 && t < 62)))
+        {
+            if (Time.unscaledTime >= next && (int)Field("intent") > 0)
+            {
+                next = Time.unscaledTime + 1f / 60;
+                Call("SendPointer", t >= 60 ? new Vector2(6, 10) : new Vector2(-4, 7), (byte)1,
+                     (int)Field("intent"), 0, false);
+            }
+            return false;
+        }
+        if (!host && t >= 58 && (int)Field("intent") >= 0)
+            AccessTools.Field(st, "intent").SetValue(s, -1);
         bool down = !host && human > 0 && t >= 25 && t < 28;
         bool edge = down != prevDown;
         if (edge && down)

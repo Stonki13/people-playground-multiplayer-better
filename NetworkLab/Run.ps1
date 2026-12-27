@@ -1,4 +1,4 @@
-param([string]$Game="$env:LOCALAPPDATA\PlayLinkPPG\27681857",
+param([string]$Game="C:\Program Files (x86)\Steam\steamapps\common\People Playground",
       [string]$LabRoot=(Join-Path ([IO.Path]::GetTempPath()) "PlayLink-$([guid]::NewGuid())"),
       [ValidateSet('actions','world')][string[]]$Scenario=@('actions','world'),
       [ValidateRange(0,254)][int]$Slot=0, # Different slots can run at the same time.
@@ -8,13 +8,14 @@ $root=Split-Path $PSScriptRoot
 if(!$Plugin){$Plugin="$root\PlayLink.dll"}
 if(Test-Path $LabRoot){throw "Use a fresh lab folder to avoid stale session data."}
 if(!(Test-Path $Plugin)){throw "Build PlayLink.dll first."}
-if(!(Test-Path "$Game\BepInEx\core\BepInEx.dll")){throw "Prepare the isolated PlayLink game installation first."}
+$core=Join-Path $Game 'Mods\PlayLink\core'
+if(!(Test-Path "$core\BepInEx.dll")){$core=Join-Path $Game 'BepInEx\core'}
+if(!(Test-Path "$core\BepInEx.dll")){throw "Install PlayLink first."}
 New-Item $LabRoot -ItemType Directory | Out-Null
 $LabRoot=(Resolve-Path $LabRoot).Path
 Write-Host "Keeping test copies and logs in $LabRoot"
 $managed=Join-Path $Game 'People Playground_Data\Managed'
-$core=Join-Path $Game 'BepInEx\core'
-$refs='mscorlib','System','System.Core','netstandard','UnityEngine','UnityEngine.CoreModule','UnityEngine.Physics2DModule','UnityEngine.ParticleSystemModule','Assembly-CSharp','Assembly-CSharp-firstpass' | ForEach-Object { "/reference:$managed\$_.dll" }
+$refs='mscorlib','System','System.Core','netstandard','UnityEngine','UnityEngine.CoreModule','UnityEngine.Physics2DModule','UnityEngine.ParticleSystemModule','UnityEngine.UI','UnityEngine.UIModule','Assembly-CSharp','Assembly-CSharp-firstpass' | ForEach-Object { "/reference:$managed\$_.dll" }
 $refs+="/reference:$core\BepInEx.dll"
 $refs+="/reference:$core\0Harmony.dll"
 $sdk=dotnet --version
@@ -24,13 +25,14 @@ dotnet $csc /nologo /target:library /optimize+ /nostdlib "/out:$LabRoot\Lab.dll"
 if($LASTEXITCODE){throw 'Lab build failed'}
 foreach($name in $Scenario){foreach($role in 'host','guest'){
     $dir="$LabRoot\$name\$role"
-    New-Item "$dir\BepInEx\plugins" -ItemType Directory -Force | Out-Null
+    New-Item "$dir\Mods\PlayLink\plugins" -ItemType Directory -Force | Out-Null
     foreach($part in 'People Playground.exe','UnityPlayer.dll','MonoBleedingEdge','People Playground_Data','steam_appid.txt','winhttp.dll','doorstop_config.ini'){
         Copy-Item -LiteralPath (Join-Path $Game $part) -Destination $dir -Recurse
     }
-    Copy-Item -LiteralPath $core -Destination "$dir\BepInEx" -Recurse
-    Copy-Item -LiteralPath $Plugin -Destination "$dir\BepInEx\plugins\PlayLink.dll"
-    Copy-Item -LiteralPath "$LabRoot\Lab.dll" -Destination "$dir\BepInEx\plugins"
+    Copy-Item -LiteralPath $core -Destination "$dir\Mods\PlayLink" -Recurse
+    (Get-Content "$dir\doorstop_config.ini" -Raw).Replace('target_assembly=BepInEx\core','target_assembly=Mods\PlayLink\core') | Set-Content "$dir\doorstop_config.ini" -Encoding ASCII
+    Copy-Item -LiteralPath $Plugin -Destination "$dir\Mods\PlayLink\plugins\PlayLink.dll"
+    Copy-Item -LiteralPath "$LabRoot\Lab.dll" -Destination "$dir\Mods\PlayLink\plugins"
 }}
 $processes=@()
 try{
@@ -57,7 +59,7 @@ foreach($name in $Scenario){foreach($role in 'host','guest'){
     Write-Host "--- $name $role"
     $logs["$name/$role"] | Out-Host
     if($logs["$name/$role"] -notcontains 'LAB finished'){$problems+="Incomplete $name $role run"}
-    $broken=@($text | Where-Object {$_ -match 'Sync failed|Link overloaded'})
+    $broken=@($text | Where-Object {$_ -match 'Sync failed|Link overloaded|Exception:'})
     if($broken){$problems+="$name $role reported: $($broken[0])"}
 }}
 if($Scenario -contains 'actions'){
@@ -83,6 +85,11 @@ if($Scenario -contains 'world'){
     if($results -notcontains 'LAB menu live=True resumed=True nativeBlocked=True spring=True'){$problems+='Guest menu, selection or spring check failed'}
     if(!($logs['world/host'] -like 'LAB menu live=True resumed=True*')){$problems+='Host menu froze time'}
     foreach($role in 'host','guest'){
+        if($logs["world/$role"] -notcontains 'LAB resize=True temperature=31'){$problems+="Resize or environment edit mismatch on $role"}
+        if($logs["world/$role"] -notcontains 'LAB group=True'){$problems+="Group drag mismatch on $role"}
+        if($logs["world/$role"] -notcontains 'LAB appearance=True'){$problems+="Sprite mismatch on $role"}
+        if($logs["world/$role"] -notcontains 'LAB copy=2 moved=True rotated=True'){$problems+="Paste or paused move failed on $role"}
+        if($logs["world/$role"] -notcontains 'LAB edits frozen=True undone=True cleared=True respawn=1'){$problems+="Guest controls failed on $role"}
         if($logs["world/$role"] -notcontains 'LAB linked=True'){$problems+="Flipped paste or spring attachment failed on $role"}
         if(!($logs["world/$role"] -like 'LAB parity parts=2 wires=1 blasts=1 env=True')){$problems+="Guest paste, blast or weather mismatch on $role"}
     }

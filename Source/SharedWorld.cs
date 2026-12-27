@@ -14,6 +14,12 @@ namespace PlayLink
         static bool IsReplica => Online && Main.Guest;
         static readonly System.Reflection.FieldInfo speedField =
             AccessTools.Field(typeof(Global), "timeScaleTarget");
+        bool previousPause, previousSlow;
+        Global guestGame;
+        static readonly System.Reflection.PropertyInfo pauseProperty =
+                                                           AccessTools.Property(typeof(Global), "Paused"),
+                                                       slowProperty =
+                                                           AccessTools.Property(typeof(Global), "SlowMotion");
         float remoteSpeed = 1;
         EnvironmentalSettings savedWeather;
         MapConfig savedMap;
@@ -21,8 +27,9 @@ namespace PlayLink
 
         void PatchWorld(Harmony patch)
         {
-            foreach (var name in new[] { "HandleTools", "HandleIndirectInteraction", "FixedUpdate",
-                                         "StartSelectionDrag", "UpdateSelectionBox" })
+            PatchTools(patch);
+            PatchEditors(patch);
+            foreach (var name in new[] { "HandleIndirectInteraction", "FixedUpdate" })
                 patch.Patch(AccessTools.Method(typeof(ToolControllerBehaviour), name),
                             prefix: new HarmonyMethod(typeof(Session), nameof(LocalTools)));
             patch.Patch(AccessTools.Method(typeof(ToolControllerBehaviour), "SetTool"),
@@ -31,9 +38,7 @@ namespace PlayLink
                         transpiler: new HarmonyMethod(typeof(Session), nameof(MenuClock)));
             patch.Patch(AccessTools.Method(typeof(Global), "OnGameOverlayActivated"),
                         prefix: new HarmonyMethod(typeof(Session), nameof(Overlay)));
-            foreach (var name in new[] { "TogglePaused", "ToggleSlowmotion" })
-                patch.Patch(AccessTools.Method(typeof(Global), name),
-                            prefix: new HarmonyMethod(typeof(Session), nameof(LocalTools)));
+
             patch.Patch(AccessTools.Method(typeof(WeatherLightningBehaviour), "Update"),
                         prefix: new HarmonyMethod(typeof(Session), nameof(LocalTools)));
             PatchEffects(patch);
@@ -84,8 +89,9 @@ namespace PlayLink
                     .SetValue(tools, false);
                 SelectedTool(tools);
             }
-            if (Global.main.Paused)
-                AccessTools.Property(typeof(Global), "Paused").SetValue(Global.main, false);
+            guestGame = Global.main;
+            previousPause = guestGame.Paused;
+            previousSlow = guestGame.SlowMotion;
             if (MapConfig.Instance && MapConfig.Instance.Settings != null)
             {
                 savedMap = MapConfig.Instance;
@@ -95,6 +101,18 @@ namespace PlayLink
         }
         void LeaveWorld()
         {
+            copied = null;
+            if (guestGame && guestGame == Global.main)
+            {
+                if (guestGame.Paused != previousPause)
+                    pauseProperty.SetValue(guestGame, previousPause);
+                if (guestGame.SlowMotion != previousSlow)
+                    slowProperty.SetValue(guestGame, previousSlow);
+                SelectionController.Main?.ClearSelection();
+                if (guestGame.ToolControllerBehaviour && guestGame.ToolControllerBehaviour.CurrentTool)
+                    guestGame.ToolControllerBehaviour.CurrentTool.ActiveSingleSelected = null;
+            }
+            guestGame = null;
             remotePaused = false;
             remoteSpeed = 1;
             if (savedMap && savedMap == MapConfig.Instance && savedWeather != null && Global.main)
@@ -112,6 +130,7 @@ namespace PlayLink
         void WriteWorld(BinaryWriter w)
         {
             w.Write(Global.main.Paused);
+            w.Write(Global.main.SlowMotion);
             w.Write((float)speedField.GetValue(Global.main));
             var env = MapConfig.Instance ? MapConfig.Instance.Settings : null;
             w.Write(env != null);
@@ -128,6 +147,11 @@ namespace PlayLink
         void ReadWorld(BinaryReader r)
         {
             remotePaused = r.ReadBoolean();
+            bool slow = r.ReadBoolean();
+            if (Global.main.Paused != remotePaused)
+                pauseProperty.SetValue(Global.main, remotePaused);
+            if (Global.main.SlowMotion != slow)
+                slowProperty.SetValue(Global.main, slow);
             remoteSpeed = Mathf.Clamp(Number(r), 0, 10);
             if (!r.ReadBoolean())
                 return;
@@ -137,6 +161,8 @@ namespace PlayLink
             var config = MapConfig.Instance;
             if (!config || config.Settings == null)
                 return;
+            if (savedWeather != null && !savedMap)
+                savedMap = config;
             var env = config.Settings;
             if (env.Floodlights == lights && env.Rain == rain && env.Snow == snow && env.Fog == fog &&
                 env.Gravity == gravity && env.Ambient_temperature == temp && env.Lightning_chance == chance)

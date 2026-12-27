@@ -1,267 +1,214 @@
-// PlayLink-Setup.exe. One file that installs PlayLink, starts it from its shortcuts and removes it again.
-// Written for the C# compiler and .NET Framework that ship with Windows, so players need nothing else.
+// PlayLink installer for the Steam game. No second game, startup shortcut or launch command.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
+using System.Net;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("PlayLink Setup")]
-[assembly: AssemblyProduct("PlayLink")]
-[assembly: AssemblyVersion("2.3.0.0")]
-[assembly: AssemblyFileVersion("2.3.0.0")]
+[assembly:AssemblyTitle("PlayLink Setup")]
+[assembly:AssemblyProduct("PlayLink")]
+[assembly:AssemblyVersion("2.4.0.0")]
+[assembly:AssemblyFileVersion("2.4.0.0")]
 
 static class Setup
 {
-    public const string Version = "2.3.0";
-    const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\PlayLink";
-    static readonly string[] Payload = { "PlayLink.dll", "Launch.ps1", "README.md" };
-    static readonly string[] Personal = { "Contraptions", "Mods", "stats", "config.json" };
-    // Launch.ps1 reads the same variable, so both always agree on the folder.
-    static readonly string Root = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"), "PlayLinkPPG");
-    static readonly string App = Path.Combine(Root, "App");
-    static readonly string Exe = Path.Combine(App, "PlayLink.exe");
-
+    public const string Version = "2.4.0";
+    const string GameHash = "D27C34AE29805CD1EBC4419F8C6BA3621357C7BA38FF16706FB6E85674DD1D97";
+    const string LoaderHash = "F752CE4E838F4C305B9DA1404B6745F2CFF23B8BFD494F79F0C84D0A01F59B46";
+    const string Url =
+        "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.2/BepInEx_win_x64_5.4.23.2.zip";
+    const string Mod = @"Mods\PlayLink\", Plugin = Mod + @"plugins\PlayLink.dll",
+                 Marker = Mod + "playlink.install";
+    const string Ini = "doorstop_config.ini", Loader = "winhttp.dll";
+    static string Hash(byte[] bytes)
+    {
+        using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(bytes))
+            .Replace("-", "");
+    }
+    static string Locate()
+    {
+        var steam =
+            (string)Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath", null) ??
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Steam");
+        var roots = new List<string> { steam };
+        string vdf = Path.Combine(steam, @"steamapps\libraryfolders.vdf");
+        if (File.Exists(vdf))
+            foreach (string line in File.ReadLines(vdf))
+            {
+                var match = Regex.Match(line, "\"path\"\\s+\"([^\"]+)\"");
+                if (match.Success)
+                    roots.Add(match.Groups[1].Value.Replace(@"\\", @"\"));
+            }
+        foreach (string root in roots)
+        {
+            var path = Path.Combine(root, @"steamapps\common\People Playground");
+            if (File.Exists(Path.Combine(path, "People Playground.exe")))
+                return path;
+        }
+        throw new Exception("Choose your Steam People Playground folder.");
+    }
+    static byte[] Resource(string name)
+    {
+        using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream(name)) using (
+            var output = new MemoryStream())
+        {
+            input.CopyTo(output);
+            return output.ToArray();
+        }
+    }
+    static Dictionary<string, byte[]> Package()
+    {
+        string cache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                                    @"PlayLinkPPG\BepInEx-5.4.23.2.zip");
+        byte[] zip = File.Exists(cache) ? File.ReadAllBytes(cache) : null;
+        if (zip == null || Hash(zip) != LoaderHash)
+        {
+            ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
+            using (var client = new WebClient()) zip = client.DownloadData(Url);
+        }
+        if (Hash(zip) != LoaderHash)
+            throw new IOException("BepInEx checksum mismatch. Installation stopped.");
+        var files = new Dictionary<string, byte[]>();
+        using (var archive = new ZipArchive(new MemoryStream(zip), ZipArchiveMode.Read))
+        {
+            foreach (var entry in archive.Entries)
+            {
+                string key = entry.FullName.Replace('/', '\\');
+                if (key.StartsWith(@"BepInEx\core\") && key.EndsWith(".dll"))
+                    key = Mod + @"core\" + entry.Name;
+                else if (key != Loader && key != Ini)
+                    continue;
+                using (var data = new MemoryStream())
+                {
+                    using (var input = entry.Open()) input.CopyTo(data);
+                    files.Add(key, data.ToArray());
+                }
+            }
+        }
+        files[Ini] = Encoding.ASCII.GetBytes(
+            Encoding.ASCII.GetString(files[Ini]).Replace(@"BepInEx\core", Mod + "core"));
+        files[Plugin] = Resource("PlayLink.dll");
+        files[Mod + "README.md"] = Resource("README.md");
+        files[Marker] = Encoding.ASCII.GetBytes("PlayLink Steam mod 1");
+        return files;
+    }
+    static void CheckPath(string path)
+    {
+        if ((File.Exists(path) || Directory.Exists(path)) &&
+            (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Refusing to modify linked path " + path);
+    }
+    public static void Install(string location, bool remove)
+    {
+        string game = Path.GetFullPath(location ?? Locate());
+        if (!File.Exists(Path.Combine(game, "People Playground.exe")))
+            throw new Exception("Choose the folder containing People Playground.exe.");
+        if (Process.GetProcessesByName("People Playground").Length > 0)
+            throw new Exception("Close People Playground and try again.");
+        if (!remove && Hash(File.ReadAllBytes(Path.Combine(
+                           game, @"People Playground_Data\Managed\Assembly-CSharp.dll"))) != GameHash)
+            throw new Exception("This version needs Steam build 27681857 (1.28.81).");
+        foreach (string sub in new[] { "Mods", Mod, Mod + "core", Mod + "plugins", Marker, Ini, Loader,
+                                       Plugin })
+            CheckPath(Path.Combine(game, sub));
+        var marker = Path.Combine(game, Marker);
+        bool ours = File.Exists(marker) && File.ReadAllText(marker) == "PlayLink Steam mod 1";
+        if (!ours && remove)
+            throw new Exception("No direct PlayLink installation found.");
+        if (!ours &&
+            (Directory.Exists(Path.Combine(game, Mod)) || File.Exists(Path.Combine(game, Ini)) ||
+             File.Exists(Path.Combine(game, Loader)) || Directory.Exists(Path.Combine(game, "BepInEx"))))
+            throw new IOException("Existing mod loader or PlayLink folder found. Nothing was overwritten.");
+        var files = Package();
+        var original = new Dictionary<string, byte[]>();
+        foreach (var pair in files)
+        {
+            var path = Path.Combine(game, pair.Key);
+            CheckPath(path);
+            if (!File.Exists(path))
+                continue;
+            byte[] old = File.ReadAllBytes(path);
+            if (pair.Key != Plugin && pair.Key != Mod + "README.md" && !old.SequenceEqual(pair.Value))
+                throw new IOException("File conflict at " + pair.Key + ". Nothing was overwritten.");
+            original.Add(path, old);
+        }
+        var touched = new List<string>();
+        try
+        {
+            foreach (var pair in files.OrderBy(k => k.Key == Loader ? (remove ? -1 : 1) : 0))
+            {
+                string path = Path.Combine(game, pair.Key);
+                if (remove)
+                {
+                    if (original.ContainsKey(path))
+                    {
+                        File.Delete(path);
+                        touched.Add(path);
+                    }
+                }
+                else
+                {
+                    if (original.ContainsKey(path) && original[path].SequenceEqual(pair.Value))
+                        continue;
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    using (var output = new FileStream(
+                               path, original.ContainsKey(path) ? FileMode.Create : FileMode.CreateNew,
+                               FileAccess.Write))
+                    {
+                        touched.Add(path);
+                        output.Write(pair.Value, 0, pair.Value.Length);
+                    }
+                }
+            }
+        }
+        catch
+        {
+            touched.Reverse();
+            foreach (string path in touched)
+            {
+                if (original.ContainsKey(path))
+                    File.WriteAllBytes(path, original[path]);
+                else
+                    File.Delete(path);
+            }
+            throw;
+        }
+        // Keep generated config and logs available for reinstall. Leave a marker for that folder.
+        if (remove && Directory.Exists(Path.Combine(game, Mod)))
+            File.WriteAllBytes(marker, files[Marker]);
+    }
     [STAThread]
     static int Main(string[] args)
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
-        bool quiet = args.Contains("/quiet"), links = !args.Contains("/noshortcuts");
-        string game = args.Where(a => a.StartsWith("/game=")).Select(a => a.Substring(6)).FirstOrDefault();
         try
         {
-            if (args.Contains("/play"))
+            if (args.Contains("/quiet"))
             {
-                RunScript(false, null);
-                return 0;
+                string dir =
+                    args.Where(x => x.StartsWith("/game=")).Select(x => x.Substring(6)).FirstOrDefault();
+                Install(dir, args.Contains("/uninstall"));
             }
-            if (args.Contains("/uninstall"))
-            {
-                if (!quiet && MessageBox.Show("Remove PlayLink?\n\nYour contraptions, mods, stats and settings from PlayLink are " +
-                                                  "moved to your Documents folder first. Your normal Steam game is not touched.",
-                                              "PlayLink", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
-                    return 0;
-                string saved = Uninstall();
-                if (!quiet)
-                    MessageBox.Show("PlayLink was removed." + (saved == null ? "" : "\n\nYour files are in\n" + saved), "PlayLink");
-                return 0;
-            }
-            if (quiet)
-            {
-                Install(game, links, links);
-                return 0;
-            }
-            Application.Run(new Window());
+            else
+                Application.Run(new Window());
             return 0;
         }
         catch (Exception e)
         {
-            if (quiet)
-                Console.Error.WriteLine(e.Message);
-            else
-                MessageBox.Show(e.Message, "PlayLink", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            Console.Error.WriteLine(e.Message);
             return 1;
         }
-    }
-
-    static bool GameRunning()
-    {
-        string prefix = Root + Path.DirectorySeparatorChar;
-        foreach (var p in Process.GetProcessesByName("People Playground"))
-        {
-            try
-            {
-                if (p.MainModule.FileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
-            catch
-            {
-            }
-        }
-        return false;
-    }
-    public static void Install(string game, bool desktop, bool startMenu)
-    {
-        if (GameRunning())
-            throw new Exception("Close People Playground first, then try again.");
-        Directory.CreateDirectory(App);
-        foreach (string name in Payload)
-            using (var from = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
-            using (var to = File.Create(Path.Combine(App, name)))
-                from.CopyTo(to);
-        string self = Assembly.GetExecutingAssembly().Location;
-        if (!string.Equals(self, Exe, StringComparison.OrdinalIgnoreCase))
-        {
-            File.Copy(self, Exe, true);
-            // The installed copy was unpacked by a setup the player already chose to run.
-            DeleteStream(Exe + ":Zone.Identifier");
-        }
-        RunScript(true, game);
-        if (desktop)
-            Link(DesktopLink);
-        if (startMenu)
-            Link(MenuLink);
-        using (var key = Registry.CurrentUser.CreateSubKey(UninstallKey))
-        {
-            key.SetValue("DisplayName", "PlayLink (People Playground co-op)");
-            key.SetValue("DisplayVersion", Version);
-            key.SetValue("Publisher", "Stonki13");
-            key.SetValue("DisplayIcon", Exe);
-            key.SetValue("InstallLocation", App);
-            key.SetValue("UninstallString", "\"" + Exe + "\" /uninstall");
-            key.SetValue("QuietUninstallString", "\"" + Exe + "\" /uninstall /quiet");
-            key.SetValue("URLInfoAbout", "https://github.com/Stonki13/people-playground-multiplayer-better");
-            key.SetValue("NoModify", 1);
-            key.SetValue("NoRepair", 1);
-        }
-    }
-    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode,
-                                              EntryPoint = "DeleteFileW")]
-    static extern bool DeleteStream(string path);
-
-    // The same script the ZIP uses finds the game, checks its version and prepares the separate copy.
-    static void RunScript(bool prepareOnly, string game)
-    {
-        string script = Path.Combine(App, "Launch.ps1");
-        if (!File.Exists(script))
-            throw new Exception("PlayLink is not installed correctly. Run PlayLink-Setup.exe again.");
-        // Errors come back through a file. The game would inherit a redirected pipe and keep it open.
-        string report = Path.GetTempFileName();
-        string command = "$ProgressPreference='SilentlyContinue';" +
-                         "[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor 3072;" +
-                         "try{& " + Quote(script) + (prepareOnly ? " -PrepareOnly" : "") +
-                         (string.IsNullOrEmpty(game) ? "" : " -Game " + Quote(game)) +
-                         "}catch{[IO.File]::WriteAllText(" + Quote(report) + ",$_.Exception.Message);exit 1}";
-        var info = new ProcessStartInfo(
-            Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
-            "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
-                Convert.ToBase64String(Encoding.Unicode.GetBytes(command)));
-        info.UseShellExecute = false;
-        info.CreateNoWindow = true;
-        // PowerShell 7 exports module paths that Windows PowerShell cannot load.
-        info.EnvironmentVariables.Remove("PSModulePath");
-        try
-        {
-            using (var p = Process.Start(info))
-            {
-                p.WaitForExit();
-                if (p.ExitCode == 0)
-                    return;
-            }
-            string message = File.ReadAllText(report).Trim();
-            throw new Exception(message.Length > 0 ? message : "PlayLink could not start. Run PlayLink-Setup.exe again.");
-        }
-        finally
-        {
-            File.Delete(report);
-        }
-    }
-    static string Quote(string s)
-    {
-        return "'" + s.Replace("'", "''") + "'";
-    }
-
-    static string DesktopLink
-    {
-        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "PlayLink.lnk"); }
-    }
-    static string MenuLink
-    {
-        get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "PlayLink.lnk"); }
-    }
-    static void Link(string path)
-    {
-        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-        dynamic link = shell.CreateShortcut(path);
-        link.TargetPath = Exe;
-        link.Arguments = "/play";
-        link.WorkingDirectory = App;
-        link.IconLocation = Exe + ",0";
-        link.Description = "People Playground with a friend";
-        link.Save();
-    }
-    static void RemoveLink(string path)
-    {
-        if (!File.Exists(path))
-            return;
-        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-        string target = shell.CreateShortcut(path).TargetPath;
-        if (string.Equals(target, Exe, StringComparison.OrdinalIgnoreCase))
-            File.Delete(path);
-    }
-    static string Uninstall()
-    {
-        if (GameRunning())
-            throw new Exception("Close People Playground first, then try again.");
-        string saved = null;
-        if (Directory.Exists(Root))
-        {
-            foreach (string copy in Directory.GetDirectories(Root))
-            {
-                // Only folders the launcher prepared carry this marker.
-                if (!File.Exists(Path.Combine(copy, ".playlink")))
-                    continue;
-                foreach (string name in Personal)
-                {
-                    string from = Path.Combine(copy, name);
-                    bool folder = Directory.Exists(from) && Directory.EnumerateFileSystemEntries(from).Any();
-                    if (!folder && !File.Exists(from))
-                        continue;
-                    if (saved == null)
-                        saved = NewBackup();
-                    string to = Path.Combine(saved, Path.GetFileName(copy), name);
-                    Directory.CreateDirectory(Path.GetDirectoryName(to));
-                    if (folder)
-                        CopyFolder(from, to);
-                    else
-                        File.Copy(from, to);
-                }
-                Directory.Delete(copy, true);
-            }
-            foreach (string zip in Directory.GetFiles(Root, "BepInEx-*.zip"))
-                File.Delete(zip);
-        }
-        RemoveLink(DesktopLink);
-        RemoveLink(MenuLink);
-        Registry.CurrentUser.DeleteSubKeyTree(UninstallKey, false);
-        // A running program cannot delete itself. Remove the folder once this process has ended.
-        if (Directory.Exists(App))
-        {
-            var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "cmd.exe"),
-                                            "/d /c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"" + App + "\" & rmdir \"" + Root + "\"");
-            info.UseShellExecute = false;
-            info.CreateNoWindow = true;
-            info.WorkingDirectory = Path.GetTempPath();
-            Process.Start(info);
-        }
-        return saved;
-    }
-    static string NewBackup()
-    {
-        string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-        string path = Path.Combine(docs, "PlayLink backup " + DateTime.Now.ToString("yyyy-MM-dd HH.mm.ss"));
-        Directory.CreateDirectory(path);
-        return path;
-    }
-    static void CopyFolder(string from, string to)
-    {
-        Directory.CreateDirectory(to);
-        foreach (string file in Directory.GetFiles(from))
-            File.Copy(file, Path.Combine(to, Path.GetFileName(file)));
-        foreach (string dir in Directory.GetDirectories(from))
-            CopyFolder(dir, Path.Combine(to, Path.GetFileName(dir)));
-    }
-    public static void Play()
-    {
-        Process.Start(Exe, "/play");
     }
 }
 
@@ -271,7 +218,7 @@ sealed class Window : Form
                           Amber = Color.FromArgb(255, 171, 59), Soft = Color.FromArgb(178, 188, 206);
     readonly Label state = new Label();
     readonly Button go = new Button(), browse = new Button();
-    readonly CheckBox desktop = new CheckBox();
+    readonly CheckBox remove = new CheckBox();
     readonly ProgressBar bar = new ProgressBar();
     string game;
     bool done, busy;
@@ -288,30 +235,34 @@ sealed class Window : Form
         MaximizeBox = false;
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(460, 300);
-        var title = new Label { Text = "PlayLink", Font = new Font("Segoe UI Semibold", 24), Location = new Point(24, 18),
-                                AutoSize = true };
-        var about = new Label { Text = "Play People Playground with a friend  ·  version " + Setup.Version, ForeColor = Soft,
-                                Location = new Point(28, 66), AutoSize = true };
+        var title = new Label { Text = "PlayLink", Font = new Font("Segoe UI Semibold", 24),
+                                Location = new Point(24, 18), AutoSize = true };
+        var about = new Label { Text = "Play People Playground with a friend  ·  version " + Setup.Version,
+                                ForeColor = Soft, Location = new Point(28, 66), AutoSize = true };
         state.SetBounds(28, 100, 404, 76);
-        state.Text = "Needs People Playground from Steam. PlayLink uses its own copy, so your normal game stays as it is " +
-                     "(about 500 MB).";
+        state.Text = "Installs to Mods\\PlayLink in your Steam game. Adds BepInEx with winhttp.dll and " +
+                     "doorstop_config.ini beside the game. Your saves and settings stay in place.";
         bar.SetBounds(28, 180, 404, 6);
         bar.Style = ProgressBarStyle.Marquee;
         bar.Visible = false;
-        desktop.Text = "Add a desktop shortcut";
-        desktop.Checked = true;
-        desktop.AutoSize = true;
-        desktop.Location = new Point(30, 196);
+        remove.Text = "Remove PlayLink from the Steam game";
+        remove.Checked = false;
+        remove.CheckedChanged += delegate
+        {
+            go.Text = remove.Checked ? "Remove" : "Install";
+        };
+        remove.AutoSize = true;
+        remove.Location = new Point(30, 196);
         Style(go, "Install", 28, 236, 250, Mint);
         Style(browse, "Choose folder", 290, 236, 142, Amber);
         browse.Visible = false;
         go.Click += Go;
         browse.Click += Browse;
         AcceptButton = go;
-        Controls.AddRange(new Control[] { title, about, state, bar, desktop, go, browse });
+        Controls.AddRange(new Control[] { title, about, state, bar, remove, go, browse });
         FormClosing += delegate(object s, FormClosingEventArgs e)
         {
-            // Closing halfway would leave a partly copied game behind.
+            // Wait for the file transaction to finish.
             if (busy && e.CloseReason == CloseReason.UserClosing)
                 e.Cancel = true;
         };
@@ -337,8 +288,8 @@ sealed class Window : Form
                 return;
             if (!File.Exists(Path.Combine(pick.SelectedPath, "People Playground.exe")))
             {
-                state.Text = "People Playground.exe is not in that folder. In Steam, right-click the game, choose Manage, then " +
-                             "Browse local files to find it.";
+                state.Text = "People Playground.exe is not in that folder. In Steam, right-click the game, " +
+                             "choose Manage, then " + "Browse local files to find it.";
                 return;
             }
             game = pick.SelectedPath;
@@ -349,15 +300,15 @@ sealed class Window : Form
     {
         if (done)
         {
-            Setup.Play();
             Close();
             return;
         }
-        bool link = desktop.Checked;
+        bool uninstall = remove.Checked;
         Busy(true);
         state.ForeColor = Color.White;
-        state.Text = "Installing. This copies the game and downloads the mod loader, so it can take a minute.";
-        Task.Factory.StartNew(() => Setup.Install(game, link, true))
+        state.Text =
+            uninstall ? "Removing PlayLink..." : "Checking the Steam install and preparing the mod loader...";
+        Task.Factory.StartNew(() => Setup.Install(game, uninstall))
             .ContinueWith(Finished, TaskScheduler.FromCurrentSynchronizationContext());
     }
     void Finished(Task task)
@@ -372,16 +323,17 @@ sealed class Window : Form
             return;
         }
         done = true;
-        browse.Visible = desktop.Visible = false;
-        state.Text = "Installed. Your friend needs to install the same version.\n\n" +
-                     "In the game, both open the same map and press F4 to host or join.";
-        go.Text = "Play";
+        browse.Visible = remove.Visible = false;
+        state.Text = remove.Checked ? "PlayLink removed. Your settings and saves are unchanged."
+                                    : "Installed. Start People Playground normally in Steam.\n\nBoth " +
+                                          "players open the same map and press F4 to host or join.";
+        go.Text = "Done";
     }
     void Busy(bool on)
     {
         busy = on;
         bar.Visible = on;
-        go.Enabled = browse.Enabled = desktop.Enabled = !on;
+        go.Enabled = browse.Enabled = remove.Enabled = !on;
         UseWaitCursor = on;
     }
 }

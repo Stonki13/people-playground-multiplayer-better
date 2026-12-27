@@ -209,6 +209,8 @@ namespace PlayLink
                 w.Write((byte)n);
                 Color32 color = line.startColor;
                 WriteStyle(w, p.Value, line);
+                w.Write(line.sortingLayerID);
+                w.Write((short)line.sortingOrder);
                 w.Write(color.r);
                 w.Write(color.g);
                 w.Write(color.b);
@@ -255,6 +257,10 @@ namespace PlayLink
                     paths[id] = path = new PathSample();
                 path.samples = n;
                 ReadStyle(r, line, path, n);
+                int layer = r.ReadInt32();
+                if (SortingLayer.IsValid(layer))
+                    line.sortingLayerID = layer;
+                line.sortingOrder = r.ReadInt16();
                 line.startColor = line.endColor =
                     new Color32(r.ReadByte(), r.ReadByte(), r.ReadByte(), r.ReadByte());
                 line.widthMultiplier = Mathf.Clamp(Number(r), .015f, 2);
@@ -389,7 +395,7 @@ namespace PlayLink
         }
         void WirePreview()
         {
-            if (!started || !Guest || mode < 0 || blocked || !Input.GetMouseButton(0) ||
+            if (!started || !Guest || mode < 0 || blocked || !InputSystem.Held("drag") ||
                 !Body(startId, startPart, out var from))
             {
                 if (preview)
@@ -423,18 +429,18 @@ namespace PlayLink
         }
         void WireInput(Vector2 mouse, int id, int index)
         {
-            if (Input.GetKeyDown(KeyCode.Delete))
+            if (InputSystem.Down("delete"))
             {
                 CutAt(mouse);
                 return;
             }
-            if (Input.GetMouseButtonDown(0) && Body(id, index, out var a))
+            if (InputSystem.Down("drag") && Body(id, index, out var a))
             {
                 startId = id;
                 startPart = index;
                 startAnchor = a.transform.InverseTransformPoint(mouse);
             }
-            if (Input.GetMouseButtonUp(0) && startId >= 0)
+            if (InputSystem.Up("drag") && startId >= 0)
             {
                 Vector2 end =
                     Body(id, index, out var b) ? (Vector2)b.transform.InverseTransformPoint(mouse) : mouse;

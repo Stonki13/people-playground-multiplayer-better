@@ -275,7 +275,7 @@ namespace PlayLink
                 if (local?.ObjectStates != null && local.ObjectStates.Length == roots &&
                     local.ObjectStates.All(o => Lookup(o.SpawnableAssetName)))
                 {
-                    ObjectStateConverter.Convert(local.ObjectStates, origin, flip);
+                    Remember(ObjectStateConverter.Convert(local.ObjectStates, origin, flip));
                     Tell("Placed matching local build");
                     return;
                 }
@@ -334,6 +334,7 @@ namespace PlayLink
                     Vector2 end = to ? j.to : (Vector2)parts[a.root].target.TransformPoint(j.to);
                     Attach(j.kind, from, j.from, to, end, j.distance, j.strength);
                 }
+                Remember(created);
                 Tell("Placed " + roots + " parts in shared mode. Custom settings may differ." +
                      (skipped > 0 ? " Skipped " + skipped + " connections or children." : ""));
             }

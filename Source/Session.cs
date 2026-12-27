@@ -10,7 +10,7 @@ using BepInEx;
 
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "2.3.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "2.4.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -28,6 +28,7 @@ namespace PlayLink
             public ProjectileLauncherBehaviour[] launchers;
             public int[] damage;
             public bool first = true;
+            public View[] views;
         }
         readonly Dictionary<int, Item> items = new Dictionary<int, Item>();
         readonly Dictionary<GameObject, int> ids = new Dictionary<GameObject, int>();
@@ -40,8 +41,8 @@ namespace PlayLink
         void Incoming(byte[] frame)
         {
             byte op = frame[0];
-            if (Host &&
-                (op == Spawn || op == Activate || op == Connect || op == Paste || op == Cut || op == Remove))
+            if (Host && (op == Spawn || op == Activate || op == Connect || op == Paste || op == Cut ||
+                         op == Edit || op == Remove))
             {
                 if (commands.Count < 48)
                     commands.Enqueue(frame);
@@ -71,7 +72,7 @@ namespace PlayLink
             allowAction = Time.unscaledTime + delay;
             Read(frame);
         }
-        bool started, show = true, remotePaused, blocked;
+        bool started, show = false, remotePaused, blocked;
         string map, status = "Choose a map to play";
         string[] addresses;
         int address;
@@ -172,6 +173,8 @@ namespace PlayLink
             LeaveWorld();
             repairs = 0;
             ResetPointers();
+            dragGroup.Clear();
+            gesture = activeGesture = groupGesture = 0;
             ClearExtras();
             if (Guest)
                 foreach (var x in items.Values)
@@ -260,6 +263,7 @@ namespace PlayLink
             x.removed = new bool[bodies.Length];
             x.asset = root.GetComponent<SerialiseInstructions>().OriginalSpawnableAsset;
             Arm(x);
+            x.views = Views(x);
             x.damage = new int[bodies.Length];
             items.Add(id, x);
             ids.Add(root, id);
@@ -354,7 +358,10 @@ namespace PlayLink
                     var limb = x.limbs[i];
                     w.Write(limb ? limb.Health : 0f);
                     w.Write((byte)((p && p.OnFire ? 1 : 0) | (limb && limb.Broken ? 2 : 0) |
-                                   (limb && limb.IsDismembered ? 4 : 0) | (p && p.isDisintegrated ? 8 : 0)));
+                                   (limb && limb.IsDismembered ? 4 : 0) | (p && p.isDisintegrated ? 8 : 0) |
+                                   (p && p.GetComponent<FreezeBehaviour>() ? 16 : 0) |
+                                   (p && p.IsWeightless ? 32 : 0) |
+                                   (p && p.gameObject.layer == 10 ? 64 : 0)));
                 }
             }
         }
@@ -417,6 +424,14 @@ namespace PlayLink
                     {
                         if ((flags & 8) != 0 && !phys.isDisintegrated)
                             phys.Disintegrate();
+                        var freeze = phys.GetComponent<FreezeBehaviour>();
+                        if (!freeze && (flags & 16) != 0)
+                            phys.gameObject.AddComponent<FreezeBehaviour>();
+                        else if (freeze && (flags & 16) == 0)
+                            Destroy(freeze);
+                        phys.IsWeightless = (flags & 32) != 0;
+                        if (phys.gameObject.layer == 9 || phys.gameObject.layer == 10)
+                            phys.gameObject.layer = (flags & 64) != 0 ? 10 : 9;
                         phys.Charge = charge;
                         phys.BurnProgress = burn;
                         phys.Temperature = temp;
@@ -452,6 +467,31 @@ namespace PlayLink
             using (var r = new BinaryReader(new MemoryStream(data)))
             {
                 byte op = r.ReadByte();
+                if (Host && op == DragSet)
+                {
+                    ReadGroup(r);
+                    return;
+                }
+                if (Host && op == WeatherEdit)
+                {
+                    SetEnvironment(r);
+                    return;
+                }
+                if (Host && (op == Arrange || op == Resize))
+                {
+                    ReceiveTargets(op, r);
+                    return;
+                }
+                if (op == Edit && Host)
+                {
+                    ApplyEdit(r);
+                    return;
+                }
+                if (op == Cleared && Guest)
+                {
+                    RunClear((ActionId)r.ReadByte());
+                    return;
+                }
                 if (op == Move)
                 {
                     ReadPointer(r);
@@ -459,6 +499,11 @@ namespace PlayLink
                 }
                 if (Guest)
                 {
+                    if (op == Appearance)
+                    {
+                        ReadViews(r);
+                        return;
+                    }
                     if (op == State)
                     {
                         Apply(r);
@@ -509,7 +554,11 @@ namespace PlayLink
                 if (op == 17)
                 {
                     if (items.TryGetValue(r.ReadInt32(), out var repaired))
+                    {
                         Array.Clear(repaired.damage, 0, repaired.damage.Length);
+                        foreach (var v in repaired.views)
+                            v.ready = false;
+                    }
                     return;
                 }
                 if (op == Connect || op == Paste || op == Cut)
@@ -533,7 +582,8 @@ namespace PlayLink
                     var pos = Point(r);
                     bool flip = r.ReadBoolean();
                     if (asset)
-                        Create(asset, pos, flip);
+                        UndoControllerBehaviour.RegisterAction(
+                            new ObjectCreationAction(Create(asset, pos, flip)));
                     return;
                 }
                 int key = r.ReadInt32(), index = r.ReadInt32();
@@ -576,7 +626,9 @@ namespace PlayLink
             {
                 if (!Body(id, index, out var target))
                     return;
-                grabOffset = Vector2.ClampMagnitude((Vector2)target.transform.position - p, 1.5f);
+                GroupGrab();
+                grabAngle = target.transform.eulerAngles.z;
+                grabOffset = Vector2.ClampMagnitude((Vector2)target.transform.position - p, 100f);
                 intent = id;
                 intentPart = index;
                 return;
@@ -587,64 +639,10 @@ namespace PlayLink
                                                              w.Write(index);
                                                          });
         }
-        void Controls()
-        {
-            if (!Application.isFocused || blocked || Global.main.GetPausedMenu() || Global.ActiveUiBlock)
-                return;
-            bool grab = Input.GetMouseButtonDown(0), del = Input.GetKeyDown(KeyCode.Delete);
-            if (Input.GetKeyDown(KeyCode.Backspace))
-            {
-                mode = startId = -1;
-            }
-            if (Input.GetKeyDown(KeyCode.B))
-            {
-                mode = mode + 1 >= Tools.Length ? -1 : mode + 1;
-                startId = -1;
-            }
-            bool use = Input.GetKeyDown(KeyCode.F),
-                 repeat = Input.GetKey(KeyCode.F) && Time.unscaledTime >= repeatAt;
-            if (mode < 0 && !grab && !del && !use && !repeat)
-                return;
-            Vector2 mouse = Global.main.MousePosition;
-            int id = -1, index = 0;
-            float best = 1.5f;
-            foreach (var pair in items)
-                for (int i = 0; i < pair.Value.bodies.Length; i++)
-                {
-                    var b = pair.Value.bodies[i];
-                    if (!b || !b.gameObject.activeInHierarchy || pair.Value.removed[i])
-                        continue;
-                    float d = Vector2.Distance(b.transform.position, mouse);
-                    if (d < best)
-                    {
-                        best = d;
-                        id = pair.Key;
-                        index = i;
-                    }
-                }
-            if (mode >= 0)
-            {
-                WireInput(mouse, id, index);
-                return;
-            }
-            if (id >= 0 && repeat && !use && !grab && !del)
-            {
-                repeatAt = Time.unscaledTime + .035f;
-                Send(Repeat, w =>
-                             {
-                                 w.Write(id);
-                                 w.Write(index);
-                             });
-                return;
-            }
-            if (id >= 0)
-                Command(id, index, mouse, grab ? "grab" : del ? "delete" : "use");
-        }
         void OnApplicationFocus(bool focused)
         {
             if (!focused)
             {
-                RestoreMouse();
                 intent = startId = -1;
                 if (started && Global.main)
                     SendPointer(Global.main.MousePosition, Away, -1, 0, true);
@@ -652,12 +650,35 @@ namespace PlayLink
         }
         void FixedUpdate()
         {
-            if (!Host || held < 0 || Time.unscaledTime - lastDrag > .45f ||
-                !items.TryGetValue(held, out var x))
+            if (Host && started && Global.main && !Global.main.Paused)
+                MoveHeld(false);
+        }
+        void MoveHeld(bool paused)
+        {
+            if (held < 0 || Time.unscaledTime - lastDrag > .45f || !Body(held, part, out var b) ||
+                b.GetComponentInChildren<Undraggable>())
                 return;
-            var b = x.bodies[part];
-            if (b && b.bodyType == RigidbodyType2D.Dynamic)
-                b.velocity = Vector2.ClampMagnitude((cursor + offset - b.position) * 16, 55);
+            float rotation = turnSpeed * (paused ? Time.unscaledDeltaTime : Time.fixedDeltaTime);
+            var delta = Quaternion.Euler(0, 0, b.rotation + rotation - anchorAngle);
+            Vector2 goal = cursor + (Vector2)(delta * offset);
+            if (paused)
+            {
+                // Fast cursor samples can overtake the reliable selection list.
+                if (waitingForGroup && groupGesture != activeGesture)
+                    return;
+                MoveGroup(b, goal, rotation);
+                b.rotation += rotation;
+                b.position = goal;
+                b.transform.SetPositionAndRotation(new Vector3(goal.x, goal.y, b.transform.position.z),
+                                                   Quaternion.Euler(0, 0, b.rotation));
+            }
+            else if (b.bodyType == RigidbodyType2D.Dynamic)
+            {
+                b.velocity = Vector2.ClampMagnitude((goal - b.position) * 16, 55);
+                if (turnSpeed != 0 || rotating)
+                    b.angularVelocity = turnSpeed;
+                rotating = turnSpeed != 0;
+            }
         }
         void Update()
         {
@@ -724,19 +745,24 @@ namespace PlayLink
                 for (int i = 0; i < 80 && link.Receive(out var frame); i++)
                     Incoming(frame);
                 if (Host)
+                {
                     ProcessActions();
+                    if (Global.main.Paused)
+                        MoveHeld(true);
+                }
                 if (Guest)
                     Controls();
                 WeatherEffects();
                 TickPointer();
                 AnimatePointer();
-                if (!Host || Time.unscaledTime < next)
+                if (!Host || Time.frameCount == clearedFrame || Time.unscaledTime < next)
                     return;
                 next = Mathf.Max(next + 1f / 30, Time.unscaledTime);
                 if (Host)
                 {
                     Scan();
                     WatchGuns();
+                    SendViews();
                     WatchWounds();
                     Send(State, Snapshot, true);
                 }
@@ -752,6 +778,7 @@ namespace PlayLink
             if (Guest && started)
             {
                 RenderWorld();
+                DrawViews();
                 RenderWires();
                 DrawEffects();
                 WirePreview();
@@ -765,14 +792,9 @@ namespace PlayLink
                 PaintPointers();
             if (!show)
             {
-                if (started)
-                {
-                    string info = Host ? "HOST     /     F4   Lobby"
-                                  : mode < 0
-                                      ? "GUEST     /     F4   Lobby      B   Wires"
-                                      : Names[mode] + "    /    B   Next    Del   Cut    Backspace   Done";
-                    GUI.Box(new Rect(Screen.width * .5f - 172, 12, 344, 25), info);
-                }
+                if (started && mode >= 0 && Guest)
+                    GUI.Box(new Rect(Screen.width * .5f - 128, 12, 256, 25),
+                            Names[mode] + "   /   B   Next    Backspace   Done");
                 return;
             }
             panel = GUI.Window(189274, panel, Window,
@@ -896,12 +918,13 @@ namespace PlayLink
                     GUIUtility.systemCopyBuffer = link.Code;
                 if (Guest)
                     GUI.Label(new Rect(15, 57, 285, 45),
-                              "Guest   /   " + (remotePaused ? "Host paused" : "Host runs physics"));
+                              "Guest   /   " + (remotePaused ? "Host paused" : "Shared controls"));
                 if (!Host || !link.Steam || started)
-                    GUI.Label(new Rect(15, 100, 287, 52),
-                              Host ? "Share the invite privately.\nUse your normal game controls."
-                                   : "Q/E   Spawn      LMB   Drag near center\nF   Activate      Delete   " +
-                                         "Remove object");
+                    GUI.Label(
+                        new Rect(15, 100, 287, 52),
+                        Host ? "Share the invite privately.\nUse your normal game controls."
+                             : "Use your normal drag and edit controls.\nRight-click for actions.    B    " +
+                                   "Wires");
                 if (GUI.Button(new Rect(14, 160, 286, 35), "Disconnect"))
                     End("Offline");
             }

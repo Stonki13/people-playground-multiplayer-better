@@ -10,12 +10,14 @@ namespace PlayLink
         static readonly Color Mint = new Color(.2f, 1f, .77f), Amber = new Color(1f, .67f, .23f);
         Texture2D arrow, ring;
         GUIStyle caption;
-        bool ownsCursor, previousVisible, hasRemote;
+        bool hasRemote;
         uint outgoing, incoming;
         int intent = -1, intentPart, remoteTool = -1, previousIntent = -1, previousTool = -1;
         byte buttons, previousButtons;
-        float pointerDue, lastSeen, clickAt = -1, localClick = -1;
+        float pointerDue, lastSeen, clickAt = -1;
         Vector2 shownCursor, grabOffset;
+        float turnSpeed, grabAngle, anchorAngle, turn;
+        bool rotating;
         string remoteName;
         internal Vector2 RemotePosition => cursor;
         internal int RemoteHold => held;
@@ -23,45 +25,20 @@ namespace PlayLink
 
         void ResetPointers()
         {
-            RestoreMouse();
+            turn = turnSpeed = 0;
+            rotating = false;
             hasRemote = false;
             incoming = outgoing = 0;
             pointerDue = next = 0;
             grabOffset = Vector2.zero;
             intent = previousIntent = held = remoteTool = previousTool = -1;
-            clickAt = localClick = -1;
+            clickAt = -1;
             buttons = previousButtons = 0;
             remoteName = null;
             cursor = shownCursor = Vector2.zero;
         }
-        void RestoreMouse()
-        {
-            if (ownsCursor)
-                Cursor.visible = previousVisible;
-            ownsCursor = false;
-        }
-        void OnDisable()
-        {
-            RestoreMouse();
-        }
-        void LocalMouse()
-        {
-            if (!started || !Application.isFocused || blocked || Global.main.GetPausedMenu() ||
-                Global.ActiveUiBlock)
-            {
-                RestoreMouse();
-                return;
-            }
-            if (!ownsCursor)
-            {
-                previousVisible = Cursor.visible;
-                ownsCursor = true;
-            }
-            Cursor.visible = false;
-        }
         void TickPointer()
         {
-            LocalMouse();
             if (remoteName == null)
             {
                 string name = link.Steam ? link.PeerName : null;
@@ -75,11 +52,11 @@ namespace PlayLink
                 bits = Away;
             else
             {
-                if (Input.GetMouseButton(0))
+                if (InputSystem.Held("drag"))
                     bits |= Down;
-                if (Input.GetMouseButton(1))
+                if (InputSystem.Held("context"))
                     bits |= Right;
-                if (Input.GetKey(KeyCode.F))
+                if (InputSystem.Held("activateDirect"))
                     bits |= Using;
             }
             if ((bits & Down) == 0 || mode >= 0)
@@ -88,8 +65,6 @@ namespace PlayLink
                 if ((bits & Down) == 0)
                     startId = -1;
             }
-            if ((bits & ~previousButtons & (Down | Right | Using)) != 0)
-                localClick = Time.unscaledTime;
             bool edge = bits != previousButtons || previousIntent != intent || previousTool != mode;
             if (!edge && Time.unscaledTime < pointerDue)
                 return;
@@ -100,7 +75,18 @@ namespace PlayLink
             previousButtons = bits;
             previousIntent = intent;
             previousTool = mode;
-            SendPointer(Global.main.MousePosition, bits, intent, intentPart, edge);
+            Vector2 target = Global.main.MousePosition;
+            turn = 0;
+            if (intent >= 0)
+            {
+                turn = ((InputSystem.Held("left") ? 1 : 0) - (InputSystem.Held("right") ? 1 : 0)) *
+                       (InputSystem.Held("fast") ? 1000 : 250);
+                if (InputSystem.Held("snap"))
+                    target = Utils.Snap((Vector3)target + WorldGridOffset.Offset,
+                                        1.2136364f * UserPreferenceManager.Current.GridSnap) -
+                             WorldGridOffset.Offset;
+            }
+            SendPointer(target, bits, intent, intentPart, edge);
         }
         // Reliable edges and fresh samples carry the same complete intent. Reordering cannot resurrect a
         // grab.
@@ -117,6 +103,10 @@ namespace PlayLink
                      w.Write(index);
                      // Even a later motion sample may be the first packet received after a stall.
                      Point(w, id >= 0 ? grabOffset : Vector2.zero);
+                     w.Write(gesture);
+                     w.Write(sendingGroup);
+                     w.Write(grabAngle);
+                     w.Write(turn);
                  },
                  !edge);
         }
@@ -128,7 +118,7 @@ namespace PlayLink
             Vector2 point = Point(r);
             byte bits = r.ReadByte();
             int tool = r.ReadSByte(), id = r.ReadInt32(), index = r.ReadInt32();
-            var anchor = Vector2.ClampMagnitude(Point(r), 1.5f);
+            var anchor = Vector2.ClampMagnitude(Point(r), 100f);
             if ((bits & ~buttons & (Down | Right | Using)) != 0)
                 clickAt = Time.unscaledTime;
             if (!hasRemote || Time.unscaledTime - lastSeen > .35f || (point - cursor).sqrMagnitude > 100)
@@ -146,6 +136,10 @@ namespace PlayLink
                 held = -1;
                 return;
             }
+            activeGesture = r.ReadUInt32();
+            waitingForGroup = r.ReadBoolean();
+            anchorAngle = Number(r);
+            turnSpeed = Mathf.Clamp(Number(r), -1000, 1000);
             offset = anchor;
             held = id;
             part = index;
@@ -226,9 +220,7 @@ namespace PlayLink
                 DrawPointer(new Vector2(p.x, Screen.height - p.y), Host ? Amber : Mint, buttons, clickAt,
                             label);
             }
-            if (ownsCursor)
-                DrawPointer(new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y),
-                            Host ? Mint : Amber, previousButtons, localClick, null);
+
             GUI.color = color;
             GUI.depth = depth;
         }
@@ -247,13 +239,13 @@ namespace PlayLink
             if ((flags & Away) != 0)
                 accent = Color.Lerp(accent, Color.gray, .72f);
             float age = Time.unscaledTime - click;
-            if (age < .28f || (flags & (Down | Right | Using)) != 0)
+            if (age < .20f && name != null)
             {
                 float radius = age < .28f ? 12 + age * 52 : 12;
                 GUI.color = accent;
                 GUI.DrawTexture(new Rect(p.x - radius, p.y - radius, radius * 2, radius * 2), ring);
             }
-            float size = ((flags & Down) != 0 ? 23 : 27) * Mathf.Clamp(Screen.height / 1080f, 1, 1.45f);
+            float size = ((flags & Down) != 0 ? 18 : 21) * Mathf.Clamp(Screen.height / 1080f, 1, 1.45f);
             GUI.color = new Color(.035f, .055f, .09f, .95f);
             GUI.DrawTexture(new Rect(p.x - 2, p.y - 2, size + 5, size + 5), arrow);
             GUI.color = accent;

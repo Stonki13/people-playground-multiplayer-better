@@ -1,0 +1,165 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using UnityEngine;
+using HarmonyLib;
+
+namespace PlayLink
+{
+    public sealed partial class Session
+    {
+        const byte Resize = 24, Arrange = 25, WeatherEdit = 26;
+        float resizeDue;
+        static readonly string[] weatherKeys = {
+            "Floodlights", "Rain", "Snow", "Fog", "Gravity", "Ambient_temperature", "Lightning_chance"
+        };
+        static void PatchEditors(Harmony h)
+        {
+            foreach (var name in new[] { "RawOffsetLayer", "RawOffsetOrder", "MoveLayer", "BringToFront",
+                                         "SendToBack" })
+                h.Patch(AccessTools.Method(typeof(LayerEditorController), name),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(ArrangeSelection)));
+            foreach (var name in new[] { "HandleMultiDrag", "HandleSingleDrag" })
+                h.Patch(AccessTools.Method(typeof(ResizeHandles), name),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(ResizeSelection)));
+            h.Patch(AccessTools.Method(typeof(EnvironmentSettingsController), "SetValue"),
+                    prefix: new HarmonyMethod(typeof(Session), nameof(EnvironmentEdit)));
+            h.Patch(AccessTools.Method(typeof(FirearmBehaviour), "OnDestroy"),
+                    prefix: new HarmonyMethod(typeof(Session), nameof(HasEmitter)));
+        }
+        // A buffered spawn and remove can land in one frame, before Start creates the emitter.
+        static bool HasEmitter(FirearmBehaviour __instance) => !IsReplica
+                                                               || __instance.BallisticsEmitter != null;
+        static bool EnvironmentEdit(FieldInfo __0, object __1)
+        {
+            if (!IsReplica)
+                return true;
+            int key = Array.IndexOf(weatherKeys, __0.Name);
+            if (key < 0)
+                return false;
+            float value = Convert.ToSingle(__1);
+            Main.Send(WeatherEdit, w =>
+                                   {
+                                       w.Write((byte)key);
+                                       w.Write(value);
+                                   });
+            return false;
+        }
+        static void SetEnvironment(BinaryReader r)
+        {
+            int key = r.ReadByte();
+            float value = Number(r);
+            var map = MapConfig.Instance;
+            if (!map || map.Settings == null)
+                return;
+            var env = new EnvironmentalSettings();
+            map.Settings.CopyTo(env);
+            switch (key)
+            {
+            case 0:
+                env.Floodlights = value != 0;
+                break;
+            case 1:
+                env.Rain = value != 0;
+                break;
+            case 2:
+                env.Snow = value != 0;
+                break;
+            case 3:
+                env.Fog = value != 0;
+                break;
+            case 4:
+                env.Gravity = Mathf.Clamp(value, -200, 200);
+                break;
+            case 5:
+                env.Ambient_temperature = Mathf.Clamp(value, -100, 9000);
+                break;
+            case 6:
+                env.Lightning_chance = Mathf.Clamp(value, 0, 100);
+                break;
+            default:
+                return;
+            }
+            map.ApplySettings(env);
+        }
+        static void ArrangeSelection(LayerEditorController __instance)
+        {
+            if (!IsReplica)
+                return;
+            Main.SendTargets(Arrange, __instance.IsOpen ? __instance.Targets.ToArray()
+                                                        : SelectionController.Main.SelectedObjects.ToArray());
+        }
+        static void ResizeSelection(ResizeHandles __instance, bool ___isDragging)
+        {
+            if (!IsReplica)
+                return;
+            if (___isDragging)
+            {
+                if (Time.unscaledTime < Main.resizeDue)
+                    return;
+                Main.resizeDue = Time.unscaledTime + .05f;
+            }
+            else
+                return;
+            Main.SendTargets(Resize, __instance.Targets);
+        }
+        void SendTargets(byte op, PhysicalBehaviour[] group)
+        {
+            if (group == null || group.Length == 0 || group.Length > 2048)
+                return;
+            Send(op, w =>
+                     {
+                         w.Write(group.Length > 1);
+                         foreach (var p in group)
+                         {
+                             if (!Identify(p, out int id, out int i) || !p.spriteRenderer)
+                                 continue;
+                             w.Write(id);
+                             w.Write(i);
+                             if (op == Resize)
+                             {
+                                 Point(w, p.transform.localScale);
+                                 Point(w, p.transform.position);
+                             }
+                             else
+                             {
+                                 w.Write(p.spriteRenderer.sortingLayerID);
+                                 w.Write((short)p.spriteRenderer.sortingOrder);
+                             }
+                         }
+                     });
+        }
+        void ReceiveTargets(byte op, BinaryReader r)
+        {
+            bool multi = r.ReadBoolean();
+            for (int n = 0; n < 2048 && r.BaseStream.Position < r.BaseStream.Length; n++)
+            {
+                int id = r.ReadInt32(), index = r.ReadInt32();
+                PhysicalBehaviour p = Body(id, index, out var body) ? items[id].parts[index] : null;
+                if (op == Resize)
+                {
+                    var scale = Point(r);
+                    var pos = Point(r);
+                    if (!p || !p.Resizable || Mathf.Abs(scale.x) < .05f || Mathf.Abs(scale.x) > 100 ||
+                        scale.y < .05f || scale.y > 100)
+                        continue;
+                    p.transform.localScale = new Vector3(scale.x, scale.y, 1);
+                    if (multi)
+                        p.transform.position = new Vector3(pos.x, pos.y, p.transform.position.z);
+                    p.RecalculateMassBasedOnSize();
+                }
+                else
+                {
+                    int layer = r.ReadInt32(), order = r.ReadInt16();
+                    if (!p || !p.spriteRenderer || !SortingLayer.IsValid(layer))
+                        continue;
+                    var serial = p.GetComponent<SerialisedLayerBehaviour>();
+                    if (!serial)
+                        serial = p.gameObject.AddComponent<SerialisedLayerBehaviour>();
+                    serial.SetOrder(layer, order);
+                }
+            }
+        }
+    }
+}
