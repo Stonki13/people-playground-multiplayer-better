@@ -22,6 +22,10 @@ public partial class Lab
     static ObjectState[] people;
     static readonly Stopwatch cost = new Stopwatch();
     static int costFrames;
+    static bool sampleStateBytes;
+    static float prevNext;
+    static long stateBytesSum;
+    static int stateBytesCount;
 
     static void Stall()
     {
@@ -35,11 +39,21 @@ public partial class Lab
     static void Arrival(float hostTime, float now) =>
         arrivals?.WriteLine(string.Format(CultureInfo.InvariantCulture, "{0:0.0000},{1:0.0000},{2:0.0000}", clock,
                                           hostTime, now));
-    static void CostStart() => cost.Start();
+    static void CostStart()
+    {
+        if (sampleStateBytes && host)
+            prevNext = (float)Field("next");
+        cost.Start();
+    }
     static void CostStop()
     {
         cost.Stop();
         costFrames++;
+        if (sampleStateBytes && host && (float)Field("next") != prevNext)
+        {
+            stateBytesSum += (int)Field("lastSnapshotBytes");
+            stateBytesCount++;
+        }
     }
 
     IEnumerator PreparePeople()
@@ -244,13 +258,37 @@ public partial class Lab
         yield return Wait(47);
         cost.Reset();
         costFrames = 0;
+        stateBytesSum = 0;
+        stateBytesCount = 0;
+        sampleStateBytes = true;
+        var crowdPath = new List<Vector2>();
         float began = Time.unscaledTime;
-        yield return Wait(52);
+        while (clock < 52)
+        {
+            double t = clock;
+            if (host)
+            {
+                var b = Root(1).GetComponent<Rigidbody2D>();
+                b.position = new Vector2(b.position.x, Height(t));
+            }
+            yield return new WaitForEndOfFrame();
+            if (!host && t >= 47.5)
+                crowdPath.Add(new Vector2((float)clock, Root(1).transform.position.y));
+        }
+        sampleStateBytes = false;
         int bodies = Items.Values.Cast<object>().Sum(x => Get<Rigidbody2D[]>(x, "bodies").Length);
+        double avgStateBytes = stateBytesCount > 0 ? (double)stateBytesSum / stateBytesCount : -1;
         Log.Log(string.Format(CultureInfo.InvariantCulture,
-                              "LAB load bodies={0} playlink={1:0.00} frame={2:0.00}", bodies,
-                              cost.Elapsed.TotalMilliseconds / Math.Max(1, costFrames),
-                              1000 * (Time.unscaledTime - began) / Math.Max(1, costFrames)));
+                              "LAB load bodies={0} playlink={1:0.00} frame={2:0.00} stateBytes={3:0}",
+                              bodies, cost.Elapsed.TotalMilliseconds / Math.Max(1, costFrames),
+                              1000 * (Time.unscaledTime - began) / Math.Max(1, costFrames), avgStateBytes));
+        if (!host)
+        {
+            string fit = Smoothness(crowdPath);
+            float rms = float.Parse(fit.Split(new[] { "rms=" }, StringSplitOptions.None)[1].Split(' ')[0],
+                                    CultureInfo.InvariantCulture);
+            Log.Log(string.Format(CultureInfo.InvariantCulture, "LAB crowd posErr={0:0.0000} {1}", rms, fit));
+        }
         // What the solver setting costs the host with the same scene.
         int normal = Physics2D.velocityIterations, limit = Application.targetFrameRate;
         Application.targetFrameRate = -1;

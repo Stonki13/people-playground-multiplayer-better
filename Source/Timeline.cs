@@ -112,6 +112,7 @@ namespace PlayLink
         {
             timeline.Clear();
             playback.Reset();
+            lastRenderedPoses.Clear();
         }
         // Moves further than this between two snapshots are teleports and must not be drawn as a slide.
         static Vector3 Blend(Vector3 a, Vector3 b, float t)
@@ -143,6 +144,10 @@ namespace PlayLink
                     continue;
                 if (!a.poses.TryGetValue(pair.Key, out var from))
                     from = to;
+                bool samePose = ReferenceEquals(from, to) && !pair.Value.first;
+                if (samePose && lastRenderedPoses.TryGetValue(pair.Key, out var drawn) &&
+                    ReferenceEquals(drawn, to))
+                    continue;
                 var bodies = pair.Value.bodies;
                 for (int i = 0; i < bodies.Length && i < from.Length && i < to.Length; i++)
                 {
@@ -162,6 +167,10 @@ namespace PlayLink
                     tr.SetPositionAndRotation(new Vector3(pose.x, pose.y, tr.position.z),
                                               Quaternion.Euler(0, 0, pose.z));
                 }
+                if (samePose)
+                    lastRenderedPoses[pair.Key] = to;
+                else
+                    lastRenderedPoses.Remove(pair.Key);
             }
             foreach (var pair in missiles)
             {

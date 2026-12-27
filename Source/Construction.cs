@@ -718,10 +718,13 @@ namespace PlayLink
                 return;
             }
             w.Write(true);
-            if (sendOverridePeer == 0)
+            if (sendOverridePeer <= 0)
             {
                 forceFullWires = false;
-                nextWireSnapshotAt = Time.unscaledTime + (wires.Count > 24 ? 0.085f : 0.055f);
+                float wireInterval = (lastDeltaChangedItems == 0 && belts.Count == 0)
+                                         ? 0.25f
+                                         : (wires.Count > 24 ? 0.10f : 0.06f);
+                nextWireSnapshotAt = Time.unscaledTime + wireInterval;
             }
             liveWireBuf.Clear();
             foreach (var p in wires)

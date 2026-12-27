@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.IO.Compression;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net;
@@ -8,16 +9,24 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.1.6.0")]
+[assembly:System.Reflection.AssemblyVersion("3.1.7.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.1.6")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.1.7")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
         internal const int MaxWorldItems = 1024;
         const byte PasteChunk = 48;
         internal Link link;
+        struct BodySnap
+        {
+            public bool exists;
+            public float x, y, rot;
+            public byte mask;
+            public float sx, sy, charge, burn, intensity, temp, health;
+            public byte bleedByte, flowByte, intBleedByte, physFlags, limbFlags;
+        }
         class Item
         {
             public GameObject root;
@@ -38,6 +47,13 @@ namespace PlayLink
             public int[] damage;
             public bool first = true;
             public View[] views;
+            public bool hasBaseline;
+            public Vector2 lastRootPos, lastRootScale;
+            public float lastRootRot;
+            public byte lastPFlags, lastConscious;
+            public int lastOverridePose;
+            public float lastWalkDir;
+            public BodySnap[] lastBodies;
         }
         readonly Dictionary<int, Item> items = new Dictionary<int, Item>();
         readonly Dictionary<GameObject, int> ids = new Dictionary<GameObject, int>();
@@ -776,7 +792,7 @@ namespace PlayLink
                     int id = pair.Key;
                     SendTo(peerId, Spawn, w => WriteSpawnItem(w, id, x));
                 }
-                SendTo(peerId, State, Snapshot, false);
+                SendTo(peerId, State, WriteStatePacket, false);
                 SendAllViewsTo(peerId);
                 SendAllWoundsTo(peerId);
                 SendAllLiquidsDisplaysTo(peerId);
@@ -841,6 +857,21 @@ namespace PlayLink
             Notify(name + " left");
         }
         int lastSnapshotBytes;
+        bool forceFullSnapshot = true;
+        int lastDeltaChangedItems;
+        int lastPhysWorldCount = -1;
+        float nextPhysWorldScan;
+        const int MaxStateDecompressedBytes = 2 * 1024 * 1024;
+        readonly MemoryStream stateRawBuf = new MemoryStream(4096);
+        readonly MemoryStream stateCompBuf = new MemoryStream(4096);
+        readonly MemoryStream stateDecompBuf = new MemoryStream(4096);
+        readonly byte[] stateDecompIOBuf = new byte[8192];
+        readonly List<int> dirtyBodyIdxBuf = new List<int>(64);
+        BodySnap[] scratchBodies = new BodySnap[64];
+        readonly Dictionary<int, Vector3[]> lastAppliedPoses = new Dictionary<int, Vector3[]>();
+        readonly Dictionary<int, Vector3[]> lastRenderedPoses = new Dictionary<int, Vector3[]>();
+        readonly List<KeyValuePair<int, Vector3[]>> pendingPoseUpdates =
+            new List<KeyValuePair<int, Vector3[]>>(64);
         void ResetMapSession()
         {
             try
@@ -965,6 +996,13 @@ namespace PlayLink
             held = -1;
             serial = 0;
             lastSnapshotBytes = 0;
+            forceFullSnapshot = true;
+            lastDeltaChangedItems = 0;
+            lastPhysWorldCount = -1;
+            nextPhysWorldScan = 0f;
+            lastAppliedPoses.Clear();
+            lastRenderedPoses.Clear();
+            pendingPoseUpdates.Clear();
             fixedStepped = false;
             try
             {
@@ -1075,7 +1113,7 @@ namespace PlayLink
                 payload(w);
                 data = s.ToArray();
             }
-            if (Host && type == State)
+            if (Host && type == State && sendOverridePeer <= 0)
                 lastSnapshotBytes = data.Length;
             if (Host && sendOverridePeer > 0)
             {
@@ -1149,6 +1187,7 @@ namespace PlayLink
             Arm(x);
             x.views = Views(x);
             x.damage = new int[bodies.Length];
+            x.lastBodies = new BodySnap[bodies.Length];
             items.Add(id, x);
             ids.Add(root, id);
             for (int i = 0; i < x.parts.Length; i++)
@@ -1188,11 +1227,16 @@ namespace PlayLink
             if (Global.main && Global.main.PhysicalObjectsInWorld != null)
             {
                 var physList = Global.main.PhysicalObjectsInWorld;
-                for (int i = 0; i < physList.Count; i++)
+                if (physList.Count != lastPhysWorldCount || Time.unscaledTime >= nextPhysWorldScan)
                 {
-                    var p = physList[i];
-                    if (p && p.transform)
-                        TryTrackSpawnedRoot(p.transform.root.gameObject);
+                    lastPhysWorldCount = physList.Count;
+                    nextPhysWorldScan = Time.unscaledTime + 0.2f;
+                    for (int i = 0; i < physList.Count; i++)
+                    {
+                        var p = physList[i];
+                        if (p && p.transform)
+                            TryTrackSpawnedRoot(p.transform.root.gameObject);
+                    }
                 }
             }
         }
@@ -1226,6 +1270,8 @@ namespace PlayLink
         {
             Disarm(old);
             UnregisterItemParts(old, id);
+            lastAppliedPoses.Remove(id);
+            lastRenderedPoses.Remove(id);
             if (old.root)
                 ids.Remove(old.root);
             items.Remove(id);
@@ -1307,117 +1353,328 @@ namespace PlayLink
             float scaled = value * scale;
             return scaled >= 255f ? (byte)255 : (byte)Mathf.RoundToInt(scaled);
         }
+        BodySnap ReadBodySnap(Item x, int i)
+        {
+            var b = x.bodies[i];
+            if (!b)
+                return default;
+            bool useTransform = Global.main.Paused ||
+                                (b.bodyType == RigidbodyType2D.Dynamic &&
+                                 b.interpolation != RigidbodyInterpolation2D.None);
+            Vector2 pos = useTransform ? (Vector2)b.transform.position : b.position;
+            float rot = Finite(Mathf.Repeat(useTransform ? b.transform.eulerAngles.z : b.rotation, 360f), 360f);
+            var p = x.parts[i];
+            var limb = x.limbs[i];
+            var circ = limb ? limb.CirculationBehaviour : null;
+            float sx = Finite(b.transform.localScale.x);
+            float sy = Finite(b.transform.localScale.y);
+            float charge = p ? Finite(p.Charge, 1e15f) : 0f;
+            float burn = p ? Finite(p.BurnProgress) : 0f;
+            float intensity = p ? Finite(p.BurnIntensity) : 0f;
+            float temp = p ? Finite(p.Temperature, 1e12f) : 0f;
+            byte physFlags = (byte)(p ? ((p.OnFire ? 1 : 0) | (p.isDisintegrated ? 2 : 0) |
+                                         (p.TryGetComponent<FreezeBehaviour>(out _) ? 4 : 0) |
+                                         (p.IsWeightless ? 8 : 0) |
+                                         (p.gameObject.layer == 10 ? 16 : 0))
+                                      : 0);
+            byte limbFlags = (byte)(limb ? ((limb.Broken ? 1 : 0) | (limb.IsDismembered ? 2 : 0)) : 0);
+            byte bleedByte = 0, flowByte = 255, intBleedByte = 0;
+            if (circ)
+            {
+                bleedByte = circ.ScaledLiquidAmount <= 0.05f ? (byte)0
+                                                             : Quantize(circ.BleedingRate, 25f);
+                flowByte = Quantize(circ.BloodFlow, 255f);
+                intBleedByte = Quantize(circ.InternalBleedingIntensity, 255f);
+            }
+            bool hasScale = Mathf.Abs(sx - 1f) > 0.0005f || Mathf.Abs(sy - 1f) > 0.0005f;
+            bool hasCharge = Mathf.Abs(charge) > 0.0005f;
+            bool hasBurn = burn > 0.0005f || intensity > 0.0005f;
+            bool hasTemp = p && Mathf.Abs(temp - PhysicalBehaviour.AmbientTemperature) > 0.25f;
+            bool hasCircData = circ && (bleedByte != 0 || flowByte != 255 || intBleedByte != 0);
+            byte mask = (byte)((hasScale ? 1 : 0) | (hasCharge ? 2 : 0) | (hasBurn ? 4 : 0) |
+                               (hasTemp ? 8 : 0) | (limb ? 16 : 0) | (hasCircData ? 32 : 0) |
+                               (physFlags != 0 ? 64 : 0) | (limbFlags != 0 ? 128 : 0));
+            return new BodySnap
+            {
+                exists = true,
+                x = Finite(pos.x),
+                y = Finite(pos.y),
+                rot = rot,
+                mask = mask,
+                sx = sx,
+                sy = sy,
+                charge = charge,
+                burn = burn,
+                intensity = intensity,
+                temp = temp,
+                health = limb ? Finite(limb.Health, 1e12f) : 0f,
+                bleedByte = bleedByte,
+                flowByte = flowByte,
+                intBleedByte = intBleedByte,
+                physFlags = physFlags,
+                limbFlags = limbFlags
+            };
+        }
+        static bool BodyChanged(in BodySnap cur, in BodySnap prev)
+        {
+            if (cur.exists != prev.exists)
+                return true;
+            if (!cur.exists)
+                return false;
+            if (Mathf.Abs(cur.x - prev.x) > 0.0008f ||
+                Mathf.Abs(cur.y - prev.y) > 0.0008f ||
+                Mathf.Abs(Mathf.DeltaAngle(cur.rot, prev.rot)) > 0.03f)
+                return true;
+            if (cur.mask != prev.mask)
+                return true;
+            byte m = cur.mask;
+            if ((m & 1) != 0 && (Mathf.Abs(cur.sx - prev.sx) > 0.0005f ||
+                                 Mathf.Abs(cur.sy - prev.sy) > 0.0005f))
+                return true;
+            if ((m & 2) != 0 && Mathf.Abs(cur.charge - prev.charge) > 0.001f)
+                return true;
+            if ((m & 4) != 0 && (Mathf.Abs(cur.burn - prev.burn) > 0.001f ||
+                                 Mathf.Abs(cur.intensity - prev.intensity) > 0.001f))
+                return true;
+            if ((m & 8) != 0 && Mathf.Abs(cur.temp - prev.temp) > 0.25f)
+                return true;
+            if ((m & 16) != 0 && Mathf.Abs(cur.health - prev.health) > 0.01f)
+                return true;
+            if ((m & 32) != 0 && (cur.bleedByte != prev.bleedByte ||
+                                  cur.flowByte != prev.flowByte ||
+                                  cur.intBleedByte != prev.intBleedByte))
+                return true;
+            if ((m & 64) != 0 && cur.physFlags != prev.physFlags)
+                return true;
+            if ((m & 128) != 0 && cur.limbFlags != prev.limbFlags)
+                return true;
+            return false;
+        }
+        static void WriteBodySnap(BinaryWriter w, in BodySnap s)
+        {
+            w.Write(s.exists);
+            if (!s.exists)
+                return;
+            w.Write(s.x);
+            w.Write(s.y);
+            w.Write(s.rot);
+            w.Write(s.mask);
+            if ((s.mask & 1) != 0)
+            {
+                w.Write(s.sx);
+                w.Write(s.sy);
+            }
+            if ((s.mask & 2) != 0)
+                w.Write(s.charge);
+            if ((s.mask & 4) != 0)
+            {
+                w.Write(s.burn);
+                w.Write(s.intensity);
+            }
+            if ((s.mask & 8) != 0)
+                w.Write(s.temp);
+            if ((s.mask & 16) != 0)
+                w.Write(s.health);
+            if ((s.mask & 32) != 0)
+            {
+                w.Write(s.bleedByte);
+                w.Write(s.flowByte);
+                w.Write(s.intBleedByte);
+            }
+            if ((s.mask & 64) != 0)
+                w.Write(s.physFlags);
+            if ((s.mask & 128) != 0)
+                w.Write(s.limbFlags);
+        }
+        void WriteStatePacket(BinaryWriter w)
+        {
+            stateRawBuf.SetLength(0);
+            using (var rawWriter = new BinaryWriter(stateRawBuf, System.Text.Encoding.UTF8, true))
+                Snapshot(rawWriter);
+            int rawLen = (int)stateRawBuf.Length;
+            byte[] rawBytes = stateRawBuf.GetBuffer();
+            if (rawLen > 512)
+            {
+                stateCompBuf.SetLength(0);
+                using (var def = new DeflateStream(stateCompBuf,
+                                                   System.IO.Compression.CompressionLevel.Fastest, true))
+                    def.Write(rawBytes, 0, rawLen);
+                int compLen = (int)stateCompBuf.Length;
+                if (compLen + 16 < rawLen)
+                {
+                    w.Write((byte)1);
+                    w.Write(stateCompBuf.GetBuffer(), 0, compLen);
+                    return;
+                }
+            }
+            w.Write((byte)0);
+            w.Write(rawBytes, 0, rawLen);
+        }
         void Snapshot(BinaryWriter w)
         {
             w.Write(Finite(Time.unscaledTime, 1e9f));
             WriteWires(w);
             WriteMissiles(w);
             WriteWorld(w);
+            bool isOverride = sendOverridePeer > 0;
+            bool isDelta = !isOverride && !forceFullSnapshot;
+            bool updateBaseline = !isOverride;
+            w.Write((byte)(isDelta ? 1 : 0));
             int liveCount = 0;
             foreach (var pair in items)
                 if (pair.Value.root)
                     liveCount++;
             w.Write(liveCount);
+            long countPos = 0;
+            int changedItemCount = 0;
+            if (isDelta)
+            {
+                countPos = w.BaseStream.Position;
+                w.Write(0);
+            }
             foreach (var pair in items)
             {
                 var x = pair.Value;
                 if (!x.root)
                     continue;
-                w.Write(pair.Key);
                 var root = x.root.transform;
-                Point(w, root.position);
-                Point(w, root.localScale);
-                w.Write(Finite(root.eulerAngles.z, 360f));
+                Vector2 rPos = root.position;
+                Vector2 rScale = root.localScale;
+                float rRot = Finite(root.eulerAngles.z, 360f);
                 int bodyCount = Math.Min(x.bodies.Length, ushort.MaxValue);
-                w.Write((ushort)bodyCount);
+                if (x.lastBodies == null || x.lastBodies.Length != x.bodies.Length)
+                {
+                    x.lastBodies = new BodySnap[x.bodies.Length];
+                    x.hasBaseline = false;
+                }
                 var person = x.person;
-                w.Write((bool)person);
-                if (person)
+                bool hasPerson = person;
+                byte pFlags = 0, consciousByte = 255;
+                int overridePose = -1;
+                float walkDir = 0f;
+                if (hasPerson)
                 {
                     bool isDead = personDeadField != null && (bool)personDeadField.GetValue(person);
                     bool hasPose = person.OverridePoseIndex != -1;
                     bool hasWalk = Mathf.Abs(person.DesiredWalkingDirection) > 0.01f;
-                    byte pFlags = (byte)((isDead ? 1 : 0) | (person.Braindead ? 2 : 0) |
-                                         (hasPose ? 4 : 0) | (hasWalk ? 8 : 0));
-                    w.Write(pFlags);
-                    w.Write(Quantize(person.Consciousness, 255f));
+                    pFlags = (byte)((isDead ? 1 : 0) | (person.Braindead ? 2 : 0) |
+                                    (hasPose ? 4 : 0) | (hasWalk ? 8 : 0));
+                    consciousByte = Quantize(person.Consciousness, 255f);
                     if (hasPose)
-                        w.Write((sbyte)Mathf.Clamp(person.OverridePoseIndex, -1, 127));
+                        overridePose = Mathf.Clamp(person.OverridePoseIndex, -1, 127);
                     if (hasWalk)
-                        w.Write(Finite(person.DesiredWalkingDirection, 100f));
+                        walkDir = Finite(person.DesiredWalkingDirection, 100f);
                 }
-                for (int i = 0; i < bodyCount; i++)
+                if (!isDelta || !x.hasBaseline)
                 {
-                    var b = x.bodies[i];
-                    w.Write((bool)b);
-                    if (!b)
-                        continue;
-                    bool useTransform = Global.main.Paused ||
-                                        (b.bodyType == RigidbodyType2D.Dynamic &&
-                                         b.interpolation != RigidbodyInterpolation2D.None);
-                    Point(w, useTransform ? (Vector2)b.transform.position : b.position);
-                    w.Write(Finite(Mathf.Repeat(useTransform ? b.transform.eulerAngles.z : b.rotation, 360f),
-                                   360f));
-                    var p = x.parts[i];
-                    var limb = x.limbs[i];
-                    var circ = limb ? limb.CirculationBehaviour : null;
-                    float sx = Finite(b.transform.localScale.x);
-                    float sy = Finite(b.transform.localScale.y);
-                    float charge = p ? Finite(p.Charge, 1e15f) : 0f;
-                    float burn = p ? Finite(p.BurnProgress) : 0f;
-                    float intensity = p ? Finite(p.BurnIntensity) : 0f;
-                    float temp = p ? Finite(p.Temperature, 1e12f) : 0f;
-                    byte physFlags = (byte)(p ? ((p.OnFire ? 1 : 0) | (p.isDisintegrated ? 2 : 0) |
-                                                 (p.GetComponent<FreezeBehaviour>() ? 4 : 0) |
-                                                 (p.IsWeightless ? 8 : 0) |
-                                                 (p.gameObject.layer == 10 ? 16 : 0))
-                                              : 0);
-                    byte limbFlags = (byte)(limb ? ((limb.Broken ? 1 : 0) | (limb.IsDismembered ? 2 : 0))
-                                                 : 0);
-                    byte bleedByte = 0, flowByte = 255, intBleedByte = 0;
-                    if (circ)
+                    w.Write(pair.Key);
+                    Point(w, rPos);
+                    Point(w, rScale);
+                    w.Write(rRot);
+                    w.Write((ushort)bodyCount);
+                    w.Write(hasPerson);
+                    if (hasPerson)
                     {
-                        bleedByte = circ.ScaledLiquidAmount <= 0.05f ? (byte)0
-                                                                     : Quantize(circ.BleedingRate, 25f);
-                        flowByte = Quantize(circ.BloodFlow, 255f);
-                        intBleedByte = Quantize(circ.InternalBleedingIntensity, 255f);
+                        w.Write(pFlags);
+                        w.Write(consciousByte);
+                        if ((pFlags & 4) != 0)
+                            w.Write((sbyte)overridePose);
+                        if ((pFlags & 8) != 0)
+                            w.Write(walkDir);
                     }
-                    bool hasScale = Mathf.Abs(sx - 1f) > 0.0005f || Mathf.Abs(sy - 1f) > 0.0005f;
-                    bool hasCharge = Mathf.Abs(charge) > 0.0005f;
-                    bool hasBurn = burn > 0.0005f || intensity > 0.0005f;
-                    bool hasTemp = p && Mathf.Abs(temp - PhysicalBehaviour.AmbientTemperature) > 0.25f;
-                    bool hasCircData = circ && (bleedByte != 0 || flowByte != 255 || intBleedByte != 0);
-                    byte mask = (byte)((hasScale ? 1 : 0) | (hasCharge ? 2 : 0) | (hasBurn ? 4 : 0) |
-                                       (hasTemp ? 8 : 0) | (limb ? 16 : 0) | (hasCircData ? 32 : 0) |
-                                       (physFlags != 0 ? 64 : 0) | (limbFlags != 0 ? 128 : 0));
-                    w.Write(mask);
-                    if (hasScale)
+                    w.Write(true); // itemFull
+                    for (int i = 0; i < bodyCount; i++)
                     {
-                        w.Write(sx);
-                        w.Write(sy);
+                        BodySnap snap = ReadBodySnap(x, i);
+                        WriteBodySnap(w, in snap);
+                        if (updateBaseline)
+                            x.lastBodies[i] = snap;
                     }
-                    if (hasCharge)
-                        w.Write(charge);
-                    if (hasBurn)
+                    if (updateBaseline)
                     {
-                        w.Write(burn);
-                        w.Write(intensity);
+                        x.lastRootPos = rPos;
+                        x.lastRootScale = rScale;
+                        x.lastRootRot = rRot;
+                        x.lastPFlags = pFlags;
+                        x.lastConscious = consciousByte;
+                        x.lastOverridePose = overridePose;
+                        x.lastWalkDir = walkDir;
+                        x.hasBaseline = true;
                     }
-                    if (hasTemp)
-                        w.Write(temp);
-                    if (limb)
-                        w.Write(Finite(limb.Health, 1e12f));
-                    if (hasCircData)
-                    {
-                        w.Write(bleedByte);
-                        w.Write(flowByte);
-                        w.Write(intBleedByte);
-                    }
-                    if (physFlags != 0)
-                        w.Write(physFlags);
-                    if (limbFlags != 0)
-                        w.Write(limbFlags);
+                    if (isDelta)
+                        changedItemCount++;
                 }
+                else
+                {
+                    bool rootChanged = Mathf.Abs(rPos.x - x.lastRootPos.x) > 0.0005f ||
+                                       Mathf.Abs(rPos.y - x.lastRootPos.y) > 0.0005f ||
+                                       Mathf.Abs(rScale.x - x.lastRootScale.x) > 0.0005f ||
+                                       Mathf.Abs(rScale.y - x.lastRootScale.y) > 0.0005f ||
+                                       Mathf.Abs(Mathf.DeltaAngle(rRot, x.lastRootRot)) > 0.02f;
+                    bool personChanged = hasPerson && (pFlags != x.lastPFlags ||
+                                                       consciousByte != x.lastConscious ||
+                                                       overridePose != x.lastOverridePose ||
+                                                       Mathf.Abs(walkDir - x.lastWalkDir) > 0.005f);
+                    if (scratchBodies.Length < bodyCount)
+                        scratchBodies = new BodySnap[Math.Max(bodyCount, scratchBodies.Length * 2)];
+                    dirtyBodyIdxBuf.Clear();
+                    for (int i = 0; i < bodyCount; i++)
+                    {
+                        BodySnap cur = ReadBodySnap(x, i);
+                        if (BodyChanged(in cur, in x.lastBodies[i]))
+                        {
+                            scratchBodies[i] = cur;
+                            dirtyBodyIdxBuf.Add(i);
+                        }
+                    }
+                    if (!rootChanged && !personChanged && dirtyBodyIdxBuf.Count == 0)
+                        continue;
+                    changedItemCount++;
+                    w.Write(pair.Key);
+                    Point(w, rPos);
+                    Point(w, rScale);
+                    w.Write(rRot);
+                    w.Write((ushort)bodyCount);
+                    w.Write(hasPerson);
+                    if (hasPerson)
+                    {
+                        w.Write(pFlags);
+                        w.Write(consciousByte);
+                        if ((pFlags & 4) != 0)
+                            w.Write((sbyte)overridePose);
+                        if ((pFlags & 8) != 0)
+                            w.Write(walkDir);
+                    }
+                    w.Write(false); // itemFull
+                    w.Write((ushort)dirtyBodyIdxBuf.Count);
+                    for (int k = 0; k < dirtyBodyIdxBuf.Count; k++)
+                    {
+                        int bi = dirtyBodyIdxBuf[k];
+                        w.Write((ushort)bi);
+                        WriteBodySnap(w, in scratchBodies[bi]);
+                        x.lastBodies[bi] = scratchBodies[bi];
+                    }
+                    x.lastRootPos = rPos;
+                    x.lastRootScale = rScale;
+                    x.lastRootRot = rRot;
+                    x.lastPFlags = pFlags;
+                    x.lastConscious = consciousByte;
+                    x.lastOverridePose = overridePose;
+                    x.lastWalkDir = walkDir;
+                }
+            }
+            if (isDelta)
+            {
+                long endPos = w.BaseStream.Position;
+                w.BaseStream.Position = countPos;
+                w.Write(changedItemCount);
+                w.BaseStream.Position = endPos;
+                lastDeltaChangedItems = changedItemCount;
+            }
+            else if (!isOverride)
+            {
+                forceFullSnapshot = false;
+                lastDeltaChangedItems = liveCount;
             }
         }
         static void SkipBody(BinaryReader r)
@@ -1452,6 +1709,130 @@ namespace PlayLink
             if ((mask & 128) != 0)
                 r.ReadByte();
         }
+        void ApplyBody(Item x, Vector3[] poses, int i, BinaryReader r)
+        {
+            if (!r.ReadBoolean())
+            {
+                if (i < x.bodies.Length)
+                {
+                    if (i < x.parts.Length && x.parts[i] && SelectionController.Main != null &&
+                        SelectionController.Main.SelectedObjects.Contains(x.parts[i]))
+                        SelectionController.Main.Deselect(x.parts[i]);
+                    x.removed[i] = true;
+                    if (x.bodies[i])
+                        Destroy(x.bodies[i].gameObject);
+                }
+                return;
+            }
+            var p = Point(r);
+            float angle = Number(r);
+            byte mask = r.ReadByte();
+            float sx = 1f, sy = 1f;
+            if ((mask & 1) != 0)
+            {
+                sx = Number(r);
+                sy = Number(r);
+            }
+            float charge = (mask & 2) != 0 ? Number(r, 1e15f) : 0f;
+            float burn = 0f, intensity = 0f;
+            if ((mask & 4) != 0)
+            {
+                burn = Number(r);
+                intensity = Number(r);
+            }
+            bool hasTemp = (mask & 8) != 0;
+            float temp = hasTemp ? Number(r, 1e12f) : 0f;
+            bool hasHealth = (mask & 16) != 0;
+            float health = hasHealth ? Number(r, float.MaxValue) : 0f;
+            bool hasCircData = (mask & 32) != 0;
+            byte bleedByte = 0, flowByte = 255, intBleedByte = 0;
+            if (hasCircData)
+            {
+                bleedByte = r.ReadByte();
+                flowByte = r.ReadByte();
+                intBleedByte = r.ReadByte();
+            }
+            byte physFlags = (mask & 64) != 0 ? r.ReadByte() : (byte)0;
+            byte limbFlags = (mask & 128) != 0 ? r.ReadByte() : (byte)0;
+            if (i >= x.bodies.Length)
+                return;
+            var b = x.bodies[i];
+            var pose = new Vector3(p.x, p.y, angle);
+            poses[i] = pose;
+            if (!b)
+            {
+                x.repair = true;
+                return;
+            }
+            if (!IsResizingLocally(b))
+                b.transform.localScale = new Vector3(sx, sy, b.transform.localScale.z);
+            if (x.first)
+            {
+                b.position = p;
+                b.rotation = angle;
+            }
+            var phys = x.parts[i];
+            if (phys)
+            {
+                if ((physFlags & 2) != 0 && !phys.isDisintegrated)
+                    phys.Disintegrate();
+                bool hasFreeze = phys.TryGetComponent<FreezeBehaviour>(out var freeze);
+                if (!hasFreeze && (physFlags & 4) != 0)
+                    phys.gameObject.AddComponent<FreezeBehaviour>();
+                else if (hasFreeze && (physFlags & 4) == 0)
+                    Destroy(freeze);
+                phys.IsWeightless = (physFlags & 8) != 0;
+                if ((physFlags & 16) != 0)
+                {
+                    if (phys.gameObject.layer != 10)
+                        Utils.SetLayer(phys.gameObject, 10, true);
+                }
+                else if (phys.gameObject.layer == 10)
+                {
+                    Utils.SetLayer(phys.gameObject, 9, true);
+                }
+                phys.Charge = charge;
+                phys.BurnProgress = burn;
+                phys.Temperature = hasTemp ? temp : PhysicalBehaviour.AmbientTemperature;
+                if ((physFlags & 1) != 0 && !phys.OnFire)
+                {
+                    applying = true;
+                    try
+                    {
+                        phys.Ignite(true);
+                    }
+                    finally
+                    {
+                        applying = false;
+                    }
+                }
+                if ((physFlags & 1) == 0 && phys.OnFire)
+                    phys.Extinguish();
+                phys.BurnIntensity = intensity;
+            }
+            var limb = x.limbs[i];
+            if (limb)
+            {
+                if (hasHealth)
+                    limb.Health = health;
+                limb.Broken = (limbFlags & 1) != 0;
+                bool dismembered = (limbFlags & 2) != 0;
+                if (dismembered && (!limb.IsDismembered || limb.HasJoint || limb.Joint))
+                    DisconnectGuestLimb(limb);
+                else if (!dismembered)
+                    limb.IsDismembered = false;
+                if (limb.CirculationBehaviour)
+                {
+                    var circ = limb.CirculationBehaviour;
+                    circ.BleedingRate = bleedByte / 25f;
+                    circ.BloodFlow = flowByte / 255f;
+                    circ.InternalBleedingIntensity = intBleedByte / 255f;
+                    circ.IsDisconnected = dismembered || (phys && phys.isDisintegrated);
+                    if (circ.BleedingRate <= 0.01f && circ.BleedingPointCount > 0)
+                        circ.HealBleeding();
+                }
+            }
+        }
         void Apply(BinaryReader r)
         {
             var frame = BeginFrame(r);
@@ -1460,20 +1841,29 @@ namespace PlayLink
             ReadWires(r);
             ReadMissiles(r, frame);
             ReadWorld(r);
-            int n = r.ReadInt32();
-            if (n == 0)
+            byte stateFlags = r.ReadByte();
+            bool isDelta = (stateFlags & 1) != 0;
+            int totalLive = r.ReadInt32();
+            if (totalLive == 0)
                 clearingAll = false;
-            if (n != items.Count + skippedItemIds.Count)
+            if (totalLive != items.Count + skippedItemIds.Count)
             {
                 timeline.Remove(frame);
                 if (++consecutiveStateErrors >= 15)
                     throw new IOException("World changed");
-                Logger.LogWarning("PlayLink skipped transient snapshot count mismatch (host=" + n +
+                Logger.LogWarning("PlayLink skipped transient snapshot count mismatch (host=" + totalLive +
                                   ", local=" + items.Count + ", skipped=" + skippedItemIds.Count + ", " +
                                   consecutiveStateErrors + "/15)");
                 return;
             }
-            for (int j = 0; j < n; j++)
+            int itemLoops = isDelta ? r.ReadInt32() : totalLive;
+            if (itemLoops < 0 || itemLoops > MaxWorldItems)
+                throw new IOException("Bad state count");
+            if (isDelta)
+                foreach (var kv in lastAppliedPoses)
+                    frame.poses[kv.Key] = kv.Value;
+            pendingPoseUpdates.Clear();
+            for (int j = 0; j < itemLoops; j++)
             {
                 int id = r.ReadInt32();
                 Vector2 pos = Point(r), scale = Point(r);
@@ -1492,11 +1882,25 @@ namespace PlayLink
                     if ((pFlags & 8) != 0)
                         walkDir = Number(r, 100f);
                 }
+                bool itemFull = r.ReadBoolean();
                 if (skippedItemIds.Contains(id))
                 {
-                    for (int i = 0; i < sentBodies; i++)
-                        if (r.ReadBoolean())
-                            SkipBody(r);
+                    if (itemFull)
+                    {
+                        for (int i = 0; i < sentBodies; i++)
+                            if (r.ReadBoolean())
+                                SkipBody(r);
+                    }
+                    else
+                    {
+                        int cb = r.ReadUInt16();
+                        for (int k = 0; k < cb; k++)
+                        {
+                            r.ReadUInt16();
+                            if (r.ReadBoolean())
+                                SkipBody(r);
+                        }
+                    }
                     continue;
                 }
                 if (!items.TryGetValue(id, out var x))
@@ -1510,9 +1914,22 @@ namespace PlayLink
                 }
                 if (clearingAll && !x.root)
                 {
-                    for (int i = 0; i < sentBodies; i++)
-                        if (r.ReadBoolean())
-                            SkipBody(r);
+                    if (itemFull)
+                    {
+                        for (int i = 0; i < sentBodies; i++)
+                            if (r.ReadBoolean())
+                                SkipBody(r);
+                    }
+                    else
+                    {
+                        int cb = r.ReadUInt16();
+                        for (int k = 0; k < cb; k++)
+                        {
+                            r.ReadUInt16();
+                            if (r.ReadBoolean())
+                                SkipBody(r);
+                        }
+                    }
                     continue;
                 }
                 if (!x.root || x.repair)
@@ -1532,133 +1949,47 @@ namespace PlayLink
                     x.person.OverridePoseIndex = overridePose;
                     x.person.DesiredWalkingDirection = walkDir;
                 }
-                var poses = frame.poses[id] = new Vector3[x.bodies.Length];
-                for (int i = 0; i < sentBodies; i++)
+                var poses = new Vector3[x.bodies.Length];
+                if (!itemFull)
                 {
-                    if (!r.ReadBoolean())
+                    if (lastAppliedPoses.TryGetValue(id, out var prevPoses) &&
+                        prevPoses.Length == poses.Length)
                     {
-                        if (i < x.bodies.Length)
+                        Array.Copy(prevPoses, poses, prevPoses.Length);
+                    }
+                    else
+                    {
+                        for (int i = 0; i < x.bodies.Length; i++)
                         {
-                            if (i < x.parts.Length && x.parts[i] && SelectionController.Main != null &&
-                                SelectionController.Main.SelectedObjects.Contains(x.parts[i]))
-                                SelectionController.Main.Deselect(x.parts[i]);
-                            x.removed[i] = true;
-                            if (x.bodies[i])
-                                Destroy(x.bodies[i].gameObject);
-                        }
-                        continue;
-                    }
-                    var p = Point(r);
-                    float angle = Number(r);
-                    byte mask = r.ReadByte();
-                    float sx = 1f, sy = 1f;
-                    if ((mask & 1) != 0)
-                    {
-                        sx = Number(r);
-                        sy = Number(r);
-                    }
-                    float charge = (mask & 2) != 0 ? Number(r, 1e15f) : 0f;
-                    float burn = 0f, intensity = 0f;
-                    if ((mask & 4) != 0)
-                    {
-                        burn = Number(r);
-                        intensity = Number(r);
-                    }
-                    bool hasTemp = (mask & 8) != 0;
-                    float temp = hasTemp ? Number(r, 1e12f) : 0f;
-                    bool hasHealth = (mask & 16) != 0;
-                    float health = hasHealth ? Number(r, float.MaxValue) : 0f;
-                    bool hasCircData = (mask & 32) != 0;
-                    byte bleedByte = 0, flowByte = 255, intBleedByte = 0;
-                    if (hasCircData)
-                    {
-                        bleedByte = r.ReadByte();
-                        flowByte = r.ReadByte();
-                        intBleedByte = r.ReadByte();
-                    }
-                    byte physFlags = (mask & 64) != 0 ? r.ReadByte() : (byte)0;
-                    byte limbFlags = (mask & 128) != 0 ? r.ReadByte() : (byte)0;
-                    if (i >= x.bodies.Length)
-                        continue;
-                    var b = x.bodies[i];
-                    var pose = new Vector3(p.x, p.y, angle);
-                    poses[i] = pose;
-                    if (!b)
-                    {
-                        x.repair = true;
-                        continue;
-                    }
-                    if (!IsResizingLocally(b))
-                        b.transform.localScale = new Vector3(sx, sy, b.transform.localScale.z);
-                    if (x.first)
-                    {
-                        b.position = p;
-                        b.rotation = angle;
-                    }
-                    var phys = x.parts[i];
-                    if (phys)
-                    {
-                        if ((physFlags & 2) != 0 && !phys.isDisintegrated)
-                            phys.Disintegrate();
-                        var freeze = phys.GetComponent<FreezeBehaviour>();
-                        if (!freeze && (physFlags & 4) != 0)
-                            phys.gameObject.AddComponent<FreezeBehaviour>();
-                        else if (freeze && (physFlags & 4) == 0)
-                            Destroy(freeze);
-                        phys.IsWeightless = (physFlags & 8) != 0;
-                        if ((physFlags & 16) != 0)
-                        {
-                            if (phys.gameObject.layer != 10)
-                                Utils.SetLayer(phys.gameObject, 10, true);
-                        }
-                        else if (phys.gameObject.layer == 10)
-                        {
-                            Utils.SetLayer(phys.gameObject, 9, true);
-                        }
-                        phys.Charge = charge;
-                        phys.BurnProgress = burn;
-                        phys.Temperature = hasTemp ? temp : PhysicalBehaviour.AmbientTemperature;
-                        if ((physFlags & 1) != 0 && !phys.OnFire)
-                        {
-                            applying = true;
-                            try
-                            {
-                                phys.Ignite(true);
-                            }
-                            finally
-                            {
-                                applying = false;
-                            }
-                        }
-                        if ((physFlags & 1) == 0 && phys.OnFire)
-                            phys.Extinguish();
-                        phys.BurnIntensity = intensity;
-                    }
-                    var limb = x.limbs[i];
-                    if (limb)
-                    {
-                        if (hasHealth)
-                            limb.Health = health;
-                        limb.Broken = (limbFlags & 1) != 0;
-                        bool dismembered = (limbFlags & 2) != 0;
-                        if (dismembered && (!limb.IsDismembered || limb.HasJoint || limb.Joint))
-                            DisconnectGuestLimb(limb);
-                        else if (!dismembered)
-                            limb.IsDismembered = false;
-                        if (limb.CirculationBehaviour)
-                        {
-                            var circ = limb.CirculationBehaviour;
-                            circ.BleedingRate = bleedByte / 25f;
-                            circ.BloodFlow = flowByte / 255f;
-                            circ.InternalBleedingIntensity = intBleedByte / 255f;
-                            circ.IsDisconnected = dismembered || (phys && phys.isDisintegrated);
-                            if (circ.BleedingRate <= 0.01f && circ.BleedingPointCount > 0)
-                                circ.HealBleeding();
+                            var b = x.bodies[i];
+                            if (b)
+                                poses[i] = new Vector3(b.transform.position.x, b.transform.position.y,
+                                                       b.transform.eulerAngles.z);
                         }
                     }
                 }
+                if (itemFull)
+                {
+                    for (int i = 0; i < sentBodies; i++)
+                        ApplyBody(x, poses, i, r);
+                }
+                else
+                {
+                    int changedBodies = r.ReadUInt16();
+                    for (int k = 0; k < changedBodies; k++)
+                    {
+                        int bi = r.ReadUInt16();
+                        ApplyBody(x, poses, bi, r);
+                    }
+                }
+                frame.poses[id] = poses;
+                pendingPoseUpdates.Add(new KeyValuePair<int, Vector3[]>(id, poses));
                 x.first = false;
             }
+            if (!isDelta)
+                lastAppliedPoses.Clear();
+            for (int k = 0; k < pendingPoseUpdates.Count; k++)
+                lastAppliedPoses[pendingPoseUpdates[k].Key] = pendingPoseUpdates[k].Value;
             consecutiveStateErrors = 0;
         }
         void Read(byte[] data)
@@ -1763,7 +2094,33 @@ namespace PlayLink
                     }
                     if (op == State)
                     {
-                        Apply(r);
+                        byte enc = r.ReadByte();
+                        if (enc == 0)
+                        {
+                            Apply(r);
+                        }
+                        else if (enc == 1)
+                        {
+                            stateDecompBuf.SetLength(0);
+                            using (var def = new DeflateStream(r.BaseStream, CompressionMode.Decompress, true))
+                            {
+                                int total = 0, read;
+                                while ((read = def.Read(stateDecompIOBuf, 0, stateDecompIOBuf.Length)) > 0)
+                                {
+                                    total += read;
+                                    if (total > MaxStateDecompressedBytes)
+                                        throw new IOException("State exceeds decompressed limit");
+                                    stateDecompBuf.Write(stateDecompIOBuf, 0, read);
+                                }
+                            }
+                            stateDecompBuf.Position = 0;
+                            using (var dr = new BinaryReader(stateDecompBuf, System.Text.Encoding.UTF8, true))
+                                Apply(dr);
+                        }
+                        else
+                        {
+                            throw new IOException("Bad state encoding");
+                        }
                         return;
                     }
                     if (IsEffectOp(op))
@@ -1795,6 +2152,8 @@ namespace PlayLink
                     if (op == Remove)
                     {
                         skippedItemIds.Remove(id);
+                        lastAppliedPoses.Remove(id);
+                        lastRenderedPoses.Remove(id);
                         if (intent == id)
                             intent = -1;
                         if (!items.TryGetValue(id, out var removed))
@@ -1876,6 +2235,7 @@ namespace PlayLink
                 {
                     if (items.TryGetValue(r.ReadInt32(), out var repaired))
                     {
+                        repaired.hasBaseline = false;
                         Array.Clear(repaired.damage, 0, repaired.damage.Length);
                         foreach (var v in repaired.views)
                             v.ready = false;
@@ -2284,7 +2644,7 @@ namespace PlayLink
                     WatchGuns();
                     SendViews();
                     WatchWounds();
-                    Send(State, Snapshot, true);
+                    Send(State, WriteStatePacket, true);
                 }
                 catch (Exception e)
                 {
