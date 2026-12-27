@@ -880,7 +880,8 @@ namespace PlayLink
         }
 
         static MonoBehaviourPrototype[] ReadComponents(BinaryReader r, ref int totalComponents,
-                                                       ref int wireCount)
+                                                       ref int wireCount, ref int linkCount, ref int pinCount,
+                                                       ref int beltCount)
         {
             int count = r.ReadInt32();
             if (count < 0 || count > MaxBuildComponentsPerNode ||
@@ -895,6 +896,12 @@ namespace PlayLink
                 Type t = ResolveMonoBehaviourType(ReadBuildString(r, MaxBuildNameLength));
                 if (typeof(WireBehaviour).IsAssignableFrom(t))
                     wireCount++;
+                else if (typeof(LinkDeviceBehaviour).IsAssignableFrom(t))
+                    linkCount++;
+                else if (typeof(PinBehaviour).IsAssignableFrom(t))
+                    pinCount++;
+                else if (typeof(SerpentineBeltBehaviour).IsAssignableFrom(t))
+                    beltCount++;
                 bool enabled = r.ReadBoolean();
                 var fields = ReadValueMap(r);
                 var props = ReadValueMap(r);
@@ -984,7 +991,8 @@ namespace PlayLink
         }
 
         static ObjectState[] ReadObjectStates(BinaryReader r, int expectedRoots, out int skippedComponents,
-                                              out int skippedFields, out int wireCount)
+                                              out int skippedFields, out int wireCount, out int linkCount,
+                                              out int pinCount, out int beltCount)
         {
             byte version = r.ReadByte();
             if (version != BuildFormatVersion)
@@ -998,7 +1006,7 @@ namespace PlayLink
                 throw new InvalidDataException("Root count mismatch");
             var states = new ObjectState[roots];
             int totalChildren = 0, totalComponents = 0;
-            wireCount = 0;
+            wireCount = linkCount = pinCount = beltCount = 0;
             for (int i = 0; i < roots; i++)
             {
                 string assetName = ReadBuildString(r, 160);
@@ -1018,7 +1026,8 @@ namespace PlayLink
                         throw new InvalidDataException("Invalid or duplicate child transform key");
                     children.Add(key, ReadTransform(r));
                 }
-                var rootComponents = ReadComponents(r, ref totalComponents, ref wireCount);
+                var rootComponents = ReadComponents(r, ref totalComponents, ref wireCount, ref linkCount,
+                                                    ref pinCount, ref beltCount);
                 int childDataCount = r.ReadInt32();
                 if (childDataCount < 0 || childDataCount > MaxBuildChildrenPerRoot)
                     throw new InvalidDataException("Child component entry count out of bounds");
@@ -1028,7 +1037,8 @@ namespace PlayLink
                     string key = ReadBuildString(r, MaxBuildNameLength);
                     if (key.Length == 0 || childData.ContainsKey(key))
                         throw new InvalidDataException("Invalid or duplicate child component key");
-                    childData.Add(key, ReadComponents(r, ref totalComponents, ref wireCount));
+                    childData.Add(key, ReadComponents(r, ref totalComponents, ref wireCount, ref linkCount,
+                                                      ref pinCount, ref beltCount));
                 }
                 states[i] = new ObjectState(assetName, rootPose, children) { RootComponentData =
                                                                                  rootComponents,
@@ -1143,22 +1153,25 @@ namespace PlayLink
                     local.ObjectStates.All(o => o != null && Lookup(o.SpawnableAssetName)))
                 {
                     Remember(ObjectStateConverter.Convert(local.ObjectStates, origin, flip));
+                    refresh = 0;
                     Tell("Placed matching local build");
                     return;
                 }
                 byte[] raw = DecompressBuild(compressed);
                 ObjectState[] states;
-                int skippedComponents, skippedFields, wireCount;
+                int skippedComponents, skippedFields, wireCount, linkCount, pinCount, beltCount;
                 using (var ms = new MemoryStream(raw, false)) using (var br = new BinaryReader(ms))
                 {
                     states = ReadObjectStates(br, roots, out skippedComponents, out skippedFields,
-                                              out wireCount);
+                                              out wireCount, out linkCount, out pinCount, out beltCount);
                     if (ms.Position != ms.Length)
                         throw new InvalidDataException("Trailing data in build payload");
                 }
                 refresh = 0;
                 CollectWires();
-                if (wireCount > 512 || wireCount + wires.Count > 512)
+                if (wireCount > 512 || wireCount + wires.Count > 512 || linkCount > 256 ||
+                    linkCount + deviceLinks.Count > 256 || pinCount > 256 || pinCount + pins.Count > 256 ||
+                    beltCount > 128 || beltCount + belts.Count > 128)
                 {
                     Tell("Build exceeds world limits");
                     return;
@@ -1172,6 +1185,7 @@ namespace PlayLink
                     }
                 }
                 Remember(ObjectStateConverter.Convert(states, origin, flip));
+                refresh = 0;
                 Tell("Placed " + roots + " parts" +
                      (skippedComponents > 0 ? " (skipped " + skippedComponents + " unsupported components)"
                                             : ""));

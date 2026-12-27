@@ -6,13 +6,14 @@ namespace PlayLink
 {
     public sealed partial class Session
     {
-        const byte Down = 1, Right = 2, Using = 4, Away = 8, LockAngle = 16;
+        const byte Down = 1, Right = 2, Using = 4, Away = 8, LockAngle = 16, SnapAngle = 32;
         static readonly Color Mint = new Color(.2f, 1f, .77f), Amber = new Color(1f, .67f, .23f);
         Texture2D arrow, ring;
         GUIStyle caption;
         bool hasRemote;
         uint outgoing, incoming;
-        int intent = -1, intentPart, remoteTool = -1, previousIntent = -1, previousTool = -1;
+        int intent = -1, intentPart, remoteTool = -1, previousIntent = -1, previousIntentPart,
+            previousTool = -1;
         byte buttons, previousButtons;
         float pointerDue, lastSeen, clickAt = -1, nameDue;
         Vector2 shownCursor, grabOffset;
@@ -35,6 +36,7 @@ namespace PlayLink
             pointerDue = next = nameDue = 0;
             grabOffset = Vector2.zero;
             intent = previousIntent = held = remoteTool = previousTool = -1;
+            intentPart = previousIntentPart = 0;
             clickAt = -1;
             buttons = previousButtons = 0;
             remoteName = null;
@@ -58,7 +60,8 @@ namespace PlayLink
                 }
             }
             byte bits = 0;
-            if (!Application.isFocused || blocked || Global.main.GetPausedMenu() || Global.ActiveUiBlock)
+            if (!Application.isFocused || blocked || Global.main.GetPausedMenu() || Global.ActiveUiBlock ||
+                DialogBox.IsAnyDialogboxOpen)
                 bits = Away;
             else
             {
@@ -93,6 +96,8 @@ namespace PlayLink
                 turnDir = (sbyte)(dir * (fast ? 2 : 1));
                 if (controlRot)
                     bits |= LockAngle;
+                if (InputSystem.Held("snap"))
+                    bits |= SnapAngle;
             }
             else
             {
@@ -100,7 +105,8 @@ namespace PlayLink
                 controlRot = false;
                 turn = 0;
             }
-            bool edge = bits != previousButtons || previousIntent != intent || previousTool != mode ||
+            bool edge = bits != previousButtons || previousIntent != intent ||
+                        previousIntentPart != intentPart || previousTool != mode ||
                         turnDir != previousTurnDir;
             if (!edge && Time.unscaledTime < pointerDue)
                 return;
@@ -110,6 +116,7 @@ namespace PlayLink
                 pointerDue = Time.unscaledTime + period;
             previousButtons = bits;
             previousIntent = intent;
+            previousIntentPart = intentPart;
             previousTool = mode;
             previousTurnDir = turnDir;
             Vector2 target = Global.main.MousePosition;

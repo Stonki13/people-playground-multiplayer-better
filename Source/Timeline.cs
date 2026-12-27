@@ -11,7 +11,7 @@ namespace PlayLink
     internal sealed class Playback
     {
         const int Window = 60;
-        const float Least = .012f, Most = .10f;
+        const float Least = .018f, Most = .12f;
         readonly float[] late = new float[Window], sorted = new float[Window];
         int count, slot;
         float offset, delay = Least, averageFrame = 1f / 60;
@@ -36,7 +36,7 @@ namespace PlayLink
             // The quickest recent packet sets the clock. Older samples expire, which covers drift and new
             // routes.
             offset = sorted[0];
-            float usual = sorted[(count - 1) * 75 / 100] - offset;
+            float usual = sorted[(count - 1) * 80 / 100] - offset;
             delay = Mathf.Clamp(usual + Least, Least, Most);
             if (Started)
                 return;
@@ -70,7 +70,6 @@ namespace PlayLink
         }
         readonly List<Frame> timeline = new List<Frame>();
         readonly Playback playback = new Playback();
-        Vector2 dragLead;
         internal float PlaybackDelay => playback.Delay;
 
         Frame BeginFrame(BinaryReader r)
@@ -88,7 +87,6 @@ namespace PlayLink
         {
             timeline.Clear();
             playback.Reset();
-            dragLead = Vector2.zero;
         }
         // Moves further than this between two snapshots are teleports and must not be drawn as a slide.
         static Vector3 Blend(Vector3 a, Vector3 b, float t)
@@ -110,44 +108,16 @@ namespace PlayLink
             Frame a = timeline[0], b = timeline[Math.Min(1, timeline.Count - 1)];
             Frame latest = timeline[timeline.Count - 1];
             float t = b.time > a.time ? Mathf.Clamp01((playback.Head - a.time) / (b.time - a.time)) : 1;
-            bool liveDragging = intent >= 0 && Global.main && !Global.main.Paused && Application.isFocused &&
-                                InputSystem.Held("drag") && Body(intent, intentPart, out _);
-            if (liveDragging && latest.poses.TryGetValue(intent, out var dragPoses) &&
-                intentPart >= 0 && intentPart < dragPoses.Length)
-            {
-                var hp = dragPoses[intentPart];
-                Vector2 anchorWorld = new Vector2(hp.x, hp.y) +
-                                      (Vector2)(Quaternion.Euler(0, 0, hp.z) * grabOffset);
-                Vector2 rawLead = Vector2.ClampMagnitude((Vector2)Global.main.MousePosition - anchorWorld, 3.5f);
-                dragLead = Vector2.Lerp(dragLead, rawLead, 1f - Mathf.Exp(-35f * Time.unscaledDeltaTime));
-            }
-            else
-            {
-                dragLead = Vector2.Lerp(dragLead, Vector2.zero, 1f - Mathf.Exp(-25f * Time.unscaledDeltaTime));
-                if (dragLead.sqrMagnitude < 0.0001f)
-                    dragLead = Vector2.zero;
-            }
-            // Interpolate absolute world poses. Reading a child's current transform after moving its parent
-            // adds drift.
+            // Interpolate absolute world poses across the full world so dragged items, dismembered
+            // limbs, attached wires, frozen anchors and multi-selected groups stay strictly aligned
+            // with host physics (no fake translation lead that shifts detached sibling bodies).
             foreach (var pair in items)
             {
-                bool isDragged = pair.Key == intent && liveDragging;
-                Vector3[] from, to;
-                float blendT;
-                if (isDragged && latest.poses.TryGetValue(pair.Key, out var livePose))
-                {
-                    from = to = livePose;
-                    blendT = 1f;
-                }
-                else
-                {
-                    if (!b.poses.TryGetValue(pair.Key, out to) && !latest.poses.TryGetValue(pair.Key, out to))
-                        continue;
-                    if (!a.poses.TryGetValue(pair.Key, out from))
-                        from = to;
-                    blendT = t;
-                }
-                Vector2 lead = isDragged ? dragLead : Vector2.zero;
+                if (!b.poses.TryGetValue(pair.Key, out var to) &&
+                    !latest.poses.TryGetValue(pair.Key, out to))
+                    continue;
+                if (!a.poses.TryGetValue(pair.Key, out var from))
+                    from = to;
                 var bodies = pair.Value.bodies;
                 for (int i = 0; i < bodies.Length && i < from.Length && i < to.Length; i++)
                 {
@@ -158,9 +128,9 @@ namespace PlayLink
                         body.simulated = false;
                     if (IsResizingLocally(body))
                         continue;
-                    var pose = Blend(from[i], to[i], blendT);
+                    var pose = Blend(from[i], to[i], t);
                     var tr = body.transform;
-                    tr.SetPositionAndRotation(new Vector3(pose.x + lead.x, pose.y + lead.y, tr.position.z),
+                    tr.SetPositionAndRotation(new Vector3(pose.x, pose.y, tr.position.z),
                                               Quaternion.Euler(0, 0, pose.z));
                 }
             }

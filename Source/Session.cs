@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("2.8.0.0")]
+[assembly:System.Reflection.AssemblyVersion("2.9.0.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "2.8.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "2.9.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -22,6 +22,7 @@ namespace PlayLink
             public Rigidbody2D[] bodies;
             public PhysicalBehaviour[] parts;
             public LimbBehaviour[] limbs;
+            public PersonBehaviour person;
             public SpawnableAsset asset;
             public bool[] removed;
             public bool repair;
@@ -37,6 +38,8 @@ namespace PlayLink
         Vector2 cursor, offset;
         float next, lastDrag;
         readonly Queue<byte[]> commands = new Queue<byte[]>();
+        readonly Dictionary<PhysicalBehaviour, float> continuousTargets =
+            new Dictionary<PhysicalBehaviour, float>();
         bool warnedBusy;
         // Preserve guest command ordering while draining immediately without artificial throttling.
         void Incoming(byte[] frame)
@@ -156,6 +159,8 @@ namespace PlayLink
                 patch.Patch(shootContinuous, prefix: passive);
             patch.Patch(AccessTools.Method(typeof(ProjectileLauncherBehaviour), "Launch"), prefix: passive);
             patch.Patch(AccessTools.Method(typeof(LimbBehaviour), "BreakBone"), prefix: passive);
+            patch.Patch(AccessTools.Method(typeof(LimbBehaviour), "Slice"), prefix: passive);
+            patch.Patch(AccessTools.Method(typeof(LimbBehaviour), "HealBone"), prefix: passive);
             patch.Patch(AccessTools.Method(typeof(SkinMaterialHandler), "InternalAddDamagePoint"),
                         prefix: passive);
             patch.Patch(AccessTools.Method(typeof(SkinMaterialHandler), "RegenerateWounds"), prefix: passive);
@@ -458,6 +463,7 @@ namespace PlayLink
             items.Clear();
             ids.Clear();
             commands.Clear();
+            continuousTargets.Clear();
             ClearTimeline();
             started = false;
             peerMapReady = false;
@@ -598,6 +604,7 @@ namespace PlayLink
             var x = new Item { root = root, bodies = bodies,
                                parts = bodies.Select(b => b.GetComponent<PhysicalBehaviour>()).ToArray() };
             x.limbs = bodies.Select(b => b.GetComponent<LimbBehaviour>()).ToArray();
+            x.person = root.GetComponent<PersonBehaviour>();
             x.removed = new bool[bodies.Length];
             x.asset = root.GetComponent<SerialiseInstructions>().OriginalSpawnableAsset;
             Arm(x);
@@ -612,15 +619,21 @@ namespace PlayLink
         }
         void Scan()
         {
-            foreach (var pair in items.ToArray())
+            List<int> dead = null;
+            foreach (var pair in items)
+                if (!pair.Value.root)
+                    (dead ?? (dead = new List<int>())).Add(pair.Key);
+            if (dead != null)
             {
-                if (pair.Value.root)
-                    continue;
-                int id = pair.Key;
-                Send(Remove, w => w.Write(id));
-                Disarm(pair.Value);
-                ids.Remove(pair.Value.root);
-                items.Remove(id);
+                for (int i = 0; i < dead.Count; i++)
+                {
+                    int id = dead[i];
+                    var gone = items[id];
+                    Send(Remove, w => w.Write(id));
+                    Disarm(gone);
+                    ids.Remove(gone.root);
+                    items.Remove(id);
+                }
             }
             foreach (var root in CatalogBehaviour.SpawnedGameObjects)
             {
@@ -664,6 +677,51 @@ namespace PlayLink
             Send(Repair, w => w.Write(id));
             return x;
         }
+        static readonly System.Reflection.MethodInfo syncDismemberMethod =
+            AccessTools.Method(typeof(LimbBehaviour), "SynchroniseDismemberment",
+                               new[] { typeof(LimbBehaviour) });
+        static readonly System.Reflection.FieldInfo personDeadField =
+            AccessTools.Field(typeof(PersonBehaviour), "dead");
+        static void DisconnectGuestLimb(LimbBehaviour limb)
+        {
+            if (!limb)
+                return;
+            LimbBehaviour parent = null;
+            if (limb.Joint && limb.Joint.connectedBody)
+                parent = limb.Joint.connectedBody.GetComponent<LimbBehaviour>();
+            var node = limb.NodeBehaviour;
+            if (node)
+            {
+                if (parent && parent.NodeBehaviour)
+                    node.DisconnectFrom(parent.NodeBehaviour);
+                if (limb.ConnectedLimbs != null)
+                    for (int i = 0; i < limb.ConnectedLimbs.Count; i++)
+                    {
+                        var other = limb.ConnectedLimbs[i];
+                        if (other && other.NodeBehaviour &&
+                            (!other.HasJoint || !other.Joint ||
+                             other.Joint.connectedBody != limb.PhysicalBehaviour.rigidbody))
+                            node.DisconnectFrom(other.NodeBehaviour);
+                    }
+            }
+            var circ = limb.CirculationBehaviour;
+            if (circ && limb.ConnectedLimbs != null)
+            {
+                for (int i = 0; i < limb.ConnectedLimbs.Count; i++)
+                {
+                    var other = limb.ConnectedLimbs[i];
+                    if (other && other.CirculationBehaviour &&
+                        other.CirculationBehaviour.Source == circ &&
+                        (!other.HasJoint || !other.Joint ||
+                         other.Joint.connectedBody != limb.PhysicalBehaviour.rigidbody))
+                        other.CirculationBehaviour.Source = null;
+                }
+            }
+            limb.IsDismembered = true;
+            syncDismemberMethod?.Invoke(limb, new object[] { parent });
+            if (circ)
+                circ.IsDisconnected = true;
+        }
         static byte Quantize(float value, float scale)
         {
             if (float.IsNaN(value) || value <= 0f)
@@ -694,6 +752,22 @@ namespace PlayLink
                 w.Write(Finite(root.eulerAngles.z, 360f));
                 int bodyCount = Math.Min(x.bodies.Length, ushort.MaxValue);
                 w.Write((ushort)bodyCount);
+                var person = x.person;
+                w.Write((bool)person);
+                if (person)
+                {
+                    bool isDead = personDeadField != null && (bool)personDeadField.GetValue(person);
+                    bool hasPose = person.OverridePoseIndex != -1;
+                    bool hasWalk = Mathf.Abs(person.DesiredWalkingDirection) > 0.01f;
+                    byte pFlags = (byte)((isDead ? 1 : 0) | (person.Braindead ? 2 : 0) |
+                                         (hasPose ? 4 : 0) | (hasWalk ? 8 : 0));
+                    w.Write(pFlags);
+                    w.Write(Quantize(person.Consciousness, 255f));
+                    if (hasPose)
+                        w.Write((sbyte)Mathf.Clamp(person.OverridePoseIndex, -1, 127));
+                    if (hasWalk)
+                        w.Write(Finite(person.DesiredWalkingDirection, 100f));
+                }
                 for (int i = 0; i < bodyCount; i++)
                 {
                     var b = x.bodies[i];
@@ -703,30 +777,98 @@ namespace PlayLink
                     Point(w, b.position);
                     w.Write(Finite(Mathf.Repeat(b.rotation, 360f), 360f));
                     var p = x.parts[i];
-                    w.Write(Finite(b.transform.localScale.x));
-                    w.Write(Finite(b.transform.localScale.y));
-                    w.Write(Finite(p ? p.Charge : 0f, 1e15f));
-                    w.Write(Finite(p ? p.BurnProgress : 0f));
-                    w.Write(Finite(p ? p.BurnIntensity : 0f));
-                    w.Write(Finite(p ? p.Temperature : 0f, 1e12f));
                     var limb = x.limbs[i];
                     var circ = limb ? limb.CirculationBehaviour : null;
-                    w.Write(Finite(limb ? limb.Health : 0f, 1e12f));
-                    w.Write((byte)((p && p.OnFire ? 1 : 0) | (limb && limb.Broken ? 2 : 0) |
-                                   (limb && limb.IsDismembered ? 4 : 0) | (p && p.isDisintegrated ? 8 : 0) |
-                                   (p && p.GetComponent<FreezeBehaviour>() ? 16 : 0) |
-                                   (p && p.IsWeightless ? 32 : 0) |
-                                   (p && p.gameObject.layer == 10 ? 64 : 0) |
-                                   (circ ? 128 : 0)));
+                    float sx = Finite(b.transform.localScale.x);
+                    float sy = Finite(b.transform.localScale.y);
+                    float charge = p ? Finite(p.Charge, 1e15f) : 0f;
+                    float burn = p ? Finite(p.BurnProgress) : 0f;
+                    float intensity = p ? Finite(p.BurnIntensity) : 0f;
+                    float temp = p ? Finite(p.Temperature, 1e12f) : 0f;
+                    byte physFlags = (byte)(p ? ((p.OnFire ? 1 : 0) | (p.isDisintegrated ? 2 : 0) |
+                                                 (p.GetComponent<FreezeBehaviour>() ? 4 : 0) |
+                                                 (p.IsWeightless ? 8 : 0) |
+                                                 (p.gameObject.layer == 10 ? 16 : 0))
+                                              : 0);
+                    byte limbFlags = (byte)(limb ? ((limb.Broken ? 1 : 0) | (limb.IsDismembered ? 2 : 0))
+                                                 : 0);
+                    byte bleedByte = 0, flowByte = 255, intBleedByte = 0;
                     if (circ)
                     {
-                        byte bleedByte = circ.ScaledLiquidAmount <= 0.05f ? (byte)0
-                                                                          : Quantize(circ.BleedingRate, 25f);
-                        w.Write(bleedByte);
-                        w.Write(Quantize(circ.BloodFlow, 100f));
+                        bleedByte = circ.ScaledLiquidAmount <= 0.05f ? (byte)0
+                                                                     : Quantize(circ.BleedingRate, 25f);
+                        flowByte = Quantize(circ.BloodFlow, 255f);
+                        intBleedByte = Quantize(circ.InternalBleedingIntensity, 255f);
                     }
+                    bool hasScale = Mathf.Abs(sx - 1f) > 0.0005f || Mathf.Abs(sy - 1f) > 0.0005f;
+                    bool hasCharge = Mathf.Abs(charge) > 0.0005f;
+                    bool hasBurn = burn > 0.0005f || intensity > 0.0005f;
+                    bool hasTemp = p && Mathf.Abs(temp - PhysicalBehaviour.AmbientTemperature) > 0.25f;
+                    bool hasCircData = circ && (bleedByte != 0 || flowByte != 255 || intBleedByte != 0);
+                    byte mask = (byte)((hasScale ? 1 : 0) | (hasCharge ? 2 : 0) | (hasBurn ? 4 : 0) |
+                                       (hasTemp ? 8 : 0) | (limb ? 16 : 0) | (hasCircData ? 32 : 0) |
+                                       (physFlags != 0 ? 64 : 0) | (limbFlags != 0 ? 128 : 0));
+                    w.Write(mask);
+                    if (hasScale)
+                    {
+                        w.Write(sx);
+                        w.Write(sy);
+                    }
+                    if (hasCharge)
+                        w.Write(charge);
+                    if (hasBurn)
+                    {
+                        w.Write(burn);
+                        w.Write(intensity);
+                    }
+                    if (hasTemp)
+                        w.Write(temp);
+                    if (limb)
+                        w.Write(Finite(limb.Health, 1e12f));
+                    if (hasCircData)
+                    {
+                        w.Write(bleedByte);
+                        w.Write(flowByte);
+                        w.Write(intBleedByte);
+                    }
+                    if (physFlags != 0)
+                        w.Write(physFlags);
+                    if (limbFlags != 0)
+                        w.Write(limbFlags);
                 }
             }
+        }
+        static void SkipBody(BinaryReader r)
+        {
+            Point(r);
+            Number(r);
+            byte mask = r.ReadByte();
+            if ((mask & 1) != 0)
+            {
+                Number(r);
+                Number(r);
+            }
+            if ((mask & 2) != 0)
+                Number(r, 1e15f);
+            if ((mask & 4) != 0)
+            {
+                Number(r);
+                Number(r);
+            }
+            if ((mask & 8) != 0)
+                Number(r, 1e12f);
+            if ((mask & 16) != 0)
+                Number(r, float.MaxValue);
+            if ((mask & 32) != 0)
+            {
+                r.ReadByte();
+                r.ReadByte();
+                r.ReadByte();
+            }
+            if ((mask & 64) != 0)
+                r.ReadByte();
+            if ((mask & 128) != 0)
+                r.ReadByte();
         }
         void Apply(BinaryReader r)
         {
@@ -754,6 +896,19 @@ namespace PlayLink
                 Vector2 pos = Point(r), scale = Point(r);
                 float facing = Number(r);
                 int sentBodies = r.ReadUInt16();
+                bool hasPerson = r.ReadBoolean();
+                byte pFlags = 0, consciousByte = 255;
+                int overridePose = -1;
+                float walkDir = 0f;
+                if (hasPerson)
+                {
+                    pFlags = r.ReadByte();
+                    consciousByte = r.ReadByte();
+                    if ((pFlags & 4) != 0)
+                        overridePose = r.ReadSByte();
+                    if ((pFlags & 8) != 0)
+                        walkDir = Number(r, 100f);
+                }
                 if (!items.TryGetValue(id, out var x))
                 {
                     timeline.Remove(frame);
@@ -766,25 +921,8 @@ namespace PlayLink
                 if (clearingAll && !x.root)
                 {
                     for (int i = 0; i < sentBodies; i++)
-                    {
-                        if (!r.ReadBoolean())
-                            continue;
-                        Point(r);
-                        Number(r);
-                        Number(r);
-                        Number(r);
-                        Number(r, 1e15f);
-                        Number(r);
-                        Number(r);
-                        Number(r, 1e12f);
-                        Number(r, float.MaxValue);
-                        byte skipFlags = r.ReadByte();
-                        if ((skipFlags & 128) != 0)
-                        {
-                            r.ReadByte();
-                            r.ReadByte();
-                        }
-                    }
+                        if (r.ReadBoolean())
+                            SkipBody(r);
                     continue;
                 }
                 if (!x.root || x.repair)
@@ -795,6 +933,14 @@ namespace PlayLink
                     root.localScale = new Vector3(scale.x, scale.y, root.localScale.z);
                     root.SetPositionAndRotation(new Vector3(pos.x, pos.y, root.position.z),
                                                 Quaternion.Euler(0, 0, facing));
+                }
+                if (hasPerson && x.person)
+                {
+                    personDeadField?.SetValue(x.person, (pFlags & 1) != 0);
+                    x.person.Braindead = (pFlags & 2) != 0;
+                    x.person.Consciousness = consciousByte / 255f;
+                    x.person.OverridePoseIndex = overridePose;
+                    x.person.DesiredWalkingDirection = walkDir;
                 }
                 var poses = frame.poses[id] = new Vector3[x.bodies.Length];
                 for (int i = 0; i < sentBodies; i++)
@@ -811,17 +957,34 @@ namespace PlayLink
                     }
                     var p = Point(r);
                     float angle = Number(r);
-                    float sx = Number(r), sy = Number(r), charge = Number(r, 1e15f);
-                    float burn = Number(r), intensity = Number(r), temp = Number(r, 1e12f);
-                    float health = Number(r, float.MaxValue);
-                    byte flags = r.ReadByte();
-                    bool hasCirc = (flags & 128) != 0;
-                    byte bleedByte = 0, flowByte = 0;
-                    if (hasCirc)
+                    byte mask = r.ReadByte();
+                    float sx = 1f, sy = 1f;
+                    if ((mask & 1) != 0)
+                    {
+                        sx = Number(r);
+                        sy = Number(r);
+                    }
+                    float charge = (mask & 2) != 0 ? Number(r, 1e15f) : 0f;
+                    float burn = 0f, intensity = 0f;
+                    if ((mask & 4) != 0)
+                    {
+                        burn = Number(r);
+                        intensity = Number(r);
+                    }
+                    bool hasTemp = (mask & 8) != 0;
+                    float temp = hasTemp ? Number(r, 1e12f) : 0f;
+                    bool hasHealth = (mask & 16) != 0;
+                    float health = hasHealth ? Number(r, float.MaxValue) : 0f;
+                    bool hasCircData = (mask & 32) != 0;
+                    byte bleedByte = 0, flowByte = 255, intBleedByte = 0;
+                    if (hasCircData)
                     {
                         bleedByte = r.ReadByte();
                         flowByte = r.ReadByte();
+                        intBleedByte = r.ReadByte();
                     }
+                    byte physFlags = (mask & 64) != 0 ? r.ReadByte() : (byte)0;
+                    byte limbFlags = (mask & 128) != 0 ? r.ReadByte() : (byte)0;
                     if (i >= x.bodies.Length)
                         continue;
                     var b = x.bodies[i];
@@ -842,22 +1005,27 @@ namespace PlayLink
                     var phys = x.parts[i];
                     if (phys)
                     {
-                        if ((flags & 8) != 0 && !phys.isDisintegrated)
+                        if ((physFlags & 2) != 0 && !phys.isDisintegrated)
                             phys.Disintegrate();
                         var freeze = phys.GetComponent<FreezeBehaviour>();
-                        if (!freeze && (flags & 16) != 0)
+                        if (!freeze && (physFlags & 4) != 0)
                             phys.gameObject.AddComponent<FreezeBehaviour>();
-                        else if (freeze && (flags & 16) == 0)
+                        else if (freeze && (physFlags & 4) == 0)
                             Destroy(freeze);
-                        phys.IsWeightless = (flags & 32) != 0;
-                        int wantLayer = (flags & 64) != 0 ? 10 : 9;
-                        if ((phys.gameObject.layer == 9 || phys.gameObject.layer == 10) &&
-                            phys.gameObject.layer != wantLayer)
-                            Utils.SetLayer(phys.gameObject, wantLayer, true);
+                        phys.IsWeightless = (physFlags & 8) != 0;
+                        if ((physFlags & 16) != 0)
+                        {
+                            if (phys.gameObject.layer != 10)
+                                Utils.SetLayer(phys.gameObject, 10, true);
+                        }
+                        else if (phys.gameObject.layer == 10)
+                        {
+                            Utils.SetLayer(phys.gameObject, 9, true);
+                        }
                         phys.Charge = charge;
                         phys.BurnProgress = burn;
-                        phys.Temperature = temp;
-                        if ((flags & 1) != 0 && !phys.OnFire)
+                        phys.Temperature = hasTemp ? temp : PhysicalBehaviour.AmbientTemperature;
+                        if ((physFlags & 1) != 0 && !phys.OnFire)
                         {
                             applying = true;
                             try
@@ -869,22 +1037,28 @@ namespace PlayLink
                                 applying = false;
                             }
                         }
-                        if ((flags & 1) == 0 && phys.OnFire)
+                        if ((physFlags & 1) == 0 && phys.OnFire)
                             phys.Extinguish();
                         phys.BurnIntensity = intensity;
                     }
                     var limb = x.limbs[i];
                     if (limb)
                     {
-                        limb.Health = health;
-                        limb.Broken = (flags & 2) != 0;
-                        limb.IsDismembered = (flags & 4) != 0;
-                        if (hasCirc && limb.CirculationBehaviour)
+                        if (hasHealth)
+                            limb.Health = health;
+                        limb.Broken = (limbFlags & 1) != 0;
+                        bool dismembered = (limbFlags & 2) != 0;
+                        if (dismembered && (!limb.IsDismembered || limb.HasJoint || limb.Joint))
+                            DisconnectGuestLimb(limb);
+                        else if (!dismembered)
+                            limb.IsDismembered = false;
+                        if (limb.CirculationBehaviour)
                         {
                             var circ = limb.CirculationBehaviour;
                             circ.BleedingRate = bleedByte / 25f;
-                            circ.BloodFlow = flowByte / 100f;
-                            circ.IsDisconnected = limb.IsDismembered || (phys && phys.isDisintegrated);
+                            circ.BloodFlow = flowByte / 255f;
+                            circ.InternalBleedingIntensity = intBleedByte / 255f;
+                            circ.IsDisconnected = dismembered || (phys && phys.isDisintegrated);
                             if (circ.BleedingRate <= 0.01f && circ.BleedingPointCount > 0)
                                 circ.HealBleeding();
                         }
@@ -1054,6 +1228,13 @@ namespace PlayLink
                 if (op == Repeat)
                 {
                     AutoFire(target, body);
+                    var partPhys = target.parts[index];
+                    if (partPhys && !body.GetComponent<FirearmBehaviour>() &&
+                        !body.GetComponent<ProjectileLauncherBehaviour>())
+                    {
+                        continuousTargets[partPhys] = Time.unscaledTime + .14f;
+                        SendContinuousPulse(partPhys);
+                    }
                     return;
                 }
                 if (op == Activate)
@@ -1112,6 +1293,31 @@ namespace PlayLink
                 if (started && Global.main)
                     SendPointer(Global.main.MousePosition, Away, -1, 0, true);
             }
+        }
+        static void SendContinuousPulse(PhysicalBehaviour p)
+        {
+            if (!p || p.isDisintegrated)
+                return;
+            var prop = new ActivationPropagation(true, 0, p.gameObject) { Target = p.gameObject };
+            Utils.Activations.SendContinuous(prop, p);
+            p.gameObject.BroadcastMessage("UseContinuous", prop, SendMessageOptions.DontRequireReceiver);
+        }
+        void TickContinuousTargets()
+        {
+            if (continuousTargets.Count == 0)
+                return;
+            float now = Time.unscaledTime;
+            List<PhysicalBehaviour> expired = null;
+            foreach (var pair in continuousTargets)
+            {
+                if (!pair.Key || pair.Key.isDisintegrated || now > pair.Value)
+                    (expired ?? (expired = new List<PhysicalBehaviour>())).Add(pair.Key);
+                else
+                    SendContinuousPulse(pair.Key);
+            }
+            if (expired != null)
+                for (int i = 0; i < expired.Count; i++)
+                    continuousTargets.Remove(expired[i]);
         }
         void FixedUpdate()
         {
@@ -1286,7 +1492,10 @@ namespace PlayLink
                     if (Global.main.Paused)
                         MoveHeld(true);
                     else
+                    {
                         UpdateDragger();
+                        TickContinuousTargets();
+                    }
                 }
                 if (Guest)
                     Controls();

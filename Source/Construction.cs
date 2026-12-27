@@ -37,7 +37,8 @@ namespace PlayLink
             typeof(PhaseLinkTool),              // 22
             typeof(ActivationLinkTool),         // 23
             typeof(PinTool),                    // 24
-            typeof(WoodPinTool)                 // 25
+            typeof(WoodPinTool),                // 25
+            typeof(SerpentineBeltTool)          // 26
         };
         static readonly string[] Names = {
             "Cable",        "Rigid",          "Fixed",       "Activation",     "Power",
@@ -45,14 +46,22 @@ namespace PlayLink
             "Steel Binding","Wood Binding",   "Chain",       "Rope",           "Wood Strut",
             "Heat Pipe",    "Bandage",        "Strong Spring","Destr. Spring", "Destr. Activation",
             "Destr. Blue",  "Destr. Red",     "Phase Link",  "Activation Link","Pin",
-            "Wood Pin"
+            "Wood Pin",     "Belt"
         };
 
         readonly Dictionary<int, LineRenderer> lines = new Dictionary<int, LineRenderer>();
         readonly Dictionary<int, WireBehaviour> wires = new Dictionary<int, WireBehaviour>();
         readonly List<WireBehaviour> found = new List<WireBehaviour>();
 
+        sealed class LinkVisual
+        {
+            public LineRenderer line;
+            public GameObject fromGo, toGo;
+            public SpriteRenderer fromSr, toSr;
+            public string spritePath;
+        }
         readonly Dictionary<int, LineRenderer> deviceLines = new Dictionary<int, LineRenderer>();
+        readonly Dictionary<int, LinkVisual> deviceVisuals = new Dictionary<int, LinkVisual>();
         readonly Dictionary<int, LinkDeviceBehaviour> deviceLinks = new Dictionary<int, LinkDeviceBehaviour>();
         readonly Dictionary<int, PathSample> devicePaths = new Dictionary<int, PathSample>();
         readonly List<LinkDeviceBehaviour> foundDevices = new List<LinkDeviceBehaviour>();
@@ -63,16 +72,37 @@ namespace PlayLink
             public SpriteRenderer sr;
             public Attachment attach;
             public string spritePath;
+            public float rotZ;
+            public bool invisible;
         }
         readonly Dictionary<int, PinVisual> pinVisuals = new Dictionary<int, PinVisual>();
         readonly Dictionary<int, PinBehaviour> pins = new Dictionary<int, PinBehaviour>();
         readonly List<PinBehaviour> foundPins = new List<PinBehaviour>();
         readonly Dictionary<string, Sprite> pinSprites = new Dictionary<string, Sprite>(StringComparer.Ordinal);
 
+        sealed class BeltSample
+        {
+            public readonly Vector2[] vertices = new Vector2[64];
+            public int samples;
+            public bool invisible;
+        }
+        readonly Dictionary<int, LineRenderer> beltLines = new Dictionary<int, LineRenderer>();
+        readonly Dictionary<int, BeltSample> beltPaths = new Dictionary<int, BeltSample>();
+        readonly Dictionary<int, SerpentineBeltBehaviour> belts =
+            new Dictionary<int, SerpentineBeltBehaviour>();
+        readonly List<SerpentineBeltBehaviour> foundBelts = new List<SerpentineBeltBehaviour>();
+
         static readonly System.Reflection.FieldInfo
-            linkLineField = AccessTools.Field(typeof(LinkDeviceBehaviour), "lineRenderer");
-        Material lineMaterial;
+            linkLineField = AccessTools.Field(typeof(LinkDeviceBehaviour), "lineRenderer"),
+            linkInitialMatField = AccessTools.Field(typeof(LinkDeviceBehaviour), "initialMaterial"),
+            linkFromSrField = AccessTools.Field(typeof(LinkDeviceBehaviour), "fromSpriteRenderer"),
+            linkToSrField = AccessTools.Field(typeof(LinkDeviceBehaviour), "toSpriteRenderer"),
+            beltPositionsField = AccessTools.Field(typeof(SerpentineBeltBehaviour), "linePositionBuffer");
+        static readonly int screenUiLayer = LayerMask.NameToLayer("ScreenUI");
+        Material lineMaterial, deleteWireMat;
         LineRenderer preview;
+        MaterialPropertyBlock previewProps;
+        int previewMode = -2, hoveredWire;
         int mode = -1, startId = -1, startPart;
         Vector2 startAnchor;
         float refresh;
@@ -82,10 +112,26 @@ namespace PlayLink
         static bool IsSpringTool(Type t) => typeof(SpringJointWireTool).IsAssignableFrom(t);
         static bool IsLinkDeviceTool(Type t) => typeof(LinkDeviceTool).IsAssignableFrom(t);
         static bool IsPinTool(Type t) => typeof(PinTool).IsAssignableFrom(t);
+        static bool IsBeltTool(Type t) => typeof(SerpentineBeltTool).IsAssignableFrom(t);
+        static bool IsBandageTool(Type t) => typeof(BandageWireTool).IsAssignableFrom(t);
         static bool RequiresSecondBody(Type t) =>
-            IsLinkDeviceTool(t) || typeof(UseWireTool).IsAssignableFrom(t) ||
-            typeof(EnergyWireTool).IsAssignableFrom(t) || typeof(BloodWireTool).IsAssignableFrom(t) ||
-            typeof(CopperWireTool).IsAssignableFrom(t) || typeof(HeatPipeTool).IsAssignableFrom(t);
+            IsLinkDeviceTool(t) || IsBeltTool(t) || typeof(UseWireTool).IsAssignableFrom(t) ||
+            typeof(BloodWireTool).IsAssignableFrom(t);
+
+        static string CleanMaterialName(Material m) => m ? m.name.Replace(" (Instance)", "") : "";
+        static bool IsInvisibleToolViewOn() =>
+            ToolWheelBehaviour.Instance && ToolWheelBehaviour.Instance.ToolVisibility == Visibility.Invisible;
+        bool IsDetailLinkViewOn() =>
+            (Global.main && Global.main.ShowLimbStatus) ||
+            (mode >= 0 && mode < Tools.Length && IsLinkDeviceTool(Tools[mode]));
+        Material DeleteWireMat()
+        {
+            if (Global.main && Global.main.DeleteWireMaterial)
+                return Global.main.DeleteWireMaterial;
+            if (!deleteWireMat)
+                deleteWireMat = WireStyle("DeleteWire");
+            return deleteWireMat;
+        }
 
         LineRenderer NewLine(string name)
         {
@@ -100,17 +146,15 @@ namespace PlayLink
             return line;
         }
 
-        Sprite ResolvePinSprite(string path)
+        Sprite ResolvePinSprite(string path, string fallback = "Sprites/Pin")
         {
-            if (string.IsNullOrEmpty(path))
-                path = "Sprites/Pin";
-            if (path.Length > 128)
-                path = "Sprites/Pin";
+            if (string.IsNullOrEmpty(path) || path.Length > 128)
+                path = fallback;
             if (pinSprites.TryGetValue(path, out var s) && s)
                 return s;
             s = Resources.Load<Sprite>(path);
-            if (!s && path != "Sprites/Pin")
-                s = Resources.Load<Sprite>("Sprites/Pin");
+            if (!s && path != fallback)
+                s = Resources.Load<Sprite>(fallback);
             pinSprites[path] = s;
             return s;
         }
@@ -123,6 +167,7 @@ namespace PlayLink
             wires.Clear();
             deviceLinks.Clear();
             pins.Clear();
+            belts.Clear();
             foreach (var x in items.Values)
             {
                 if (!x.root)
@@ -132,7 +177,7 @@ namespace PlayLink
                     x.root.GetComponentsInChildren(false, found);
                     foreach (var wire in found)
                     {
-                        if (!wire || !wire.lineRenderer || !wire.lineRenderer.enabled)
+                        if (!wire || !wire.lineRenderer || wire.lineRenderer.positionCount < 2)
                             continue;
                         wires[wire.GetInstanceID()] = wire;
                         if (wires.Count >= 512)
@@ -163,6 +208,18 @@ namespace PlayLink
                             break;
                     }
                 }
+                if (belts.Count < 128)
+                {
+                    x.root.GetComponentsInChildren(false, foundBelts);
+                    foreach (var belt in foundBelts)
+                    {
+                        if (!belt || !belt.Self || !belt.Other)
+                            continue;
+                        belts[belt.GetInstanceID()] = belt;
+                        if (belts.Count >= 128)
+                            break;
+                    }
+                }
             }
         }
 
@@ -188,6 +245,7 @@ namespace PlayLink
             public float pulse;
             public MaterialPropertyBlock block;
             public bool visible = true;
+            public bool invisible;
         }
         readonly Dictionary<int, PathSample> paths = new Dictionary<int, PathSample>();
         readonly Dictionary<Rigidbody2D, Attachment> bodyRefs = new Dictionary<Rigidbody2D, Attachment>();
@@ -209,15 +267,17 @@ namespace PlayLink
             return id == 0 ? default : new Attachment { id = id, index = r.ReadInt32(), local = Point(r) };
         }
 
-        void RenderLineSet(Dictionary<int, LineRenderer> set, Dictionary<int, PathSample> sampleMap)
+        void RenderLineSet(Dictionary<int, LineRenderer> set, Dictionary<int, PathSample> sampleMap,
+                           bool showGroup)
         {
             foreach (var pair in set)
             {
                 var line = pair.Value;
                 if (!line || !sampleMap.TryGetValue(pair.Key, out var path))
                     continue;
-                line.enabled = path.visible;
-                if (!path.visible || line.positionCount < 2 || path.samples < 2)
+                bool visible = showGroup && path.visible;
+                line.enabled = visible;
+                if (!visible || line.positionCount < 2 || path.samples < 2)
                     continue;
                 int last = line.positionCount - 1;
                 int sampleLast = path.samples - 1;
@@ -237,24 +297,208 @@ namespace PlayLink
             }
         }
 
+        void ApplyHoverVisual(int key, bool hovered)
+        {
+            if (key == 0)
+                return;
+            if (lines.TryGetValue(key, out var line) && line && paths.TryGetValue(key, out var path))
+            {
+                line.sharedMaterial = hovered ? DeleteWireMat() : WireStyle(path.style);
+                line.gameObject.layer = hovered ? screenUiLayer : 0;
+                return;
+            }
+            if (deviceVisuals.TryGetValue(key, out var lv) && lv.line &&
+                devicePaths.TryGetValue(key, out var dpath))
+            {
+                lv.line.sharedMaterial = hovered ? DeleteWireMat() : WireStyle(dpath.style);
+                lv.line.gameObject.layer = hovered ? screenUiLayer : 0;
+                Color tint = hovered ? Color.red : Color.white;
+                if (lv.fromSr)
+                {
+                    lv.fromSr.color = tint;
+                    lv.fromGo.layer = hovered ? screenUiLayer : 0;
+                }
+                if (lv.toSr)
+                {
+                    lv.toSr.color = tint;
+                    lv.toGo.layer = hovered ? screenUiLayer : 0;
+                }
+                return;
+            }
+            if (pinVisuals.TryGetValue(key, out var pv) && pv.sr)
+            {
+                if (hovered)
+                {
+                    pv.sr.sharedMaterial = DeleteWireMat();
+                    pv.go.layer = screenUiLayer;
+                }
+                else
+                {
+                    pv.sr.sharedMaterial = lineMaterial;
+                    pv.go.layer = 0;
+                }
+                return;
+            }
+            if (beltLines.TryGetValue(key, out var belt) && belt)
+            {
+                belt.sharedMaterial = hovered ? DeleteWireMat() : ResolveBeltMaterial();
+                belt.gameObject.layer = hovered ? screenUiLayer : 0;
+            }
+        }
+
+        Material ResolveBeltMaterial()
+        {
+            if (!beltMaterial)
+            {
+                var prefab = Resources.Load<GameObject>("Prefabs/SerpentineBelt");
+                var lr = prefab ? prefab.GetComponent<LineRenderer>() : null;
+                beltMaterial = lr && lr.sharedMaterial ? lr.sharedMaterial : WireStyle("Wire");
+            }
+            return beltMaterial ? beltMaterial : lineMaterial;
+        }
+        Material beltMaterial;
+
+        int FindHoverWire(Vector2 point)
+        {
+            if (Global.main.GetPausedMenu() || Global.ActiveUiBlock || DialogBox.IsAnyDialogboxOpen ||
+                !UserPreferenceManager.Current.ShowOutlines)
+                return 0;
+            float best = 0.25f;
+            int key = 0;
+            CheckLineSetTight(lines, point, false, ref best, ref key);
+            CheckLineSetTight(deviceLines, point, false, ref best, ref key);
+            CheckLineSetTight(beltLines, point, true, ref best, ref key);
+            foreach (var pair in pinVisuals)
+            {
+                var pv = pair.Value;
+                if (!pv.go || !pv.sr || !pv.sr.enabled)
+                    continue;
+                float dist = Vector2.Distance(point, pv.go.transform.position);
+                if (dist <= 0.08f && dist < best)
+                {
+                    key = pair.Key;
+                    best = dist;
+                }
+            }
+            return key;
+        }
+
+        static void CheckLineSetTight(Dictionary<int, LineRenderer> set, Vector2 point, bool loop,
+                                      ref float best, ref int key)
+        {
+            foreach (var pair in set)
+            {
+                var line = pair.Value;
+                if (!line || !line.enabled || line.positionCount < 2)
+                    continue;
+                float threshold = Mathf.Max(0.06f, line.widthMultiplier + 0.02f);
+                int count = line.positionCount;
+                int segments = loop ? count : count - 1;
+                for (int i = 0; i < segments; i++)
+                {
+                    Vector2 a = line.GetPosition(i);
+                    Vector2 b = line.GetPosition((i + 1) % count);
+                    Vector2 delta = b - a;
+                    float dist = Vector2.Distance(
+                        point, a + delta * Mathf.Clamp01(Vector2.Dot(point - a, delta) /
+                                                         Mathf.Max(.000001f, delta.sqrMagnitude)));
+                    if (dist <= threshold && dist < best)
+                    {
+                        key = pair.Key;
+                        best = dist;
+                    }
+                }
+            }
+        }
+
         void RenderWires()
         {
-            RenderLineSet(lines, paths);
-            RenderLineSet(deviceLines, devicePaths);
+            bool showInvisible = IsInvisibleToolViewOn();
+            bool showDetail = IsDetailLinkViewOn();
+
+            foreach (var pair in paths)
+                pair.Value.visible = !pair.Value.invisible || showInvisible;
+            RenderLineSet(lines, paths, true);
+
+            RenderLineSet(deviceLines, devicePaths, showDetail);
+            foreach (var pair in deviceVisuals)
+            {
+                var lv = pair.Value;
+                if (!devicePaths.TryGetValue(pair.Key, out var path))
+                    continue;
+                if (lv.fromGo && lv.fromSr)
+                {
+                    lv.fromGo.SetActive(showDetail);
+                    if (showDetail)
+                    {
+                        if (path.a.id != 0 && Body(path.a.id, path.a.index, out var bodyA))
+                        {
+                            lv.fromGo.transform.SetPositionAndRotation(
+                                bodyA.transform.TransformPoint(path.a.local), bodyA.transform.rotation);
+                            lv.fromGo.transform.localScale = bodyA.transform.lossyScale;
+                        }
+                        else
+                        {
+                            lv.fromGo.transform.SetPositionAndRotation(path.vertices[0], Quaternion.identity);
+                            lv.fromGo.transform.localScale = Vector3.one;
+                        }
+                    }
+                }
+                if (lv.toGo && lv.toSr)
+                {
+                    lv.toGo.SetActive(showDetail);
+                    if (showDetail)
+                    {
+                        Vector2 fallbackB = path.vertices[Math.Max(0, path.samples - 1)];
+                        if (path.b.id != 0 && Body(path.b.id, path.b.index, out var bodyB))
+                        {
+                            lv.toGo.transform.SetPositionAndRotation(
+                                bodyB.transform.TransformPoint(path.b.local), bodyB.transform.rotation);
+                            lv.toGo.transform.localScale = bodyB.transform.lossyScale;
+                        }
+                        else
+                        {
+                            lv.toGo.transform.SetPositionAndRotation(fallbackB, Quaternion.identity);
+                            lv.toGo.transform.localScale = Vector3.one;
+                        }
+                    }
+                }
+            }
+
             foreach (var pair in pinVisuals)
             {
                 var pv = pair.Value;
                 if (!pv.go || !pv.sr)
                     continue;
-                if (pv.attach.id != 0 && Body(pv.attach.id, pv.attach.index, out var b))
+                if ((!pv.invisible || showInvisible) && pv.attach.id != 0 &&
+                    Body(pv.attach.id, pv.attach.index, out var pinBody))
                 {
                     pv.go.SetActive(true);
-                    pv.go.transform.position = b.transform.TransformPoint(pv.attach.local);
+                    pv.sr.enabled = true;
+                    pv.go.transform.SetPositionAndRotation(pinBody.transform.TransformPoint(pv.attach.local),
+                                                           pinBody.transform.rotation);
                 }
                 else
                 {
                     pv.go.SetActive(false);
                 }
+            }
+
+            foreach (var pair in beltLines)
+            {
+                var line = pair.Value;
+                if (!line || !beltPaths.TryGetValue(pair.Key, out var bp))
+                    continue;
+                bool visible = (!bp.invisible || showInvisible) && bp.samples >= 3;
+                line.enabled = visible;
+            }
+
+            int nextHover = FindHoverWire(Global.main.MousePosition);
+            if (nextHover != hoveredWire)
+            {
+                ApplyHoverVisual(hoveredWire, false);
+                hoveredWire = nextHover;
+                ApplyHoverVisual(hoveredWire, true);
             }
         }
 
@@ -262,7 +506,7 @@ namespace PlayLink
         MaterialPropertyBlock wireProperties;
         Material WireStyle(string name)
         {
-            if (name.Length == 0 || name.Length > 64 ||
+            if (string.IsNullOrEmpty(name) || name.Length > 64 ||
                 name.Any(c => !char.IsLetterOrDigit(c) && c != ' ' && c != '_' && c != '-'))
                 return lineMaterial;
             if (!styles.TryGetValue(name, out var mat) && styles.Count < 64)
@@ -271,34 +515,70 @@ namespace PlayLink
         }
         void WriteStyle(BinaryWriter w, WireBehaviour wire, LineRenderer line)
         {
-            string name = line.sharedMaterial ? line.sharedMaterial.name.Replace(" (Instance)", "") : "";
+            string name = CleanMaterialName(wire.WireMaterial);
+            if (name.Length == 0 || name == "DeleteWire")
+                name = string.IsNullOrEmpty(wire.WireMaterialName) ? "" : wire.WireMaterialName;
+            if (name.Length == 0 || name == "DeleteWire")
+                name = CleanMaterialName(line.sharedMaterial);
+            if (name == "DeleteWire")
+                name = "";
             if (wire is SpringCableBehaviour && name.Length == 0)
                 name = "SpringCable";
             w.Write(name);
             w.Write((byte)line.textureMode);
             w.Write((byte)Math.Min(12, line.numCapVertices));
             w.Write((byte)Math.Min(128, line.positionCount));
+
             var logic = wire as UseWireBehaviour;
-            w.Write((bool)logic);
-            if (!logic)
+            var pipe = wire as HeatPipeBehaviour;
+            var blood = wire as BloodWireBehaviour;
+            byte flags = 0;
+            if (wire.Invisible)
+                flags |= 1;
+            if (logic)
+                flags |= 2;
+            if (pipe)
+                flags |= 4;
+            if (blood)
+                flags |= 8;
+            w.Write(flags);
+            if ((flags & (2 | 4 | 8)) == 0)
                 return;
-            w.Write(Finite(logic.Color.r, 2f));
-            w.Write(Finite(logic.Color.g, 2f));
-            w.Write(Finite(logic.Color.b, 2f));
             if (wireProperties == null)
                 wireProperties = new MaterialPropertyBlock();
             line.GetPropertyBlock(wireProperties);
-            w.Write(Finite(wireProperties.GetFloat("_Timestamp"), 1e9f));
+            if (logic)
+            {
+                // Preserve HDR glow values (e.g. 11f on green/blue/red logic wires).
+                w.Write(Finite(logic.Color.r, 20f));
+                w.Write(Finite(logic.Color.g, 20f));
+                w.Write(Finite(logic.Color.b, 20f));
+                w.Write(Finite(wireProperties.GetFloat("_Timestamp"), 1e9f));
+            }
+            if (pipe)
+                w.Write(Mathf.Clamp01(Finite(wireProperties.GetFloat("_Progress"), 1f)));
+            if (blood)
+            {
+                w.Write(Mathf.Clamp(Finite(wireProperties.GetFloat("_Flow"), 1f), -1f, 1f));
+                Color bc = wireProperties.GetColor("_BloodColor");
+                w.Write(Finite(bc.r, 2f));
+                w.Write(Finite(bc.g, 2f));
+                w.Write(Finite(bc.b, 2f));
+                w.Write(Finite(bc.a, 2f));
+            }
         }
-        void ReadStyle(BinaryReader r, LineRenderer line, PathSample path, int samples)
+        void ReadStyle(BinaryReader r, LineRenderer line, PathSample path, int samples, bool isHovered)
         {
             string name = r.ReadString();
             int texture = r.ReadByte(), caps = r.ReadByte(), segments = r.ReadByte();
+            byte flags = r.ReadByte();
+            path.invisible = (flags & 1) != 0;
             if (path.style != name)
             {
-                line.sharedMaterial = WireStyle(name);
+                line.sharedMaterial = isHovered ? DeleteWireMat() : WireStyle(name);
                 line.alignment = LineAlignment.TransformZ;
                 line.SetPropertyBlock(null);
+                path.block = null;
                 path.style = name;
             }
             line.textureMode = (LineTextureMode)Math.Min(texture, 3);
@@ -306,15 +586,27 @@ namespace PlayLink
             line.positionCount = line.textureMode == LineTextureMode.RepeatPerSegment
                                      ? Mathf.Clamp(segments, samples, 128)
                                      : samples;
-            if (!r.ReadBoolean())
+            if ((flags & (2 | 4 | 8)) == 0)
                 return;
             if (path.block == null)
                 path.block = new MaterialPropertyBlock();
-            path.block.SetColor("_GlowColour", new Color(Number(r), Number(r), Number(r)));
-            float stamp = Number(r, 1e9f);
-            if (stamp > 0 && stamp != path.pulse)
-                path.block.SetFloat("_Timestamp", Time.timeSinceLevelLoad);
-            path.pulse = stamp;
+            if ((flags & 2) != 0)
+            {
+                path.block.SetColor("_GlowColour",
+                                    new Color(Number(r, 20f), Number(r, 20f), Number(r, 20f)));
+                float stamp = Number(r, 1e9f);
+                if (stamp > 0 && stamp != path.pulse)
+                    path.block.SetFloat("_Timestamp", Time.timeSinceLevelLoad);
+                path.pulse = stamp;
+            }
+            if ((flags & 4) != 0)
+                path.block.SetFloat("_Progress", Mathf.Clamp01(Number(r, 1f)));
+            if ((flags & 8) != 0)
+            {
+                path.block.SetFloat("_Flow", Mathf.Clamp(Number(r, 1f), -1f, 1f));
+                path.block.SetColor("_BloodColor",
+                                    new Color(Number(r, 2f), Number(r, 2f), Number(r, 2f), Number(r, 2f)));
+            }
             line.SetPropertyBlock(path.block);
         }
 
@@ -334,13 +626,16 @@ namespace PlayLink
         {
             CollectWires();
             var live = wires
-                           .Where(p => p.Value && p.Value.lineRenderer && p.Value.lineRenderer.enabled &&
+                           .Where(p => p.Value && p.Value.lineRenderer &&
                                        p.Value.lineRenderer.positionCount >= 2)
                            .ToArray();
             var liveDevices = deviceLinks
                                   .Where(p => p.Value && p.Value.Other)
                                   .ToArray();
             var livePins = pins.Where(p => p.Value).ToArray();
+            var liveBelts = belts.Where(p => p.Value && p.Value.Self && p.Value.Other && p.Value.LineRenderer &&
+                                             p.Value.LineRenderer.positionCount >= 3)
+                                .ToArray();
 
             if (live.Length > 0 || liveDevices.Length > 0 || livePins.Length > 0)
                 RebuildBodyRefs();
@@ -391,21 +686,49 @@ namespace PlayLink
             {
                 var dev = p.Value;
                 var line = linkLineField?.GetValue(dev) as LineRenderer;
+                var initialMat = linkInitialMatField?.GetValue(dev) as Material;
+                var fromSr = linkFromSrField?.GetValue(dev) as SpriteRenderer;
+                var toSr = linkToSrField?.GetValue(dev) as SpriteRenderer;
+                byte linkKind = dev is PhaseLinkBehaviour        ? (byte)1
+                                : dev is ActivationLinkBehaviour ? (byte)2
+                                                                 : (byte)0;
                 w.Write(p.Key);
-                bool visible = line && line.enabled && line.positionCount >= 2;
-                w.Write(visible);
-                string matName = line && line.sharedMaterial
-                                     ? line.sharedMaterial.name.Replace(" (Instance)", "")
-                                     : "";
+                w.Write(linkKind);
+                string matName = CleanMaterialName(initialMat);
+                if (matName.Length == 0 || matName == "DeleteWire")
+                    matName = CleanMaterialName(line ? line.sharedMaterial : null);
+                if (matName.Length == 0 || matName == "DeleteWire")
+                    matName = linkKind == 1 ? "PhaseLink" : linkKind == 2 ? "ActivationLink" : "";
                 w.Write(matName);
                 w.Write(line ? line.sortingLayerID : 0);
                 w.Write((short)(line ? line.sortingOrder : 0));
-                Color32 color = line ? (Color32)line.startColor : new Color32(255, 255, 255, 255);
+                Color32 color = line ? (Color32)line.startColor
+                                     : (linkKind == 2 ? (Color32)Color.green : (Color32)Color.white);
                 w.Write(color.r);
                 w.Write(color.g);
                 w.Write(color.b);
                 w.Write(color.a);
-                w.Write(Finite(line ? line.widthMultiplier : 0.05f, 2f));
+                float defaultWidth = linkKind == 1 ? 0.08f : 0.06f;
+                w.Write(Finite(line ? line.widthMultiplier : defaultWidth, 2f));
+                string spritePath = linkKind == 1 ? "Sprites/PhaseLink"
+                                    : linkKind == 2 ? "Sprites/ActivationLink"
+                                                    : "";
+                w.Write(spritePath);
+                var bodySrA = dev.GetComponent<SpriteRenderer>();
+                var bodySrB = dev.Other.GetComponent<SpriteRenderer>();
+                w.Write(fromSr ? fromSr.sortingLayerID : (bodySrA ? bodySrA.sortingLayerID : 0));
+                w.Write((short)(fromSr ? fromSr.sortingOrder : (bodySrA ? bodySrA.sortingOrder + 1 : 1)));
+                w.Write(toSr ? toSr.sortingLayerID : (bodySrB ? bodySrB.sortingLayerID : 0));
+                w.Write((short)(toSr ? toSr.sortingOrder : (bodySrB ? bodySrB.sortingOrder + 1 : 1)));
+                float pulse = 0f;
+                if (linkKind == 2 && line)
+                {
+                    if (wireProperties == null)
+                        wireProperties = new MaterialPropertyBlock();
+                    line.GetPropertyBlock(wireProperties);
+                    pulse = Finite(wireProperties.GetFloat("_Timestamp"), 1e9f);
+                }
+                w.Write(pulse);
                 var bodyA = dev.GetComponent<Rigidbody2D>();
                 var bodyB = dev.Other.GetComponent<Rigidbody2D>();
                 WriteAttachment(w, bodyA, dev.LocalOffset);
@@ -428,10 +751,39 @@ namespace PlayLink
                 var sr = pin.SpriteRenderer;
                 w.Write(sr ? sr.sortingLayerID : 0);
                 w.Write((short)(sr ? sr.sortingOrder : 10));
-                w.Write(sr ? sr.enabled : true);
+                w.Write(pin.Invisible);
+                w.Write(Finite(pin.SpriteChild ? pin.SpriteChild.eulerAngles.z : 0f, 3600f));
                 Vector3 ls = pin.SpriteChild ? pin.SpriteChild.lossyScale : Vector3.one;
                 w.Write(Finite(ls.x, 10f));
                 w.Write(Finite(ls.y, 10f));
+            }
+
+            // 4. SerpentineBeltBehaviour entries
+            w.Write(liveBelts.Length);
+            foreach (var p in liveBelts)
+            {
+                var belt = p.Value;
+                var line = belt.LineRenderer;
+                w.Write(p.Key);
+                w.Write(belt.Invisible);
+                w.Write(line.sortingLayerID);
+                w.Write((short)line.sortingOrder);
+                Color32 color = line.startColor;
+                w.Write(color.r);
+                w.Write(color.g);
+                w.Write(color.b);
+                w.Write(color.a);
+                w.Write(Finite(line.widthMultiplier, 2f));
+                int srcCount = line.positionCount;
+                int n = Math.Min(srcCount, 64);
+                w.Write((byte)n);
+                var buf = beltPositionsField?.GetValue(belt) as Vector3[];
+                for (int i = 0; i < n; i++)
+                {
+                    int idx = i * srcCount / n;
+                    Vector3 v = (buf != null && idx < buf.Length) ? buf[idx] : line.GetPosition(idx);
+                    Point(w, line.useWorldSpace ? v : line.transform.TransformPoint(v));
+                }
             }
         }
 
@@ -453,8 +805,7 @@ namespace PlayLink
                 if (!paths.TryGetValue(id, out var path))
                     paths[id] = path = new PathSample();
                 path.samples = n;
-                path.visible = true;
-                ReadStyle(r, line, path, n);
+                ReadStyle(r, line, path, n, id == hoveredWire);
                 int layer = r.ReadInt32();
                 if (SortingLayer.IsValid(layer))
                     line.sortingLayerID = layer;
@@ -469,6 +820,8 @@ namespace PlayLink
             }
             foreach (int id in stale)
             {
+                if (hoveredWire == id)
+                    hoveredWire = 0;
                 if (lines[id])
                     Destroy(lines[id].gameObject);
                 lines.Remove(id);
@@ -478,7 +831,7 @@ namespace PlayLink
             if (r.BaseStream.Position >= r.BaseStream.Length)
                 return;
 
-            // 2. LinkDeviceBehaviour entries
+            // 2. LinkDeviceBehaviour entries (PhaseLink, ActivationLink)
             var staleDev = new HashSet<int>(deviceLines.Keys);
             int devCount = r.ReadInt32();
             if (devCount < 0 || devCount > 256)
@@ -486,38 +839,92 @@ namespace PlayLink
             for (int i = 0; i < devCount; i++)
             {
                 int id = r.ReadInt32();
-                bool visible = r.ReadBoolean();
+                byte linkKind = r.ReadByte();
                 string matName = r.ReadString();
                 int layer = r.ReadInt32();
                 short order = r.ReadInt16();
                 var color = new Color32(r.ReadByte(), r.ReadByte(), r.ReadByte(), r.ReadByte());
                 float width = Mathf.Clamp(Number(r), .01f, 2f);
+                string spritePath = r.ReadString();
+                int fromLayer = r.ReadInt32();
+                short fromOrder = r.ReadInt16();
+                int toLayer = r.ReadInt32();
+                short toOrder = r.ReadInt16();
+                float pulse = Number(r, 1e9f);
                 var attachA = ReadAttachment(r);
                 var attachB = ReadAttachment(r);
                 var worldA = Point(r);
                 var worldB = Point(r);
-                if (!deviceLines.TryGetValue(id, out var line))
+                if (!deviceVisuals.TryGetValue(id, out var lv))
                 {
-                    line = NewLine("Remote link");
+                    var line = NewLine("Remote link");
+                    // Match PPG LinkDeviceBehaviour.Start() defaults.
+                    line.numCapVertices = 0;
+                    line.textureMode = LineTextureMode.Stretch;
+                    line.alignment = LineAlignment.View;
                     line.positionCount = 2;
+                    var fromGo = new GameObject("Remote link source");
+                    var fromSr = fromGo.AddComponent<SpriteRenderer>();
+                    var toGo = new GameObject("Remote link target");
+                    var toSr = toGo.AddComponent<SpriteRenderer>();
+                    lv = new LinkVisual { line = line, fromGo = fromGo, fromSr = fromSr, toGo = toGo,
+                                          toSr = toSr };
+                    deviceVisuals[id] = lv;
                     deviceLines[id] = line;
                 }
                 staleDev.Remove(id);
                 if (!devicePaths.TryGetValue(id, out var path))
                     devicePaths[id] = path = new PathSample();
-                path.visible = visible;
+                path.visible = true;
                 path.samples = 2;
                 if (path.style != matName)
                 {
-                    line.sharedMaterial = WireStyle(matName);
+                    lv.line.sharedMaterial = id == hoveredWire ? DeleteWireMat() : WireStyle(matName);
+                    lv.line.alignment = LineAlignment.View;
+                    lv.line.SetPropertyBlock(null);
+                    path.block = null;
                     path.style = matName;
                 }
                 if (SortingLayer.IsValid(layer))
-                    line.sortingLayerID = layer;
-                line.sortingOrder = order;
-                line.startColor = line.endColor = color;
-                line.widthMultiplier = width;
-                line.positionCount = 2;
+                    lv.line.sortingLayerID = layer;
+                lv.line.sortingOrder = order;
+                lv.line.startColor = lv.line.endColor = color;
+                lv.line.widthMultiplier = width;
+                lv.line.numCapVertices = 0;
+                lv.line.textureMode = LineTextureMode.Stretch;
+                lv.line.positionCount = 2;
+                if (linkKind == 2)
+                {
+                    if (path.block == null)
+                        path.block = new MaterialPropertyBlock();
+                    if (pulse > 0 && pulse != path.pulse)
+                        path.block.SetFloat("_Timestamp", Time.timeSinceLevelLoad);
+                    path.pulse = pulse;
+                    lv.line.SetPropertyBlock(path.block);
+                }
+                if (lv.spritePath != spritePath)
+                {
+                    lv.spritePath = spritePath;
+                    Sprite sp = string.IsNullOrEmpty(spritePath)
+                                    ? null
+                                    : ResolvePinSprite(spritePath, spritePath);
+                    if (lv.fromSr)
+                        lv.fromSr.sprite = sp;
+                    if (lv.toSr)
+                        lv.toSr.sprite = sp;
+                }
+                if (lv.fromSr)
+                {
+                    if (SortingLayer.IsValid(fromLayer))
+                        lv.fromSr.sortingLayerID = fromLayer;
+                    lv.fromSr.sortingOrder = fromOrder;
+                }
+                if (lv.toSr)
+                {
+                    if (SortingLayer.IsValid(toLayer))
+                        lv.toSr.sortingLayerID = toLayer;
+                    lv.toSr.sortingOrder = toOrder;
+                }
                 path.a = attachA;
                 path.b = attachB;
                 path.vertices[0] = worldA;
@@ -525,7 +932,19 @@ namespace PlayLink
             }
             foreach (int id in staleDev)
             {
-                if (deviceLines[id])
+                if (hoveredWire == id)
+                    hoveredWire = 0;
+                if (deviceVisuals.TryGetValue(id, out var lv))
+                {
+                    if (lv.line)
+                        Destroy(lv.line.gameObject);
+                    if (lv.fromGo)
+                        Destroy(lv.fromGo);
+                    if (lv.toGo)
+                        Destroy(lv.toGo);
+                    deviceVisuals.Remove(id);
+                }
+                else if (deviceLines[id])
                     Destroy(deviceLines[id].gameObject);
                 deviceLines.Remove(id);
                 devicePaths.Remove(id);
@@ -546,18 +965,24 @@ namespace PlayLink
                 string spritePath = r.ReadString();
                 int layer = r.ReadInt32();
                 short order = r.ReadInt16();
-                bool enabled = r.ReadBoolean();
+                bool invisible = r.ReadBoolean();
+                float rotZ = Number(r, 3600f);
                 float sx = Mathf.Clamp(Number(r, 10f), -10f, 10f);
                 float sy = Mathf.Clamp(Number(r, 10f), -10f, 10f);
                 if (!pinVisuals.TryGetValue(id, out var pv))
                 {
                     var go = new GameObject("Remote pin");
                     var sr = go.AddComponent<SpriteRenderer>();
+                    if (!lineMaterial)
+                        lineMaterial = new Material(Shader.Find("Sprites/Default"));
+                    sr.sharedMaterial = lineMaterial;
                     pv = new PinVisual { go = go, sr = sr };
                     pinVisuals[id] = pv;
                 }
                 stalePins.Remove(id);
                 pv.attach = attach;
+                pv.invisible = invisible;
+                pv.rotZ = rotZ;
                 if (pv.spritePath != spritePath)
                 {
                     pv.spritePath = spritePath;
@@ -566,15 +991,73 @@ namespace PlayLink
                 if (SortingLayer.IsValid(layer))
                     pv.sr.sortingLayerID = layer;
                 pv.sr.sortingOrder = order;
-                pv.sr.enabled = enabled;
                 if (Mathf.Abs(sx) > 0.001f && Mathf.Abs(sy) > 0.001f)
                     pv.go.transform.localScale = new Vector3(sx, sy, 1f);
             }
             foreach (int id in stalePins)
             {
+                if (hoveredWire == id)
+                    hoveredWire = 0;
                 if (pinVisuals[id].go)
                     Destroy(pinVisuals[id].go);
                 pinVisuals.Remove(id);
+            }
+
+            if (r.BaseStream.Position >= r.BaseStream.Length)
+                return;
+
+            // 4. SerpentineBeltBehaviour entries
+            var staleBelts = new HashSet<int>(beltLines.Keys);
+            int beltCount = r.ReadInt32();
+            if (beltCount < 0 || beltCount > 128)
+                throw new IOException();
+            for (int i = 0; i < beltCount; i++)
+            {
+                int id = r.ReadInt32();
+                bool invisible = r.ReadBoolean();
+                int layer = r.ReadInt32();
+                short order = r.ReadInt16();
+                var color = new Color32(r.ReadByte(), r.ReadByte(), r.ReadByte(), r.ReadByte());
+                float width = Mathf.Clamp(Number(r), .01f, 2f);
+                int n = r.ReadByte();
+                if (n < 3 || n > 64)
+                    throw new IOException();
+                if (!beltLines.TryGetValue(id, out var line))
+                {
+                    line = NewLine("Remote belt");
+                    line.sharedMaterial = ResolveBeltMaterial();
+                    line.loop = true;
+                    beltLines[id] = line;
+                }
+                staleBelts.Remove(id);
+                if (!beltPaths.TryGetValue(id, out var bp))
+                    beltPaths[id] = bp = new BeltSample();
+                bp.invisible = invisible;
+                bp.samples = n;
+                if (id != hoveredWire)
+                    line.sharedMaterial = ResolveBeltMaterial();
+                line.loop = true;
+                if (SortingLayer.IsValid(layer))
+                    line.sortingLayerID = layer;
+                line.sortingOrder = order;
+                line.startColor = line.endColor = color;
+                line.widthMultiplier = width;
+                line.positionCount = n;
+                for (int j = 0; j < n; j++)
+                {
+                    var v = Point(r);
+                    bp.vertices[j] = v;
+                    line.SetPosition(j, v);
+                }
+            }
+            foreach (int id in staleBelts)
+            {
+                if (hoveredWire == id)
+                    hoveredWire = 0;
+                if (beltLines[id])
+                    Destroy(beltLines[id].gameObject);
+                beltLines.Remove(id);
+                beltPaths.Remove(id);
             }
         }
 
@@ -623,14 +1106,45 @@ namespace PlayLink
                 AttachLinkDevice(toolType, from, anchor, target, end);
                 return;
             }
+            if (IsBeltTool(toolType))
+            {
+                if (belts.Count >= 128 || b == -1 || !Body(b, bi, out var target) || target == from)
+                    return;
+                AttachBelt(from, target);
+                return;
+            }
             if (wires.Count >= 512)
                 return;
             Rigidbody2D to = null;
-            if (b != -1 && (!Body(b, bi, out to) || to == from || end.magnitude > 50))
+            if (b != -1 && (!Body(b, bi, out to) || (to == from && !IsBandageTool(toolType)) ||
+                            end.magnitude > 50))
                 return;
             if (!to && RequiresSecondBody(toolType))
                 return;
             Attach(kind, from, anchor, to, end);
+        }
+
+        void AttachBelt(Rigidbody2D from, Rigidbody2D to)
+        {
+            var physA = from.GetComponent<PhysicalBehaviour>();
+            var physB = to.GetComponent<PhysicalBehaviour>();
+            if (!physA || !physB)
+                return;
+            try
+            {
+                var belt = physA.gameObject.AddComponent<SerpentineBeltBehaviour>();
+                belt.Invisible = ToolWheelBehaviour.Instance &&
+                                 ToolWheelBehaviour.Instance.ToolVisibility == Visibility.Invisible;
+                belt.Self = physA;
+                belt.Other = physB;
+                UndoControllerBehaviour.RegisterAction(new ObjectCreationAction(belt, "mechanical belt"));
+                refresh = 0;
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning(e);
+                Tell("Belt creation failed");
+            }
         }
 
         void AttachPin(Type toolType, Rigidbody2D from, Vector2 anchor)
@@ -651,7 +1165,8 @@ namespace PlayLink
                     if (!h || !h.attachedRigidbody || h.attachedRigidbody == from)
                         continue;
                     var candidate = h.attachedRigidbody.GetComponent<PhysicalBehaviour>();
-                    if (candidate && candidate.Selectable && !candidate.isDisintegrated)
+                    if (candidate && candidate.Selectable && !candidate.isDisintegrated &&
+                        !candidate.gameObject.HasComponent<Optout>())
                     {
                         physB = candidate;
                         break;
@@ -773,16 +1288,20 @@ namespace PlayLink
             }
         }
 
-        static void CheckLineSet(Dictionary<int, LineRenderer> set, Vector2 point, ref float best, ref int key)
+        static void CheckLineSet(Dictionary<int, LineRenderer> set, Vector2 point, bool loop, ref float best,
+                                 ref int key)
         {
             foreach (var pair in set)
             {
                 var line = pair.Value;
-                if (!line || !line.enabled)
+                if (!line || !line.enabled || line.positionCount < 2)
                     continue;
-                for (int i = 1; i < line.positionCount; i++)
+                int count = line.positionCount;
+                int segments = loop ? count : count - 1;
+                for (int i = 0; i < segments; i++)
                 {
-                    Vector2 a = line.GetPosition(i - 1), delta = (Vector2)line.GetPosition(i) - a;
+                    Vector2 a = line.GetPosition(i),
+                            delta = (Vector2)line.GetPosition((i + 1) % count) - a;
                     float dist = Vector2.Distance(
                         point, a + delta * Mathf.Clamp01(Vector2.Dot(point - a, delta) /
                                                          Mathf.Max(.000001f, delta.sqrMagnitude)));
@@ -799,8 +1318,9 @@ namespace PlayLink
         {
             float best = maxDist;
             int key = 0;
-            CheckLineSet(lines, point, ref best, ref key);
-            CheckLineSet(deviceLines, point, ref best, ref key);
+            CheckLineSet(lines, point, false, ref best, ref key);
+            CheckLineSet(deviceLines, point, false, ref best, ref key);
+            CheckLineSet(beltLines, point, true, ref best, ref key);
             foreach (var pair in pinVisuals)
             {
                 var pv = pair.Value;
@@ -845,8 +1365,168 @@ namespace PlayLink
                 Destroy(pin);
                 pins.Remove(id);
                 refresh = 0;
+                return;
+            }
+            if (belts.TryGetValue(id, out var belt) && belt)
+            {
+                belt.OnUserDelete();
+                Destroy(belt);
+                belts.Remove(id);
+                refresh = 0;
             }
         }
+
+        void ConfigurePreview(int toolMode)
+        {
+            string matName = "Cable";
+            float width = 0.05f;
+            Color color = Color.white;
+            LineTextureMode texMode = LineTextureMode.Tile;
+            int caps = 6, order = 2;
+            bool hasGlow = false, isBlood = false;
+            Color glow = Color.white;
+            switch (toolMode)
+            {
+            case 0:
+                matName = "Cable";
+                break;
+            case 1:
+                matName = "RigidWire";
+                width = 0.08f;
+                break;
+            case 2:
+                matName = "FixedCable";
+                width = 0.06f;
+                break;
+            case 3:
+                matName = "LogicWire";
+                hasGlow = true;
+                glow = new Color(1f, 11f, 0f);
+                break;
+            case 4:
+                matName = "Wire";
+                color = new Color(0f, 0f, 0.03f);
+                break;
+            case 5:
+                matName = "SpringCable";
+                width = 0.2f;
+                texMode = LineTextureMode.Stretch;
+                caps = 0;
+                break;
+            case 6:
+                matName = "LogicWire";
+                hasGlow = true;
+                glow = new Color(0f, 1f, 11f);
+                break;
+            case 7:
+                matName = "LogicWire";
+                hasGlow = true;
+                glow = new Color(11f, 1f, 0f);
+                break;
+            case 8:
+                matName = "BloodWire";
+                isBlood = true;
+                break;
+            case 9:
+                matName = "CopperWire";
+                break;
+            case 10:
+                matName = "SteelBinding";
+                width = 0.1f;
+                break;
+            case 11:
+                matName = "WoodenBinding";
+                width = 0.1f;
+                break;
+            case 12:
+                matName = "ChainWire";
+                width = 0.1f;
+                break;
+            case 13:
+                matName = "Rope";
+                break;
+            case 14:
+                matName = "WoodStrut";
+                width = 0.08f;
+                caps = 0;
+                break;
+            case 15:
+                matName = "HeatPipe";
+                width = 0.1f;
+                break;
+            case 16:
+                matName = "BandageWire";
+                width = 0.07f;
+                caps = 0;
+                order = 3;
+                break;
+            case 17:
+                matName = "StrongSpringCable";
+                width = 0.2f;
+                texMode = LineTextureMode.Stretch;
+                caps = 0;
+                break;
+            case 18:
+                matName = "DestructibleSpringCable";
+                width = 0.2f;
+                texMode = LineTextureMode.Stretch;
+                caps = 0;
+                break;
+            case 19:
+                matName = "DestructibleLogicWire";
+                hasGlow = true;
+                glow = new Color(1f, 11f, 0f);
+                break;
+            case 20:
+                matName = "DestructibleLogicWire";
+                hasGlow = true;
+                glow = new Color(0f, 1f, 11f);
+                break;
+            case 21:
+                matName = "DestructibleLogicWire";
+                hasGlow = true;
+                glow = new Color(11f, 1f, 0f);
+                break;
+            case 22:
+                matName = "PhaseLink";
+                width = 0.08f;
+                break;
+            case 23:
+                matName = "ActivationLink";
+                width = 0.06f;
+                color = Color.green;
+                break;
+            case 26:
+                matName = "Wire";
+                width = 0.03f;
+                color = SerpentineBeltTool.WireColor;
+                break;
+            }
+            preview.sharedMaterial = WireStyle(matName);
+            preview.startColor = preview.endColor = color;
+            preview.widthMultiplier = width;
+            preview.textureMode = texMode;
+            preview.numCapVertices = caps;
+            preview.sortingLayerName = "Top";
+            preview.sortingOrder = order;
+            preview.alignment = LineAlignment.TransformZ;
+            if (hasGlow || isBlood)
+            {
+                if (previewProps == null)
+                    previewProps = new MaterialPropertyBlock();
+                previewProps.Clear();
+                if (hasGlow)
+                    previewProps.SetColor("_GlowColour", glow);
+                if (isBlood)
+                    previewProps.SetFloat("_Flow", 0f);
+                preview.SetPropertyBlock(previewProps);
+            }
+            else
+            {
+                preview.SetPropertyBlock(null);
+            }
+        }
+
         void WirePreview()
         {
             if (!started || !Guest || mode < 0 || mode >= Tools.Length || IsPinTool(Tools[mode]) || blocked ||
@@ -860,26 +1540,19 @@ namespace PlayLink
             {
                 preview = NewLine("Wire preview");
                 preview.positionCount = 2;
-                preview.widthMultiplier = .035f;
-                preview.startColor = preview.endColor = new Color(.2f, 1f, .77f, .9f);
+                previewMode = -2;
+            }
+            if (previewMode != mode)
+            {
+                previewMode = mode;
+                ConfigurePreview(mode);
             }
             preview.enabled = true;
-            if (IsSpringTool(Tools[mode]))
-            {
-                preview.sharedMaterial = WireStyle("SpringCable");
-                preview.startColor = preview.endColor = Color.white;
-                preview.widthMultiplier = .2f;
-                preview.textureMode = LineTextureMode.Tile;
-            }
-            else
-            {
-                preview.sharedMaterial = lineMaterial;
-                preview.widthMultiplier = .035f;
-                preview.startColor = preview.endColor = new Color(.2f, 1f, .77f, .9f);
-                preview.textureMode = LineTextureMode.Stretch;
-            }
-            preview.SetPosition(0, from.transform.TransformPoint(startAnchor));
-            preview.SetPosition(1, Global.main.MousePosition);
+            Vector2 startWorld = from.transform.TransformPoint(startAnchor);
+            Vector2 endWorld =
+                WireSnapController.GetTransformedWorldEndPoint(Global.main.MousePosition, startWorld);
+            preview.SetPosition(0, startWorld);
+            preview.SetPosition(1, endWorld);
         }
         void WireInput(Vector2 mouse, int id, int index)
         {
@@ -905,8 +1578,13 @@ namespace PlayLink
             }
             if (InputSystem.Up("drag") && startId >= 0)
             {
+                Vector2 endWorld = mouse;
+                if (Body(startId, startPart, out var startBody))
+                    endWorld = WireSnapController.GetTransformedWorldEndPoint(
+                        mouse, startBody.transform.TransformPoint(startAnchor));
                 Vector2 end =
-                    Body(id, index, out var b) ? (Vector2)b.transform.InverseTransformPoint(mouse) : mouse;
+                    Body(id, index, out var b) ? (Vector2)b.transform.InverseTransformPoint(endWorld)
+                                               : endWorld;
                 RequestWire(mode, startId, startPart, startAnchor, id, index, end);
                 startId = -1;
             }
@@ -919,17 +1597,29 @@ namespace PlayLink
         {
             if (preview)
                 Destroy(preview.gameObject);
+            previewMode = -2;
+            previewProps = null;
+            hoveredWire = 0;
             foreach (var x in items.Values)
                 Disarm(x);
             foreach (var line in lines.Values)
                 if (line)
                     Destroy(line.gameObject);
-            foreach (var line in deviceLines.Values)
-                if (line)
-                    Destroy(line.gameObject);
+            foreach (var lv in deviceVisuals.Values)
+            {
+                if (lv.line)
+                    Destroy(lv.line.gameObject);
+                if (lv.fromGo)
+                    Destroy(lv.fromGo);
+                if (lv.toGo)
+                    Destroy(lv.toGo);
+            }
             foreach (var pv in pinVisuals.Values)
                 if (pv.go)
                     Destroy(pv.go);
+            foreach (var line in beltLines.Values)
+                if (line)
+                    Destroy(line.gameObject);
             if (Guest)
                 foreach (var m in missiles.Values)
                     if (m)
@@ -939,11 +1629,15 @@ namespace PlayLink
             lines.Clear();
             paths.Clear();
             deviceLinks.Clear();
+            deviceVisuals.Clear();
             deviceLines.Clear();
             devicePaths.Clear();
             pins.Clear();
             pinVisuals.Clear();
             pinSprites.Clear();
+            belts.Clear();
+            beltLines.Clear();
+            beltPaths.Clear();
             bodyRefs.Clear();
             hits.Clear();
             resizingBodies.Clear();

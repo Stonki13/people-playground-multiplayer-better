@@ -8,13 +8,19 @@ namespace PlayLink
         Rigidbody2D draggerBody, dragBody, pauseDragBody;
         HingeJoint2D dragJoint;
         uint dragGesture;
-        bool pauseDragNotified;
+        bool pauseDragNotified, pauseSnapInit;
+        float pauseTargetAngle;
 
         bool CanDrag(out Rigidbody2D b)
         {
             b = null;
-            return Host && started && held >= 0 && Time.unscaledTime - lastDrag <= .45f &&
-                   Body(held, part, out b) && b && !b.GetComponentInChildren<Undraggable>();
+            if (!Host || !started || held < 0 || Time.unscaledTime - lastDrag > .45f ||
+                !Body(held, part, out b) || !b || !b.gameObject.activeInHierarchy ||
+                b.GetComponentInChildren<Undraggable>())
+                return false;
+            if (b.TryGetComponent<PhysicalBehaviour>(out var phys) && phys.isDisintegrated)
+                return false;
+            return true;
         }
         void ReleasePhysicsDragger()
         {
@@ -50,6 +56,7 @@ namespace PlayLink
                 pauseDragBody.BroadcastMessage("OnPlayerDragEnd", SendMessageOptions.DontRequireReceiver);
             pauseDragNotified = false;
             pauseDragBody = null;
+            pauseSnapInit = false;
         }
         internal void ReleaseDragger()
         {
@@ -147,7 +154,8 @@ namespace PlayLink
             if (!paused)
                 return;
             ReleasePhysicsDragger();
-            if (!CanDrag(out var b))
+            if (!CanDrag(out var b) ||
+                (b.TryGetComponent<PhysicalBehaviour>(out var bp) && !bp.PauseDragOverride))
             {
                 ReleasePauseDrag();
                 return;
@@ -160,9 +168,38 @@ namespace PlayLink
                 ReleasePauseDrag();
                 pauseDragBody = b;
                 pauseDragNotified = true;
+                pauseTargetAngle = b.transform.eulerAngles.z;
+                pauseSnapInit = false;
                 b.BroadcastMessage("OnPlayerDragStart", SendMessageOptions.DontRequireReceiver);
             }
-            float rotation = turnSpeed * Time.unscaledDeltaTime;
+            float rotation;
+            int angleSnap = (buttons & SnapAngle) != 0 && UserPreferenceManager.Current != null
+                                ? UserPreferenceManager.Current.AngleSnap
+                                : 0;
+            if (angleSnap > 0)
+            {
+                if (!pauseSnapInit)
+                {
+                    pauseTargetAngle = b.transform.eulerAngles.z;
+                    float snapped = Utils.Snap(pauseTargetAngle, angleSnap);
+                    rotation = Mathf.DeltaAngle(pauseTargetAngle, snapped);
+                    pauseTargetAngle = snapped;
+                    pauseSnapInit = true;
+                }
+                else
+                {
+                    float nextAngleTarget = pauseTargetAngle + turnSpeed * Time.unscaledDeltaTime;
+                    rotation = Mathf.DeltaAngle(Utils.Snap(pauseTargetAngle, angleSnap),
+                                                Utils.Snap(nextAngleTarget, angleSnap));
+                    pauseTargetAngle = nextAngleTarget;
+                }
+            }
+            else
+            {
+                pauseSnapInit = false;
+                rotation = turnSpeed * Time.unscaledDeltaTime;
+                pauseTargetAngle = b.transform.eulerAngles.z + rotation;
+            }
             Vector2 grabWorld = b.transform.TransformPoint(offset);
             Vector2 movedPos = (Vector2)b.transform.position + (cursor - grabWorld);
             Vector2 goal = cursor + (Vector2)(Quaternion.Euler(0, 0, rotation) * (movedPos - cursor));

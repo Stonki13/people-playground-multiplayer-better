@@ -25,6 +25,8 @@ namespace PlayLink
             new Dictionary<BallisticsEmitter, FirearmBehaviour>();
         readonly Dictionary<BallisticsEmitter, List<EmitTracker>> pendingEmits =
             new Dictionary<BallisticsEmitter, List<EmitTracker>>();
+        readonly Dictionary<SkinMaterialHandler, int> skinStatusCache =
+            new Dictionary<SkinMaterialHandler, int>();
         readonly Dictionary<GameObject, int> tracerGen = new Dictionary<GameObject, int>();
         readonly Dictionary<int, GameObject> missiles = new Dictionary<int, GameObject>();
         readonly Dictionary<FirearmBehaviour,
@@ -50,6 +52,88 @@ namespace PlayLink
             if (createTracer != null)
                 patch.Patch(createTracer,
                             postfix: new HarmonyMethod(typeof(Session), nameof(AfterCreateTracer)));
+            PatchIfFound(patch, AccessTools.Method(typeof(MachineGunBehaviour), "Shoot"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeMachineGunShoot)),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterMachineGunShoot)));
+            PatchIfFound(patch, AccessTools.Method(typeof(MachineGunBehaviour), "OnEntry"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeMgEntry)));
+            PatchIfFound(patch, AccessTools.Method(typeof(MachineGunBehaviour), "OnExit"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeMgExit)));
+            PatchIfFound(patch, AccessTools.Method(typeof(MachineGunBehaviour), "OnRicochet"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeMgRicochet)));
+        }
+
+        static bool BeforeMachineGunShoot() => HostDecides();
+
+        static bool BeforeMgEntry(MachineGunBehaviour __instance, BallisticsEmitter.CallbackParams __0)
+        {
+            if (IsReplica)
+                return false;
+            if (Online && Main.Host && __instance && Main.FxBudget() &&
+                Main.TryLocateChildComponent(__instance, out int id, out int index))
+            {
+                Main.EmitMgImpact(id, index, 0, __0.Position, __0.Direction);
+                Main.Send(Impact, w =>
+                                  {
+                                      w.Write(Finite(Time.unscaledTime, 1e9f));
+                                      Point(w, __instance.BarrelPosition);
+                                      Point(w, __0.Position);
+                                      w.Write(0.04f);
+                                      w.Write(true);
+                                  });
+            }
+            return true;
+        }
+
+        static bool BeforeMgExit(MachineGunBehaviour __instance, BallisticsEmitter.CallbackParams __0)
+        {
+            if (IsReplica)
+                return false;
+            if (Online && Main.Host && __instance && Main.FxBudget() &&
+                Main.TryLocateChildComponent(__instance, out int id, out int index))
+                Main.EmitMgImpact(id, index, 1, __0.Position, __0.Direction);
+            return true;
+        }
+
+        static bool BeforeMgRicochet(MachineGunBehaviour __instance, BallisticsEmitter.CallbackParams __0)
+        {
+            if (IsReplica)
+                return false;
+            if (Online && Main.Host && __instance && Main.FxBudget() &&
+                Main.TryLocateChildComponent(__instance, out int id, out int index))
+                Main.EmitMgImpact(id, index, 2, __0.Position, __0.Direction);
+            return true;
+        }
+
+        void EmitMgImpact(int id, int index, byte sub, Vector2 pos, Vector2 dir)
+        {
+            Send(DebrisFx, w =>
+                           {
+                               w.Write(Finite(Time.unscaledTime, 1e9f));
+                               w.Write((byte)22);
+                               w.Write(id);
+                               w.Write(index);
+                               w.Write(sub);
+                               Point(w, pos);
+                               Point(w, dir);
+                           });
+        }
+
+        static void AfterMachineGunShoot(MachineGunBehaviour __instance)
+        {
+            if (!Online || !Main.Host || Main.applying || !__instance)
+                return;
+            if (!Main.TryLocateChildComponent(__instance, out int id, out int index))
+                return;
+            Vector2 pos = __instance.BarrelPosition;
+            float shake = __instance.ShockwaveIntensity;
+            Main.Send(Damage, w =>
+                              {
+                                  w.Write(id);
+                                  w.Write(-1 - index); // sentinel: MachineGunBehaviour muzzle flash
+                                  Point(w, pos);
+                                  w.Write(Finite(shake, 100f));
+                              });
         }
 
         static bool BeforeBallisticEmit(BallisticsEmitter __instance, Vector2 __0, Vector2 __1)
@@ -134,6 +218,7 @@ namespace PlayLink
             activeEmit = null;
             trackedEmitters.Clear();
             pendingEmits.Clear();
+            skinStatusCache.Clear();
             tracerGen.Clear();
         }
 
@@ -365,7 +450,25 @@ namespace PlayLink
             int i = r.ReadInt32();
             if (op == Damage)
             {
-                if (i < 0 || i >= x.limbs.Length)
+                if (i < 0)
+                {
+                    int mgIdx = -1 - i;
+                    var mgPos = Point(r);
+                    float shake = Number(r, 100f);
+                    if (x.root && mgIdx >= 0)
+                    {
+                        var mgs = x.root.GetComponentsInChildren<MachineGunBehaviour>(true);
+                        if (mgIdx < mgs.Length && mgs[mgIdx])
+                        {
+                            if (mgs[mgIdx].Effect)
+                                mgs[mgIdx].Effect.Play(true);
+                            if (CameraShakeBehaviour.main && shake > 0.001f)
+                                CameraShakeBehaviour.main.Shake(shake, mgPos);
+                        }
+                    }
+                    return;
+                }
+                if (i >= x.limbs.Length)
                     return;
                 var limb = x.limbs[i];
                 int count = r.ReadByte();
@@ -380,6 +483,11 @@ namespace PlayLink
                     skin.damagePoints[j] = new Vector4(Number(r), Number(r), Number(r), Number(r));
                     if (skin.damagePointTimeStamps != null && j < skin.damagePointTimeStamps.Length)
                         skin.damagePointTimeStamps[j] = Time.time;
+                }
+                if (r.BaseStream.Position + 2 <= r.BaseStream.Length)
+                {
+                    skin.AcidProgress = r.ReadByte() / 255f;
+                    skin.RottenProgress = r.ReadByte() / 255f;
                 }
                 skin.Sync();
                 return;
@@ -558,9 +666,15 @@ namespace PlayLink
                 var skin = limb.SkinMaterialHandler;
                 int count = Math.Min(255, Math.Min(skin.currentDamagePointCount, skin.damagePoints.Length));
                 int state = Fingerprint(skin.damagePoints, count);
-                if (state == x.damage[i])
+                byte acid = (byte)Mathf.Clamp(Mathf.RoundToInt(skin.AcidProgress * 255f), 0, 255);
+                byte rot = (byte)Mathf.Clamp(Mathf.RoundToInt(skin.RottenProgress * 255f), 0, 255);
+                int statusPack = (acid << 8) | rot;
+                bool statusChanged = !skinStatusCache.TryGetValue(skin, out int prevStatus) ||
+                                     prevStatus != statusPack;
+                if (state == x.damage[i] && !statusChanged)
                     continue;
                 x.damage[i] = state;
+                skinStatusCache[skin] = statusPack;
                 Send(Damage, w =>
                              {
                                  w.Write(key);
@@ -574,6 +688,8 @@ namespace PlayLink
                                      w.Write(Finite(v.z));
                                      w.Write(Finite(v.w));
                                  }
+                                 w.Write(acid);
+                                 w.Write(rot);
                              });
             }
         }

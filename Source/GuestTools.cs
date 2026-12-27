@@ -55,7 +55,8 @@ namespace PlayLink
                                          "NoCollideAction", "ActivateAction", "AmalgamateAction" })
                 Hook(typeof(ContextMenuBehaviour), name, nameof(ContextAction));
             patch.Patch(AccessTools.Method(typeof(ContextMenuBehaviour), "Show", new[] { typeof(Vector2) }),
-                        prefix: new HarmonyMethod(typeof(Session), nameof(PrepareContextMenu)));
+                        prefix: new HarmonyMethod(typeof(Session), nameof(PrepareContextMenu)),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(FinishContextMenu)));
             patch.Patch(AccessTools.PropertyGetter(typeof(ContextMenuBehaviour), "CanDelete"),
                         postfix: new HarmonyMethod(typeof(Session), nameof(CanDeleteWire)));
             Hook(typeof(ContextMenuBehaviour), "DeleteAction", nameof(DeleteContextAction));
@@ -111,15 +112,24 @@ namespace PlayLink
                         local.x = -local.x;
                     if (sr.flipY)
                         local.y = -local.y;
-                    if (!sr.sprite.bounds.Contains(local))
+                    if (sr.drawMode == SpriteDrawMode.Simple)
+                    {
+                        if (!sr.sprite.bounds.Contains(local))
+                            continue;
+                    }
+                    else if (Mathf.Abs(local.x) > sr.size.x * 0.5f || Mathf.Abs(local.y) > sr.size.y * 0.5f)
+                    {
                         continue;
+                    }
                     float value =
                         pref == ToolControllerBehaviour.ToolSelectionMode.Depth
                             ? SortingLayer.GetLayerValueFromID(sr.sortingLayerID) * 65536f + sr.sortingOrder
                         : pref == ToolControllerBehaviour.ToolSelectionMode.Mass ? -p.InitialMass
                                                                                  : -p.ObjectAreaByMass;
                     if (!best ||
-                        (p.SelectionPriority != best.SelectionPriority ? p.SelectionPriority : value > score))
+                        (p.SelectionPriority != best.SelectionPriority
+                             ? p.SelectionPriority && !best.SelectionPriority
+                             : value > score))
                     {
                         best = p;
                         score = value;
@@ -158,7 +168,8 @@ namespace PlayLink
             if (Global.main.ResizeHandles && Global.main.ResizeHandles.IsHovering)
                 return false;
             var p = __instance.ActiveSingleSelected;
-            if (Main.Identify(p, out int id, out int index) && !p.GetComponentInChildren<Undraggable>())
+            if (Main.Identify(p, out int id, out int index) && !p.isDisintegrated &&
+                !p.GetComponentInChildren<Undraggable>())
             {
                 Main.Command(id, index, Global.main.MousePosition, "grab");
                 p.ShowOutline = false;
@@ -258,6 +269,13 @@ namespace PlayLink
                                    ? Main.FindWireAt(Global.main.MousePosition, .3f)
                                    : 0;
         }
+        // Clear stale Hover.CurrentlyHovering when not deleting a wire so ContextMenuBehaviour.HasObject
+        // stays true and object buttons (Disable collision, Freeze, Ignite, Weightless, etc.) work reliably.
+        static void FinishContextMenu(ref Hover ___priorSelectedToolBehaviour)
+        {
+            if (IsReplica && Main.contextWire == 0)
+                ___priorSelectedToolBehaviour = null;
+        }
         static void CanDeleteWire(ref bool __result)
         {
             if (IsReplica && Main.contextWire != 0)
@@ -313,7 +331,7 @@ namespace PlayLink
         {
             if (!IsReplica)
                 return true;
-            if (__instance.isOpen && __instance.HasObject)
+            if (__instance.isOpen && SelectionController.Main.SelectedObjects.Any(x => x))
             {
                 switch (__originalMethod.Name)
                 {
@@ -385,7 +403,7 @@ namespace PlayLink
             {
                 if (Body(r.ReadInt32(), r.ReadInt32(), out var b) &&
                     b.TryGetComponent<PhysicalBehaviour>(out var p) && p.Selectable &&
-                    !b.GetComponent<Undraggable>())
+                    !p.isDisintegrated && !b.GetComponentInChildren<Undraggable>())
                     dragGroup.Add(b);
             }
         }
@@ -397,6 +415,8 @@ namespace PlayLink
             foreach (var b in dragGroup)
             {
                 if (!b || b == primary)
+                    continue;
+                if (b.TryGetComponent<PhysicalBehaviour>(out var bp) && !bp.PauseDragOverride)
                     continue;
                 var parent = b.transform.parent;
                 if (parent && dragGroup.Contains(parent.GetComponentInParent<Rigidbody2D>()))
@@ -437,6 +457,7 @@ namespace PlayLink
             intent = startId = held = -1;
             contextWire = 0;
             resizingBodies.Clear();
+            continuousTargets.Clear();
             SelectionController.Main.ClearSelection();
             SelectionController.Main.SetHovering(null);
             ClearEffects();
@@ -687,10 +708,12 @@ namespace PlayLink
                         p.ForceSendUse();
                         break;
                     case ActionId.Ignite:
+                        if (p.FinalFlammability <= float.Epsilon)
+                            break;
                         if (burning)
                             p.Extinguish();
                         else
-                            p.Ignite(true);
+                            p.Ignite(true, p.transform.position);
                         p.BurnIntensity = burning ? 0 : 1;
                         break;
                     case ActionId.Weightless:
