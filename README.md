@@ -1,16 +1,21 @@
 # People Playground Multiplayer Better
 
-**PlayLink 2.4** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
+**PlayLink 2.5** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
 
-**[Download the installer](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Setup.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.4.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
+**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.5.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
-## Install
+## Install once
 
-1. Close People Playground. Both players run **PlayLink-Setup.exe** and click **Install**. The ZIP contains the same installer and this guide.
-2. Start **People Playground** normally from Steam. Open a map and press **F4**. Your usual game settings, contraptions and Workshop content are available.
-3. To update, run setup again. To uninstall, close the game and check **Remove PlayLink** in setup. If you have an older separate PlayLink launcher, stop using its shortcuts. Back up any saves from that installation before uninstalling it through Windows Apps.
+1. Download **PlayLink-Manager.exe** and click **Install**. If you have 2.4, choose **Update** once to add the manager. The ZIP contains the same manager and this guide.
+2. Start **People Playground** normally in Steam. Your existing settings, saves and Workshop content stay in the normal game folder.
 
-The installer is unsigned. Verify the release and checksum before running it.
+## Update or roll back
+
+Open **F4 → Manage updates** in a map or run `Mods\PlayLink\PlayLink-Manager.exe` directly. Opening the manager checks this repository's latest stable release. Click **Update** to apply it. If the game is open, click **Update on exit** and leave the manager open while you save and close the game. You can cancel before the game closes.
+
+Regular updates replace only the PlayLink plugin. The manager checks the GitHub asset size, SHA-256 digest and assembly version. It keeps one previous plugin version. Choose **Restore previous** with the game closed to switch back. If you roll back to 2.4, open the manager file directly to update again. Both players should run the same version.
+
+The manager is unsigned. It runs only when opened and needs GitHub access for new releases. You can still use the bundled plugin offline with a compatible loader already installed or cached. **Remove mod** removes PlayLink and the loader files, leaving the manager, backup, settings and logs. Older separate game copies and shortcuts are unused.
 
 ## Invite a friend
 
@@ -24,7 +29,7 @@ If joining fails, verify the map, game version and Steam login. Disconnect befor
 
 ## Cursor players
 
-You play as the cursor. Your local cursor stays unchanged. Your partner's cursor is mint for the host and amber for the guest. Steam sessions show the other player's Steam name. LAN uses role labels. Click rings, tool labels and edge arrows show what your partner is doing, even when your cameras differ. F4 reopens the lobby panel. Both players need 2.4 because the network protocol changed.
+You play as the cursor. Your local cursor stays unchanged. Your partner's cursor is mint for the host and amber for the guest. Steam sessions show the other player's Steam name. LAN uses role labels. Click rings, tool labels and edge arrows show what your partner is doing, even when your cameras differ. F4 reopens the lobby panel. Both players should use matching versions.
 
 Cursor updates run independently of the 30 Hz world stream, up to 60 Hz. On Steam, button transitions use reliable messages and motion uses sequenced, disposable samples. Every sample includes the current grab target. A release, loss of focus or 450 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
 
@@ -65,10 +70,12 @@ Install a .NET SDK. The plugin builds against the local game and BepInEx assembl
 ```powershell
 .\Build.ps1 -Game 'D:\SteamLibrary\steamapps\common\People Playground' -Loader 'D:\BepInEx-x64'
 dotnet run --project Tests/Transport.csproj
-.\Package.ps1   # installer and ZIP in the Release folder
+.\Package.ps1   # manager, setup alias, update DLL and ZIP in Release
 .\NetworkLab\Run.ps1
 ```
 
 The network lab starts four hidden copies of the game for about a minute and keeps their logs in a temporary folder of about 2 GB, which you can delete afterwards. Install PlayLink first.
+
+For a release, match the plugin, assembly and manager versions, then publish the generated `PlayLink-27681857.dll` with the manager, setup alias and ZIP under a stable `vMAJOR.MINOR.PATCH` tag. Older managers use the build-specific DLL for in-place updates.
 
 The test project targets .NET 10 and uses a simulated Steam API. It checks version and map negotiation, lobby membership, frame backpressure and disconnects. Game and loader binaries are excluded from this repository. This project is independent of Studio Minus and Valve.

@@ -15,14 +15,14 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly:AssemblyTitle("PlayLink Setup")]
+[assembly:AssemblyTitle("PlayLink Manager")]
 [assembly:AssemblyProduct("PlayLink")]
-[assembly:AssemblyVersion("2.4.0.0")]
-[assembly:AssemblyFileVersion("2.4.0.0")]
+[assembly:AssemblyVersion("2.5.0.0")]
+[assembly:AssemblyFileVersion("2.5.0.0")]
 
-static class Setup
+static partial class Setup
 {
-    public const string Version = "2.4.0";
+    public const string Version = "2.5.0";
     const string GameHash = "D27C34AE29805CD1EBC4419F8C6BA3621357C7BA38FF16706FB6E85674DD1D97";
     const string LoaderHash = "F752CE4E838F4C305B9DA1404B6745F2CFF23B8BFD494F79F0C84D0A01F59B46";
     const string Url =
@@ -35,7 +35,7 @@ static class Setup
         using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(bytes))
             .Replace("-", "");
     }
-    static string Locate()
+    internal static string Locate()
     {
         var steam =
             (string)Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath", null) ??
@@ -108,12 +108,12 @@ static class Setup
             (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
             throw new IOException("Refusing to modify linked path " + path);
     }
-    public static void Install(string location, bool remove)
+    static void InstallFiles(string location, bool remove, byte[] payload)
     {
         string game = Path.GetFullPath(location ?? Locate());
         if (!File.Exists(Path.Combine(game, "People Playground.exe")))
             throw new Exception("Choose the folder containing People Playground.exe.");
-        if (Process.GetProcessesByName("People Playground").Length > 0)
+        if (Running(game))
             throw new Exception("Close People Playground and try again.");
         if (!remove && Hash(File.ReadAllBytes(Path.Combine(
                            game, @"People Playground_Data\Managed\Assembly-CSharp.dll"))) != GameHash)
@@ -130,6 +130,8 @@ static class Setup
              File.Exists(Path.Combine(game, Loader)) || Directory.Exists(Path.Combine(game, "BepInEx"))))
             throw new IOException("Existing mod loader or PlayLink folder found. Nothing was overwritten.");
         var files = Package();
+        if (!remove)
+            files[Plugin] = payload;
         var original = new Dictionary<string, byte[]>();
         foreach (var pair in files)
         {
@@ -198,10 +200,23 @@ static class Setup
             {
                 string dir =
                     args.Where(x => x.StartsWith("/game=")).Select(x => x.Substring(6)).FirstOrDefault();
-                Install(dir, args.Contains("/uninstall"));
+                if (args.Contains("/check"))
+                {
+                    var latest = Latest();
+                    if (latest.Number >= new System.Version(Version))
+                        VerifyDownload(latest);
+                }
+                else if (args.Contains("/rollback"))
+                    Restore(dir ?? Locate());
+                else if (args.Contains("/uninstall"))
+                    RemoveMod(dir ?? Locate());
+                else
+                    Update(dir ?? Locate(), args.Contains("/update") ? Latest() : null);
             }
             else
-                Application.Run(new Window());
+                Application.Run(new Window(
+                    args.Where(x => x.StartsWith("/game=")).Select(x => x.Substring(6)).FirstOrDefault(),
+                    args.Contains("/queue")));
             return 0;
         }
         catch (Exception e)
@@ -209,131 +224,5 @@ static class Setup
             Console.Error.WriteLine(e.Message);
             return 1;
         }
-    }
-}
-
-sealed class Window : Form
-{
-    static readonly Color Back = Color.FromArgb(16, 21, 32), Mint = Color.FromArgb(51, 255, 196),
-                          Amber = Color.FromArgb(255, 171, 59), Soft = Color.FromArgb(178, 188, 206);
-    readonly Label state = new Label();
-    readonly Button go = new Button(), browse = new Button();
-    readonly CheckBox remove = new CheckBox();
-    readonly ProgressBar bar = new ProgressBar();
-    string game;
-    bool done, busy;
-    public Window()
-    {
-        Text = "PlayLink Setup";
-        Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-        AutoScaleDimensions = new SizeF(96, 96);
-        AutoScaleMode = AutoScaleMode.Dpi;
-        Font = new Font("Segoe UI", 10);
-        BackColor = Back;
-        ForeColor = Color.White;
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox = false;
-        StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(460, 300);
-        var title = new Label { Text = "PlayLink", Font = new Font("Segoe UI Semibold", 24),
-                                Location = new Point(24, 18), AutoSize = true };
-        var about = new Label { Text = "Play People Playground with a friend  ·  version " + Setup.Version,
-                                ForeColor = Soft, Location = new Point(28, 66), AutoSize = true };
-        state.SetBounds(28, 100, 404, 76);
-        state.Text = "Installs to Mods\\PlayLink in your Steam game. Adds BepInEx with winhttp.dll and " +
-                     "doorstop_config.ini beside the game. Your saves and settings stay in place.";
-        bar.SetBounds(28, 180, 404, 6);
-        bar.Style = ProgressBarStyle.Marquee;
-        bar.Visible = false;
-        remove.Text = "Remove PlayLink from the Steam game";
-        remove.Checked = false;
-        remove.CheckedChanged += delegate
-        {
-            go.Text = remove.Checked ? "Remove" : "Install";
-        };
-        remove.AutoSize = true;
-        remove.Location = new Point(30, 196);
-        Style(go, "Install", 28, 236, 250, Mint);
-        Style(browse, "Choose folder", 290, 236, 142, Amber);
-        browse.Visible = false;
-        go.Click += Go;
-        browse.Click += Browse;
-        AcceptButton = go;
-        Controls.AddRange(new Control[] { title, about, state, bar, remove, go, browse });
-        FormClosing += delegate(object s, FormClosingEventArgs e)
-        {
-            // Wait for the file transaction to finish.
-            if (busy && e.CloseReason == CloseReason.UserClosing)
-                e.Cancel = true;
-        };
-    }
-    static void Style(Button b, string text, int x, int y, int width, Color color)
-    {
-        b.Text = text;
-        b.SetBounds(x, y, width, 42);
-        b.FlatStyle = FlatStyle.Flat;
-        b.FlatAppearance.BorderSize = 0;
-        b.BackColor = color;
-        b.ForeColor = Back;
-        b.Font = new Font("Segoe UI Semibold", 11);
-        b.Cursor = Cursors.Hand;
-    }
-    void Browse(object sender, EventArgs e)
-    {
-        using (var pick = new FolderBrowserDialog())
-        {
-            pick.Description = "Choose the folder that contains People Playground.exe";
-            pick.ShowNewFolderButton = false;
-            if (pick.ShowDialog(this) != DialogResult.OK)
-                return;
-            if (!File.Exists(Path.Combine(pick.SelectedPath, "People Playground.exe")))
-            {
-                state.Text = "People Playground.exe is not in that folder. In Steam, right-click the game, " +
-                             "choose Manage, then " + "Browse local files to find it.";
-                return;
-            }
-            game = pick.SelectedPath;
-            Go(null, null);
-        }
-    }
-    void Go(object sender, EventArgs e)
-    {
-        if (done)
-        {
-            Close();
-            return;
-        }
-        bool uninstall = remove.Checked;
-        Busy(true);
-        state.ForeColor = Color.White;
-        state.Text =
-            uninstall ? "Removing PlayLink..." : "Checking the Steam install and preparing the mod loader...";
-        Task.Factory.StartNew(() => Setup.Install(game, uninstall))
-            .ContinueWith(Finished, TaskScheduler.FromCurrentSynchronizationContext());
-    }
-    void Finished(Task task)
-    {
-        Busy(false);
-        if (task.Exception != null)
-        {
-            state.ForeColor = Amber;
-            state.Text = task.Exception.GetBaseException().Message;
-            go.Text = "Try again";
-            browse.Visible = true;
-            return;
-        }
-        done = true;
-        browse.Visible = remove.Visible = false;
-        state.Text = remove.Checked ? "PlayLink removed. Your settings and saves are unchanged."
-                                    : "Installed. Start People Playground normally in Steam.\n\nBoth " +
-                                          "players open the same map and press F4 to host or join.";
-        go.Text = "Done";
-    }
-    void Busy(bool on)
-    {
-        busy = on;
-        bar.Visible = on;
-        go.Enabled = browse.Enabled = remove.Enabled = !on;
-        UseWaitCursor = on;
     }
 }

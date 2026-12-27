@@ -8,9 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
+[assembly:System.Reflection.AssemblyVersion("2.5.0.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "2.4.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "2.5.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -76,7 +77,7 @@ namespace PlayLink
         string map, status = "Choose a map to play";
         string[] addresses;
         int address;
-        Rect panel = new Rect(-1, 58, 315, 212);
+        Rect panel = new Rect(-1, 58, 315, 241);
         const byte Spawn = 1, Remove = 2, State = 3, Move = 4, Activate = 6;
         bool Host => link != null && link.Host;
         bool Guest => link != null && !link.Host;
@@ -861,6 +862,22 @@ namespace PlayLink
         }
         void Window(int n)
         {
+            if (GUI.Button(new Rect(14, 202, 286, 27), "PlayLink 2.5    /    Manage updates"))
+            {
+                try
+                {
+                    var game = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
+                    var manager = Path.Combine(game, @"Mods\PlayLink\PlayLink-Manager.exe");
+                    if (!File.Exists(manager))
+                        throw new FileNotFoundException();
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                        manager, "/game=\"" + game + "\"") { UseShellExecute = false });
+                }
+                catch (Exception)
+                {
+                    NotificationControllerBehaviour.Show("Open PlayLink Manager from your downloads.");
+                }
+            }
             if (friends != null && Host && link.InLobby && !started)
             {
                 Friends();
