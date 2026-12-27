@@ -1,8 +1,8 @@
 # People Playground Multiplayer Better
 
-**PlayLink 2.9** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
+**PlayLink 2.10** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, drive vehicles, build connections and spawn items in the same scene.
 
-**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.9.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
+**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.10.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
 ## Install once
 
@@ -31,9 +31,9 @@ If joining fails, verify the game version, PlayLink version and Steam login. For
 
 You play as the cursor. Your local cursor stays unchanged. Your partner's cursor is mint for the host and amber for the guest. Steam sessions show the other player's Steam name. LAN uses role labels. Click rings, tool labels and edge arrows show what your partner is doing, even when your cameras differ. F4 reopens the lobby panel. Both players should use matching versions.
 
-Cursor updates run independently of the 50 Hz world stream (falling back to 30 Hz when congested), up to 60 Hz. On Steam (`SteamNetworkingSockets`), button transitions use reliable no-nagle messages and motion uses unreliable no-delay samples. Every sample includes the current grab target. A release, loss of focus or 450 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
+Cursor updates run independently of the world stream (up to 120 Hz on LAN, 65 Hz on Steam, falling back to 30 Hz when congested), up to 133 Hz while actively dragging. On Steam (`SteamNetworkingSockets`), button transitions use reliable no-nagle messages and motion uses unreliable no-delay samples. Every sample includes the current grab target. A release, loss of focus or 450 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
 
-The guest shows the world slightly late, by 18 to 150 ms beyond the network delay, depending on how unevenly packets arrive. That buffer keeps motion continuous on a poor connection. After a stall the guest plays the missed motion back quickly instead of teleporting. Clicks that arrive together are queued and run in order.
+The guest shows the world slightly late, by 12 to 120 ms beyond the network delay, depending on how unevenly packets arrive. That buffer keeps motion continuous on a poor connection. After a stall the guest plays the missed motion back quickly instead of teleporting. Clicks that arrive together are queued and run in order.
 
 ## Play
 

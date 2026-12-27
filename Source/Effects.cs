@@ -9,15 +9,12 @@ namespace PlayLink
     public sealed partial class Session
     {
         const byte Blast = 18, BloodHit = 19, Bolt = 20;
-        const byte ImpactFx = 28, BleedPoint = 29, DismemberFx = 30, DecalFx = 31, DebrisFx = 34;
+        const byte ImpactFx = 28, BleedPoint = 29, DismemberFx = 30, DebrisFx = 34;
         int blasts, bloodHits, bolts;
         bool lit;
-        float effectsDue, fxDue, decalDue, thunderDue, decalCacheDue;
-        int effectBudget, fxBudget, decalBudget, fxSeedCounter;
+        float effectsDue, fxDue, thunderDue;
+        int effectBudget, fxBudget, fxSeedCounter;
         readonly Queue<KeyValuePair<float, Action>> pendingFx = new Queue<KeyValuePair<float, Action>>();
-        readonly Dictionary<string, DecalDescriptor> decalCache =
-            new Dictionary<string, DecalDescriptor>(StringComparer.Ordinal);
-        readonly Dictionary<long, float> recentDecals = new Dictionary<long, float>();
         readonly Dictionary<int, GameObject> hostGorseProjById = new Dictionary<int, GameObject>();
         readonly Dictionary<GameObject, int> hostGorseProjIds = new Dictionary<GameObject, int>();
         struct ReplicaGorseProj
@@ -48,26 +45,12 @@ namespace PlayLink
         static LimbBehaviour activeShotLimb;
         static bool activeShotKillEmitted;
         static FlamethrowerBehaviour activeFlamethrower;
-        DecalControllerBehaviour[] mapDecals;
-        readonly Dictionary<DecalControllerBehaviour, int> mapDecalIndex =
-            new Dictionary<DecalControllerBehaviour, int>();
-#pragma warning disable 612
-        DecalRenderer[] wallDecals;
-        readonly Dictionary<DecalRenderer, int> wallDecalIndex =
-            new Dictionary<DecalRenderer, int>();
-#pragma warning restore 612
-        string mapDecalsId;
         static readonly System.Reflection.FieldInfo
             balloonPoppedField = AccessTools.Field(typeof(BalloonBehaviour), "popped"),
             gorseAliveField = AccessTools.Field(typeof(GorseDroolingBehaviour), "isAlive"),
             androidSparkLimbField = AccessTools.Field(typeof(AndroidSparkCreator), "limb"),
             lightningVerticesField = AccessTools.Field(typeof(SimpleLightningEmitterBehaviour), "vertices"),
-            flameTimeField = AccessTools.Field(typeof(FlamethrowerBehaviour), "time"),
-            decalPositionsField = AccessTools.Field(typeof(DecalControllerBehaviour), "localDecalPositions"),
-#pragma warning disable 612
-            decalRendererLoopField = AccessTools.Field(typeof(DecalRenderer), "LoopIndex"),
-            decalRendererCountField = AccessTools.Field(typeof(DecalRenderer), "CurrentDecalAmount");
-#pragma warning restore 612
+            flameTimeField = AccessTools.Field(typeof(FlamethrowerBehaviour), "time");
         static readonly System.Reflection.MethodInfo
             ionUpdateMethod = AccessTools.Method(typeof(IonThrusterBehaviour), "UpdateEffectState"),
             hoverUpdateMethod = AccessTools.Method(typeof(HoverThrusterBehaviour), "UpdateActivation"),
@@ -82,7 +65,6 @@ namespace PlayLink
             public UnityEngine.Random.State prevState;
             public int seed;
             public byte extra;
-            public int prevCount;
         }
 
         int NextFxSeed()
@@ -96,7 +78,7 @@ namespace PlayLink
         }
 
         static bool IsEffectOp(byte op) =>
-            (op >= Blast && op <= Bolt) || (op >= ImpactFx && op <= DecalFx) || op == DebrisFx;
+            (op >= Blast && op <= Bolt) || (op >= ImpactFx && op <= DismemberFx) || op == DebrisFx;
 
         void PatchEffects(Harmony patch)
         {
@@ -127,19 +109,6 @@ namespace PlayLink
             patch.Patch(AccessTools.Method(typeof(LimbBehaviour), "Crush"),
                         prefix: new HarmonyMethod(typeof(Session), nameof(OnLimbCrush)),
                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterLimbCrush)));
-            patch.Patch(AccessTools.Method(typeof(PhysicalBehaviour), "Decal",
-                                           new[] { typeof(DecalInstruction) }),
-                        prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaDecal)));
-            patch.Patch(AccessTools.Method(typeof(DecalControllerBehaviour), "Decal",
-                                           new[] { typeof(DecalInstruction) }),
-                        prefix: new HarmonyMethod(typeof(Session), nameof(BeforeDecalController)),
-                        postfix: new HarmonyMethod(typeof(Session), nameof(AfterDecalController)));
-#pragma warning disable 612
-            patch.Patch(AccessTools.Method(typeof(DecalRenderer), "Decal",
-                                           new[] { typeof(DecalInstruction) }),
-                        prefix: new HarmonyMethod(typeof(Session), nameof(BeforeWallDecal)),
-                        postfix: new HarmonyMethod(typeof(Session), nameof(AfterWallDecal)));
-#pragma warning restore 612
 
             // Destructible debris & shattering props
             patch.Patch(AccessTools.Method(typeof(DestroyableBehaviour), "Break", new[] { typeof(Vector2) }),
@@ -219,6 +188,7 @@ namespace PlayLink
             PatchIfFound(patch, AccessTools.Method(typeof(TeslaCoilBehaviour), "AffectOpposingNode"),
                          prefix: new HarmonyMethod(typeof(Session), nameof(LocalTools)));
 
+            PatchItemParticles(patch);
             PatchWeapons(patch);
         }
 
@@ -248,89 +218,6 @@ namespace PlayLink
                 fxBudget = 40;
             }
             return fxBudget-- > 0;
-        }
-
-        bool DecalBudget()
-        {
-            if (Time.unscaledTime >= decalDue)
-            {
-                decalDue = Time.unscaledTime + .1f;
-                decalBudget = 64;
-            }
-            return decalBudget-- > 0;
-        }
-
-        static string TransformPath(Transform t)
-        {
-            if (!t)
-                return "";
-            var stack = new List<string>(8);
-            for (var cur = t; cur != null; cur = cur.parent)
-                stack.Add(cur.name);
-            stack.Reverse();
-            return string.Join("/", stack.ToArray());
-        }
-
-        void EnsureMapDecals()
-        {
-            string current = MapLoaderBehaviour.CurrentMap ? MapLoaderBehaviour.CurrentMap.UniqueIdentity : null;
-            if (string.IsNullOrEmpty(current) ||
-                (mapDecalsId == current && mapDecals != null && wallDecals != null))
-                return;
-            mapDecalsId = current;
-            mapDecalIndex.Clear();
-            wallDecalIndex.Clear();
-            var all = UnityEngine.Object.FindObjectsOfType<DecalControllerBehaviour>();
-            var list = new List<KeyValuePair<string, DecalControllerBehaviour>>();
-            for (int i = 0; i < all.Length; i++)
-            {
-                var c = all[i];
-                if (!c || c.GetComponentInParent<SerialiseInstructions>() ||
-                    c.GetComponentInParent<DebrisComponent>() || ids.ContainsKey(c.transform.root.gameObject))
-                    continue;
-                var pos = c.transform.position;
-                string desc = c.DecalDescriptor ? c.DecalDescriptor.name : "";
-                string sortKey = TransformPath(c.transform) + "|" +
-                                 Mathf.RoundToInt(pos.x * 100f).ToString(
-                                     System.Globalization.CultureInfo.InvariantCulture) + "|" +
-                                 Mathf.RoundToInt(pos.y * 100f).ToString(
-                                     System.Globalization.CultureInfo.InvariantCulture) + "|" + desc;
-                list.Add(new KeyValuePair<string, DecalControllerBehaviour>(sortKey, c));
-            }
-            list.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
-            mapDecals = new DecalControllerBehaviour[list.Count];
-            for (int i = 0; i < list.Count; i++)
-            {
-                mapDecals[i] = list[i].Value;
-                mapDecalIndex[list[i].Value] = i;
-            }
-
-#pragma warning disable 612
-            var allWalls = UnityEngine.Object.FindObjectsOfType<DecalRenderer>();
-            var wallList = new List<KeyValuePair<string, DecalRenderer>>();
-            for (int i = 0; i < allWalls.Length; i++)
-            {
-                var w = allWalls[i];
-                if (!w || w.GetComponentInParent<SerialiseInstructions>() ||
-                    w.GetComponentInParent<DebrisComponent>() || ids.ContainsKey(w.transform.root.gameObject))
-                    continue;
-                var pos = w.transform.position;
-                string desc = w.DecalType ? w.DecalType.name : "";
-                string sortKey = TransformPath(w.transform) + "|" +
-                                 Mathf.RoundToInt(pos.x * 100f).ToString(
-                                     System.Globalization.CultureInfo.InvariantCulture) + "|" +
-                                 Mathf.RoundToInt(pos.y * 100f).ToString(
-                                     System.Globalization.CultureInfo.InvariantCulture) + "|" + desc;
-                wallList.Add(new KeyValuePair<string, DecalRenderer>(sortKey, w));
-            }
-            wallList.Sort((a, b) => string.CompareOrdinal(a.Key, b.Key));
-            wallDecals = new DecalRenderer[wallList.Count];
-            for (int i = 0; i < wallList.Count; i++)
-            {
-                wallDecals[i] = wallList[i].Value;
-                wallDecalIndex[wallList[i].Value] = i;
-            }
-#pragma warning restore 612
         }
 
         bool TryLocateChildComponent<T>(T comp, out int id, out int childIndex) where T : Component
@@ -442,25 +329,6 @@ namespace PlayLink
             return false;
         }
 
-        DecalDescriptor ResolveDecal(string name)
-        {
-            if (string.IsNullOrEmpty(name))
-                return null;
-            if (decalCache.TryGetValue(name, out var desc) && desc)
-                return desc;
-            if (Time.unscaledTime < decalCacheDue)
-                return null;
-            decalCacheDue = Time.unscaledTime + 2f;
-            var all = Resources.FindObjectsOfTypeAll<DecalDescriptor>();
-            for (int i = 0; i < all.Length; i++)
-            {
-                var d = all[i];
-                if (d && !string.IsNullOrEmpty(d.name) && !decalCache.ContainsKey(d.name))
-                    decalCache[d.name] = d;
-            }
-            return decalCache.TryGetValue(name, out desc) && desc ? desc : null;
-        }
-
         static bool Fragment(ExplosionCreator.ExplosionParameters __0)
         {
             if (!Online)
@@ -478,6 +346,11 @@ namespace PlayLink
                 return true;
             if (IsReplica)
                 return false;
+            if (activeRayCannon)
+            {
+                activeRayCannonPos = __0;
+                activeRayCannonHit = true;
+            }
             if (__3)
                 Main.EmitBlast(__0, 0, __1 * __2 * 2, __2);
             return true;
@@ -727,175 +600,6 @@ namespace PlayLink
         {
             if (__state.seeded)
                 UnityEngine.Random.state = __state.prevState;
-        }
-
-        static bool BlockReplicaDecal() => !IsReplica || Main.applying;
-
-        static bool BeforeDecalController(DecalControllerBehaviour __instance, DecalInstruction __0,
-                                          out FxSeedState __state)
-        {
-            __state = default;
-            if (IsReplica)
-                return Main.applying;
-            if (!Online || !Main.Host || Main.applying || !__instance || !__0.type ||
-                string.IsNullOrEmpty(__0.type.name))
-                return true;
-            if (!UserPreferenceManager.Current.Decals || __instance.DecalDescriptor != __0.type)
-                return true;
-            var list = decalPositionsField?.GetValue(__instance) as List<Vector2>;
-            __state.prevCount = list != null ? list.Count : -1;
-            __state.prevState = UnityEngine.Random.state;
-            __state.seed = Main.NextFxSeed();
-            __state.seeded = true;
-            UnityEngine.Random.InitState(__state.seed);
-            return true;
-        }
-
-        static void AfterDecalController(DecalControllerBehaviour __instance, DecalInstruction __0,
-                                         FxSeedState __state)
-        {
-            if (!__state.seeded)
-                return;
-            UnityEngine.Random.state = __state.prevState;
-            if (!Online || !Main.Host || Main.applying || !__instance || !__0.type ||
-                string.IsNullOrEmpty(__0.type.name))
-                return;
-            var list = decalPositionsField?.GetValue(__instance) as List<Vector2>;
-            if (list != null && __state.prevCount >= 0 && list.Count <= __state.prevCount)
-                return;
-
-            byte targetKind;
-            int idOrMapIdx, partIdx;
-            Vector2 localPos;
-            var phys = __instance.GetComponent<PhysicalBehaviour>();
-            if (phys && Main.TryLocatePart(phys, out int id, out int idx))
-            {
-                if (!phys.DisplayBloodDecals)
-                    return;
-                targetKind = 0;
-                idOrMapIdx = id;
-                partIdx = idx;
-                localPos = phys.transform.InverseTransformPoint(__0.globalPosition);
-            }
-            else
-            {
-                Main.EnsureMapDecals();
-                if (!Main.mapDecalIndex.TryGetValue(__instance, out int mapIdx))
-                    return;
-                targetKind = 1;
-                idOrMapIdx = mapIdx;
-                partIdx = 0;
-                localPos = __instance.transform.InverseTransformPoint(__0.globalPosition);
-            }
-
-            int qx = Mathf.RoundToInt(Finite(localPos.x, 10000f) * 20f);
-            int qy = Mathf.RoundToInt(Finite(localPos.y, 10000f) * 20f);
-            long key = ((long)targetKind << 60) ^ ((long)(idOrMapIdx & 0xFFFFF) << 40) ^
-                       ((long)(partIdx & 0xFFF) << 28) ^ ((long)(qx & 0x3FFF) << 14) ^ (uint)(qy & 0x3FFF);
-            float now = Time.unscaledTime;
-            if (Main.recentDecals.TryGetValue(key, out float last) && now - last < 0.01f)
-                return;
-            if (!Main.DecalBudget())
-                return;
-            if (Main.recentDecals.Count > 512)
-                Main.recentDecals.Clear();
-            Main.recentDecals[key] = now;
-
-            float size = Mathf.Clamp(Finite(__0.size, 10f), 0.05f, 10f);
-            Color color = __0.colourMultiplier;
-            string name = __0.type.name;
-            int seed = __state.seed;
-            Main.Send(DecalFx, w =>
-                               {
-                                   w.Write(Finite(now, 1e9f));
-                                   w.Write(targetKind);
-                                   w.Write(idOrMapIdx);
-                                   w.Write(partIdx);
-                                   w.Write(name);
-                                   Point(w, localPos);
-                                   w.Write(size);
-                                   w.Write(Finite(color.r, 2f));
-                                   w.Write(Finite(color.g, 2f));
-                                   w.Write(Finite(color.b, 2f));
-                                   w.Write(Finite(color.a, 2f));
-                                   w.Write(seed);
-                               });
-        }
-
-#pragma warning disable 612
-        static bool BeforeWallDecal(DecalRenderer __instance, DecalInstruction __0, out FxSeedState __state)
-#pragma warning restore 612
-        {
-            __state = default;
-            if (IsReplica)
-                return Main.applying;
-            if (!Online || !Main.Host || Main.applying || !__instance || !__0.type ||
-                string.IsNullOrEmpty(__0.type.name))
-                return true;
-            if (__instance.DecalType != __0.type)
-                return true;
-            int prevLoop = decalRendererLoopField != null ? (int)decalRendererLoopField.GetValue(__instance) : -1;
-            int prevCount = decalRendererCountField != null ? (int)decalRendererCountField.GetValue(__instance) : -1;
-            __state.prevCount = (prevCount << 16) ^ (prevLoop & 0xFFFF);
-            __state.prevState = UnityEngine.Random.state;
-            __state.seed = Main.NextFxSeed();
-            __state.seeded = true;
-            UnityEngine.Random.InitState(__state.seed);
-            return true;
-        }
-
-#pragma warning disable 612
-        static void AfterWallDecal(DecalRenderer __instance, DecalInstruction __0, FxSeedState __state)
-#pragma warning restore 612
-        {
-            if (!__state.seeded)
-                return;
-            UnityEngine.Random.state = __state.prevState;
-            if (!Online || !Main.Host || Main.applying || !__instance || !__0.type ||
-                string.IsNullOrEmpty(__0.type.name))
-                return;
-            int curLoop = decalRendererLoopField != null ? (int)decalRendererLoopField.GetValue(__instance) : -1;
-            int curCount = decalRendererCountField != null ? (int)decalRendererCountField.GetValue(__instance) : -1;
-            if (((curCount << 16) ^ (curLoop & 0xFFFF)) == __state.prevCount)
-                return;
-
-            Main.EnsureMapDecals();
-            if (!Main.wallDecalIndex.TryGetValue(__instance, out int wallIdx))
-                return;
-
-            Vector2 worldPos = __0.globalPosition;
-            int qx = Mathf.RoundToInt(Finite(worldPos.x, 10000f) * 20f);
-            int qy = Mathf.RoundToInt(Finite(worldPos.y, 10000f) * 20f);
-            long key = (2L << 60) ^ ((long)(wallIdx & 0xFFFFF) << 40) ^ ((long)(qx & 0x3FFF) << 14) ^
-                       (uint)(qy & 0x3FFF);
-            float now = Time.unscaledTime;
-            if (Main.recentDecals.TryGetValue(key, out float last) && now - last < 0.01f)
-                return;
-            if (!Main.DecalBudget())
-                return;
-            if (Main.recentDecals.Count > 512)
-                Main.recentDecals.Clear();
-            Main.recentDecals[key] = now;
-
-            float size = Mathf.Clamp(Finite(__0.size, 10f), 0.05f, 10f);
-            Color color = __0.colourMultiplier;
-            string name = __0.type.name;
-            int seed = __state.seed;
-            Main.Send(DecalFx, w =>
-                               {
-                                   w.Write(Finite(now, 1e9f));
-                                   w.Write((byte)2);
-                                   w.Write(wallIdx);
-                                   w.Write(0);
-                                   w.Write(name);
-                                   Point(w, worldPos);
-                                   w.Write(size);
-                                   w.Write(Finite(color.r, 2f));
-                                   w.Write(Finite(color.g, 2f));
-                                   w.Write(Finite(color.b, 2f));
-                                   w.Write(Finite(color.a, 2f));
-                                   w.Write(seed);
-                               });
         }
 
         static bool BlockReplicaBreak() => !IsReplica || Main.applying;
@@ -1501,23 +1205,8 @@ namespace PlayLink
                 return true;
             if (IsReplica)
                 return Main.applying;
-            if (Main.Host && __instance && __instance.enabled && __instance.Projectile &&
-                Main.TryLocateChildComponent(__instance, out int id, out int index))
-            {
-                Vector2 pos = __instance.BarrelPosition;
-                Vector2 dir = __instance.BarrelDirection;
-                float shake = __instance.ScreenShakeIntensity;
-                Main.Send(DebrisFx, w =>
-                                    {
-                                        w.Write(Finite(Time.unscaledTime, 1e9f));
-                                        w.Write((byte)21);
-                                        w.Write(id);
-                                        w.Write(index);
-                                        Point(w, pos);
-                                        Point(w, dir);
-                                        w.Write(Finite(shake, 100f));
-                                    });
-            }
+            if (Main.Host && __instance && __instance.enabled && __instance.Projectile)
+                Main.TryEmitRocketLaunch(__instance);
             return true;
         }
 
@@ -1647,7 +1336,10 @@ namespace PlayLink
         void WeatherEffects()
         {
             if (Host && started)
+            {
                 WatchFxStates();
+                WatchItemParticles();
+            }
             if (!storm && MapConfig.Instance)
                 storm = MapConfig.Instance.GetComponentInChildren<WeatherLightningBehaviour>(true);
             if (!storm || !storm.LineRenderer)
@@ -1696,9 +1388,8 @@ namespace PlayLink
 
         void ClearEffects()
         {
+            ClearItemParticles();
             pendingFx.Clear();
-            recentDecals.Clear();
-            decalCache.Clear();
             hostGorseProjById.Clear();
             hostGorseProjIds.Clear();
             foreach (var p in replicaGorseProj.Values)
@@ -1714,14 +1405,9 @@ namespace PlayLink
             activeShotLimb = null;
             activeShotKillEmitted = false;
             activeFlamethrower = null;
-            mapDecals = null;
-            mapDecalIndex.Clear();
-            wallDecals = null;
-            wallDecalIndex.Clear();
-            mapDecalsId = null;
-            blasts = bloodHits = bolts = effectBudget = fxBudget = decalBudget = fxSeedCounter = 0;
+            blasts = bloodHits = bolts = effectBudget = fxBudget = fxSeedCounter = 0;
             fxProjSerial = 0;
-            effectsDue = fxDue = decalDue = thunderDue = decalCacheDue = fxStateDue = waterCacheDue = 0;
+            effectsDue = fxDue = thunderDue = fxStateDue = waterCacheDue = 0;
             lit = false;
         }
 
@@ -1958,95 +1644,6 @@ namespace PlayLink
                                   }
                               });
             }
-            else if (op == DecalFx)
-            {
-                byte targetKind = r.ReadByte();
-                int idOrMapIdx = r.ReadInt32(), partIdx = r.ReadInt32();
-                string descName = r.ReadString();
-                if (descName.Length > 160)
-                    return;
-                var localPos = Point(r);
-                float size = Number(r, 20f);
-                var color = new Color(Number(r, 2f), Number(r, 2f), Number(r, 2f), Number(r, 2f));
-                int seed = r.ReadInt32();
-                QueueFx(time, () =>
-                              {
-                                  if (!UserPreferenceManager.Current.Decals)
-                                      return;
-                                  var desc = ResolveDecal(descName);
-                                  if (!desc)
-                                      return;
-                                  if (targetKind == 0)
-                                  {
-                                      if (!items.TryGetValue(idOrMapIdx, out var x) || partIdx < 0 ||
-                                          partIdx >= x.parts.Length)
-                                          return;
-                                      var phys = x.parts[partIdx];
-                                      if (!phys || !phys.DisplayBloodDecals)
-                                          return;
-                                      Vector2 worldPos = phys.transform.TransformPoint(localPos);
-                                      var instruction = new DecalInstruction(desc, worldPos, color, size);
-                                      var prevState = UnityEngine.Random.state;
-                                      UnityEngine.Random.InitState(seed);
-                                      applying = true;
-                                      try
-                                      {
-                                          phys.gameObject.SendMessage("Decal", instruction,
-                                                                      SendMessageOptions.DontRequireReceiver);
-                                      }
-                                      finally
-                                      {
-                                          applying = false;
-                                          UnityEngine.Random.state = prevState;
-                                      }
-                                  }
-                                  else if (targetKind == 1)
-                                  {
-                                      EnsureMapDecals();
-                                      if (mapDecals == null || idOrMapIdx < 0 || idOrMapIdx >= mapDecals.Length)
-                                          return;
-                                      var ctrl = mapDecals[idOrMapIdx];
-                                      if (!ctrl)
-                                          return;
-                                      Vector2 worldPos = ctrl.transform.TransformPoint(localPos);
-                                      var instruction = new DecalInstruction(desc, worldPos, color, size);
-                                      var prevState = UnityEngine.Random.state;
-                                      UnityEngine.Random.InitState(seed);
-                                      applying = true;
-                                      try
-                                      {
-                                          ctrl.Decal(instruction);
-                                      }
-                                      finally
-                                      {
-                                          applying = false;
-                                          UnityEngine.Random.state = prevState;
-                                      }
-                                  }
-                                  else if (targetKind == 2)
-                                  {
-                                      EnsureMapDecals();
-                                      if (wallDecals == null || idOrMapIdx < 0 || idOrMapIdx >= wallDecals.Length)
-                                          return;
-                                      var wall = wallDecals[idOrMapIdx];
-                                      if (!wall)
-                                          return;
-                                      var instruction = new DecalInstruction(desc, localPos, color, size);
-                                      var prevState = UnityEngine.Random.state;
-                                      UnityEngine.Random.InitState(seed);
-                                      applying = true;
-                                      try
-                                      {
-                                          wall.Decal(instruction);
-                                      }
-                                      finally
-                                      {
-                                          applying = false;
-                                          UnityEngine.Random.state = prevState;
-                                      }
-                                  }
-                              });
-            }
             else if (op == DebrisFx)
             {
                 ReadDebrisEffect(time, r);
@@ -2057,6 +1654,11 @@ namespace PlayLink
         {
             byte kind = r.ReadByte();
             int id = r.ReadInt32(), index = r.ReadInt32();
+            if (kind >= 30)
+            {
+                ReadItemParticleFx(time, kind, id, index, r);
+                return;
+            }
             if (kind == 0)
             {
                 var pos = Point(r);
@@ -2608,8 +2210,6 @@ namespace PlayLink
                                   var al = lasers[index];
                                   if (al.particles)
                                       al.particles.Play();
-                                  if (al.audioSource && al.audioSource.clip)
-                                      al.audioSource.PlayOneShot(al.audioSource.clip);
                               });
             }
             else if (kind == 20)

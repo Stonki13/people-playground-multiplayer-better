@@ -15,9 +15,9 @@ namespace PlayLink
         int intent = -1, intentPart, remoteTool = -1, previousIntent = -1, previousIntentPart,
             previousTool = -1;
         byte buttons, previousButtons;
-        float pointerDue, lastSeen, clickAt = -1, nameDue;
-        Vector2 shownCursor, grabOffset;
-        float turnSpeed, grabAngle, anchorAngle, turn, rotRamp = 1f;
+        float pointerDue, dragMoveDue, lastSeen, clickAt = -1, nameDue;
+        Vector2 shownCursor, grabOffset, lastSentTarget;
+        float turnSpeed, grabAngle, anchorAngle, turn, lastSentTurn, rotRamp = 1f;
         bool controlRot, remoteControlRot;
         sbyte previousTurnDir;
         string remoteName;
@@ -27,20 +27,48 @@ namespace PlayLink
 
         void ResetPointers()
         {
-            turn = turnSpeed = 0;
+            turn = turnSpeed = lastSentTurn = 0;
             rotRamp = 1f;
             controlRot = remoteControlRot = false;
             previousTurnDir = 0;
             hasRemote = false;
             incoming = outgoing = 0;
-            pointerDue = next = nameDue = 0;
-            grabOffset = Vector2.zero;
+            pointerDue = dragMoveDue = next = nameDue = 0;
+            grabOffset = lastSentTarget = Vector2.zero;
             intent = previousIntent = held = remoteTool = previousTool = -1;
             intentPart = previousIntentPart = 0;
             clickAt = -1;
             buttons = previousButtons = 0;
             remoteName = null;
             cursor = shownCursor = Vector2.zero;
+        }
+        internal void FlushGrabPointer(Vector2 p)
+        {
+            if (intent < 0 || !Global.main || !Application.isFocused || blocked ||
+                Global.main.GetPausedMenu() || Global.ActiveUiBlock || DialogBox.IsAnyDialogboxOpen)
+                return;
+            byte bits = Down;
+            if (InputSystem.Held("context"))
+                bits |= Right;
+            if (InputSystem.Held("activateDirect"))
+                bits |= Using;
+            if (InputSystem.Held("snap"))
+                bits |= SnapAngle;
+            Vector2 target = InputSystem.Held("snap")
+                                 ? (Vector2)(Utils.Snap((Vector3)p + WorldGridOffset.Offset,
+                                                        1.2136364f * UserPreferenceManager.Current.GridSnap) -
+                                             WorldGridOffset.Offset)
+                                 : p;
+            previousButtons = bits;
+            previousIntent = intent;
+            previousIntentPart = intentPart;
+            previousTool = mode;
+            previousTurnDir = 0;
+            lastSentTarget = target;
+            lastSentTurn = 0;
+            dragMoveDue = Time.unscaledTime + .0075f;
+            pointerDue = Time.unscaledTime + 1f / 60;
+            SendPointer(target, bits, intent, intentPart, true);
         }
         void TickPointer()
         {
@@ -108,22 +136,29 @@ namespace PlayLink
             bool edge = bits != previousButtons || previousIntent != intent ||
                         previousIntentPart != intentPart || previousTool != mode ||
                         turnDir != previousTurnDir;
-            if (!edge && Time.unscaledTime < pointerDue)
-                return;
-            float period = (bits & Away) != 0 ? .15f : 1f / 60;
-            pointerDue = Mathf.Max(Time.unscaledTime, pointerDue + period);
-            if (edge)
-                pointerDue = Time.unscaledTime + period;
-            previousButtons = bits;
-            previousIntent = intent;
-            previousIntentPart = intentPart;
-            previousTool = mode;
-            previousTurnDir = turnDir;
+            bool dragging = intent >= 0 && (bits & Down) != 0 && (bits & Away) == 0;
             Vector2 target = Global.main.MousePosition;
             if (intent >= 0 && InputSystem.Held("snap"))
                 target = Utils.Snap((Vector3)target + WorldGridOffset.Offset,
                                     1.2136364f * UserPreferenceManager.Current.GridSnap) -
                          WorldGridOffset.Offset;
+            bool moved = dragging && ((target - lastSentTarget).sqrMagnitude > 1e-6f ||
+                                      Mathf.Abs(turn - lastSentTurn) > 1e-2f);
+            if (!edge && !moved && Time.unscaledTime < pointerDue)
+                return;
+            if (!edge && moved && Time.unscaledTime < dragMoveDue)
+                return;
+            float period = (bits & Away) != 0 ? .15f : 1f / 60;
+            dragMoveDue = Time.unscaledTime + .0075f;
+            pointerDue = edge || moved ? Time.unscaledTime + period
+                                       : Mathf.Max(Time.unscaledTime, pointerDue + period);
+            previousButtons = bits;
+            previousIntent = intent;
+            previousIntentPart = intentPart;
+            previousTool = mode;
+            previousTurnDir = turnDir;
+            lastSentTarget = target;
+            lastSentTurn = turn;
             SendPointer(target, bits, intent, intentPart, edge);
         }
         // Reliable edges and fresh samples carry the same complete intent. Reordering cannot resurrect a

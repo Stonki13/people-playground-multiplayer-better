@@ -90,7 +90,6 @@ namespace PlayLink
             dragBody = b;
             dragGesture = activeGesture;
             b.BroadcastMessage("OnPlayerDragStart", SendMessageOptions.DontRequireReceiver);
-            ApplyDraggerForce(b);
         }
         void ApplyDraggerForce(Rigidbody2D b)
         {
@@ -99,7 +98,9 @@ namespace PlayLink
             draggerBody.mass = Mathf.Max(0.01f, b.mass * 10f);
             b.WakeUp();
             Vector2 delta = Vector2.ClampMagnitude(cursor - draggerBody.position, 80f);
-            draggerBody.AddForce(1950f * draggerBody.mass * delta);
+            // Match PPG DragTool.MoveToMouse (Time.deltaTime * 60f * 1950f * mass * delta) at any fixedDeltaTime.
+            float stepScale = Mathf.Clamp(Time.fixedDeltaTime * 60f, 0.5f, 1.5f);
+            draggerBody.AddForce(1950f * stepScale * draggerBody.mass * delta);
             if (delta.sqrMagnitude < 1f)
                 draggerBody.velocity *= 0.9f;
         }

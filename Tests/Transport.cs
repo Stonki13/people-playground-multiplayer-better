@@ -436,6 +436,19 @@ class Check
         }
         Assert(!host.Closed && !client.Closed && host.Ready && client.Ready,
                "KeepAlive (37) prevents 20s lobby timeout");
+        // Verify AudioLoop (38), Drive (39), and WallBloodFx (40) deliver cleanly.
+        host.Send(new byte[] { 38, 1, 0 });
+        SteamClient.SteamId = 2;
+        client.Pump();
+        Assert(client.Receive(out var al) && al[0] == 38, "AudioLoop (38) delivered");
+        client.Send(new byte[] { 39, 1, 0, 0, 0 });
+        SteamClient.SteamId = 1;
+        host.Pump();
+        Assert(host.Receive(out var dr) && dr[0] == 39, "Drive (39) delivered");
+        host.Send(new byte[] { 40, 1, 0 });
+        SteamClient.SteamId = 2;
+        client.Pump();
+        Assert(client.Receive(out var wb) && wb[0] == 40, "WallBloodFx (40) delivered");
         SteamNetworkingSockets.TriggerHostDisconnect();
         SteamClient.SteamId = 1;
         host.Pump();

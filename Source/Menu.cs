@@ -445,7 +445,7 @@ namespace PlayLink
                 {
                     fill = texMintDark;
                     textColor = ColMint;
-                    text = "PlayLink 2.9  •  Main Menu";
+                    text = "PlayLink 2.10  •  Main Menu";
                 }
             }
 
@@ -503,7 +503,7 @@ namespace PlayLink
             DrawBoxBorder(new Rect(0f, 0f, MenuWidth, panel.height), texBg);
             GUI.DrawTexture(new Rect(1f, 1f, MenuWidth - 2f, 36f), texHeader);
             GUI.DrawTexture(new Rect(1f, 37f, MenuWidth - 2f, 1f), texBorder);
-            GUI.Label(new Rect(14f, 1f, 240f, 36f), "PLAYLINK 2.9  •  CO-OP", stTitle);
+            GUI.Label(new Rect(14f, 1f, 240f, 36f), "PLAYLINK 2.10  •  CO-OP", stTitle);
             GUI.Label(new Rect(270f, 1f, 56f, 36f), "F4", stHint);
             if (GUI.Button(new Rect(MenuWidth - 34f, 7f, 24f, 24f), "×", stCloseBtn))
                 show = false;

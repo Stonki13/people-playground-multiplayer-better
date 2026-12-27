@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("2.9.0.0")]
+[assembly:System.Reflection.AssemblyVersion("2.10.0.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "2.9.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "2.10.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -40,7 +40,7 @@ namespace PlayLink
         readonly Queue<byte[]> commands = new Queue<byte[]>();
         readonly Dictionary<PhysicalBehaviour, float> continuousTargets =
             new Dictionary<PhysicalBehaviour, float>();
-        bool warnedBusy;
+        bool warnedBusy, fixedStepped;
         // Preserve guest command ordering while draining immediately without artificial throttling.
         void Incoming(byte[] frame)
         {
@@ -55,7 +55,7 @@ namespace PlayLink
             if (!started || !InMap)
                 return;
             if (Host && (op == Spawn || op == Activate || op == Connect || op == Paste || op == Cut ||
-                         op == Edit || op == Remove))
+                         op == Edit || op == Remove || op == Drive))
             {
                 if (commands.Count < 64)
                     commands.Enqueue(frame);
@@ -144,6 +144,7 @@ namespace PlayLink
             var patch = new Harmony("playlink.coop");
             PatchWorld(patch);
             PatchAudio(patch);
+            PatchWallBlood(patch);
             patch.Patch(AccessTools.Method(typeof(CatalogBehaviour), "Spawn",
                                            new[] { typeof(SpawnableAsset), typeof(bool) }),
                         prefix: new HarmonyMethod(typeof(Session), nameof(Intercept)));
@@ -451,6 +452,14 @@ namespace PlayLink
             }
             try
             {
+                ResetWallBlood();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink ResetMapSession ResetWallBlood: " + e.Message);
+            }
+            try
+            {
                 if (Guest && Global.main)
                     foreach (var x in items.Values)
                         if (x.root)
@@ -464,6 +473,7 @@ namespace PlayLink
             ids.Clear();
             commands.Clear();
             continuousTargets.Clear();
+            ResetGuestDrive();
             ClearTimeline();
             started = false;
             peerMapReady = false;
@@ -473,6 +483,7 @@ namespace PlayLink
             held = -1;
             serial = 0;
             warnedBusy = false;
+            fixedStepped = false;
             try
             {
                 if (Global.main)
@@ -774,8 +785,12 @@ namespace PlayLink
                     w.Write((bool)b);
                     if (!b)
                         continue;
-                    Point(w, b.position);
-                    w.Write(Finite(Mathf.Repeat(b.rotation, 360f), 360f));
+                    bool useTransform = !x.first && !Global.main.Paused &&
+                                        b.bodyType == RigidbodyType2D.Dynamic &&
+                                        b.interpolation != RigidbodyInterpolation2D.None;
+                    Point(w, useTransform ? (Vector2)b.transform.position : b.position);
+                    w.Write(Finite(Mathf.Repeat(useTransform ? b.transform.eulerAngles.z : b.rotation, 360f),
+                                   360f));
                     var p = x.parts[i];
                     var limb = x.limbs[i];
                     var circ = limb ? limb.CirculationBehaviour : null;
@@ -1115,6 +1130,11 @@ namespace PlayLink
                     ApplyEdit(r);
                     return;
                 }
+                if (op == Drive && Host)
+                {
+                    ApplyDrive(r);
+                    return;
+                }
                 if (op == Cleared && Guest)
                 {
                     RunClear((ActionId)r.ReadByte());
@@ -1145,6 +1165,11 @@ namespace PlayLink
                     if (IsAudioOp(op))
                     {
                         ReadAudio(op, r);
+                        return;
+                    }
+                    if (IsWallBloodOp(op))
+                    {
+                        ReadWallBlood(op, r);
                         return;
                     }
                     if (op >= Shot && op <= Damage)
@@ -1252,7 +1277,7 @@ namespace PlayLink
                         nextAuto = Time.time + launcher.AutomaticInterval;
                     }
                     else if (target.parts[index])
-                        target.parts[index].ForceSendUse();
+                        SendDirectUse(target.parts[index]);
                 }
                 else if (op == Remove)
                 {
@@ -1277,6 +1302,7 @@ namespace PlayLink
                 controlRot = false;
                 intent = id;
                 intentPart = index;
+                FlushGrabPointer(p);
                 return;
             }
             Send(action == "delete" ? Remove : Activate, w =>
@@ -1290,6 +1316,7 @@ namespace PlayLink
             if (!focused)
             {
                 intent = startId = -1;
+                StopGuestDriveInput();
                 if (started && Global.main)
                     SendPointer(Global.main.MousePosition, Away, -1, 0, true);
             }
@@ -1321,8 +1348,12 @@ namespace PlayLink
         }
         void FixedUpdate()
         {
-            if (Host && started && InMap && !Global.main.Paused)
-                FixedDragger();
+            if (Host && started && InMap)
+            {
+                fixedStepped = true;
+                if (!Global.main.Paused)
+                    FixedDragger();
+            }
         }
         void Update()
         {
@@ -1498,18 +1529,15 @@ namespace PlayLink
                     }
                 }
                 if (Guest)
+                {
                     Controls();
+                    TickGuestDrive();
+                }
                 WeatherEffects();
                 TickPointer();
+                TickAudio();
+                TickWallBlood();
                 AnimatePointer();
-                if (!Host || Time.frameCount == clearedFrame || Time.unscaledTime < next)
-                    return;
-                next = Mathf.Max(next + (link.SteamCongested ? 1f / 30 : 1f / 50), Time.unscaledTime);
-                Scan();
-                WatchGuns();
-                SendViews();
-                WatchWounds();
-                Send(State, Snapshot, true);
             }
             catch (Exception e)
             {
@@ -1519,7 +1547,42 @@ namespace PlayLink
         }
         void LateUpdate()
         {
-            if (Guest && started && InMap)
+            if (!started || !InMap)
+                return;
+            if (Host && peerMapReady)
+            {
+                if (Time.frameCount == clearedFrame)
+                    return;
+                bool paused = Global.main.Paused;
+                float now = Time.unscaledTime;
+                if (now < next)
+                    return;
+                // Sample after Update + FixedUpdate + Rigidbody2D interpolation so moving objects
+                // carry smoothly interpolated render poses aligned to Time.unscaledTime (no 50-vs-60 Hz
+                // beat-frequency micro-stutter).
+                bool activeDrag = held >= 0;
+                float interval = link.SteamCongested ? 1f / 30f
+                               : (!link.Steam ? 1f / 120f : 1f / 65f);
+                if (paused && !activeDrag && !fixedStepped && now < next + 0.05f)
+                    return;
+                fixedStepped = false;
+                next = now + interval;
+                try
+                {
+                    Scan();
+                    WatchGuns();
+                    SendViews();
+                    WatchWounds();
+                    Send(State, Snapshot, true);
+                }
+                catch (Exception e)
+                {
+                    Logger.LogError(e);
+                    End("Sync failed • reconnect from Main Menu");
+                }
+                return;
+            }
+            if (Guest)
             {
                 RenderWorld();
                 DrawViews();

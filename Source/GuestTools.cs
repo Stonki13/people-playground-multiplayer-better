@@ -10,7 +10,47 @@ namespace PlayLink
 {
     public sealed partial class Session
     {
-        const byte Edit = 21, Cleared = 22;
+        const byte Edit = 21, Cleared = 22, Drive = 39;
+        static readonly string[] driveActions = {
+            "driveLeft", "driveRight", "driveShoot",
+            "driveExtra1", "driveExtra2", "driveExtra3", "driveExtra4"
+        };
+        readonly HashSet<DrivableBehaviour> guestDriving = new HashSet<DrivableBehaviour>();
+        readonly Dictionary<DrivableBehaviour, byte> pendingDriveDown =
+            new Dictionary<DrivableBehaviour, byte>();
+        readonly Dictionary<DrivableBehaviour, byte> pendingDriveUp =
+            new Dictionary<DrivableBehaviour, byte>();
+        byte guestDriveHeld, guestSentDriveHeld;
+        bool suppressDriveSync;
+        static bool inGuestDriveTick;
+        static DrivableBehaviour activeGuestDrivable;
+        struct DriveScope
+        {
+            public bool active, mouse;
+            public bool prevIn;
+            public DrivableBehaviour prevDriv;
+            public Vector3 prevMouse;
+        }
+        static readonly FieldInfo carDrivableField = AccessTools.Field(typeof(CarBehaviour), "Drivable"),
+                                  vehicleDrivableField =
+                                      AccessTools.Field(typeof(VehicleBehaviour), "Drivable"),
+                                  ebikeDrivableField = AccessTools.Field(typeof(EBikeBehaviour), "Drivable"),
+                                  hovercarDrivableField =
+                                      AccessTools.Field(typeof(HovercarBehaviour), "Drivable"),
+                                  tankDrivableField =
+                                      AccessTools.Field(typeof(TankBarrelBehaviour), "Drivable"),
+                                  ceilingDrivableField =
+                                      AccessTools.Field(typeof(CeilingTurretBehaviour), "Drivable"),
+                                  gatlingDrivableField =
+                                      AccessTools.Field(typeof(GatlingTurretBehaviour), "Drivable"),
+                                  laserDrivableField =
+                                      AccessTools.Field(typeof(LaserTurretBehaviour), "Drivable"),
+                                  sentryDrivableField =
+                                      AccessTools.Field(typeof(SentryTurretBehaviour), "Drivable"),
+                                  sentryGunBehaviourField =
+                                      AccessTools.Field(typeof(SentryTurretGunBehaviour), "sentryBehaviour"),
+                                  pointerDrivableField =
+                                      AccessTools.Field(typeof(PointerBehaviour), "Drivable");
         enum ActionId : byte
         {
             All,
@@ -73,6 +113,380 @@ namespace PlayLink
                 AccessTools.Method(typeof(ObjectStateConverter), "Convert",
                                    new[] { typeof(IEnumerable<ObjectState>), typeof(Vector3), typeof(bool) }),
                 prefix: new HarmonyMethod(typeof(Session), nameof(PasteOnHost)));
+            PatchDriving(patch);
+        }
+        static void PatchDriving(Harmony patch)
+        {
+            var driveSync = new HarmonyMethod(typeof(Session), nameof(OnGuestDriveChanged));
+            patch.Patch(AccessTools.Method(typeof(DrivableManager), "StartDriving"), postfix: driveSync);
+            patch.Patch(AccessTools.Method(typeof(DrivableManager), "StopDriving"), postfix: driveSync);
+            patch.Patch(AccessTools.Method(typeof(DrivableManager), "StopDrivingAll"), postfix: driveSync);
+            patch.Patch(AccessTools.PropertyGetter(typeof(DrivableBehaviour), "IsBeingDriven"),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(GuestIsDriving)));
+            patch.Patch(AccessTools.PropertyGetter(typeof(DrivableBehaviour), "ShouldRespondToInput"),
+                        postfix: new HarmonyMethod(typeof(Session), nameof(GuestShouldRespond)));
+            patch.Patch(AccessTools.PropertyGetter(typeof(DrivableInput), "IsHeld"),
+                        prefix: new HarmonyMethod(typeof(Session), nameof(GuestDriveIsHeld)));
+            patch.Patch(AccessTools.PropertyGetter(typeof(DrivableInput), "IsPressed"),
+                        prefix: new HarmonyMethod(typeof(Session), nameof(GuestDriveIsPressed)));
+            patch.Patch(AccessTools.PropertyGetter(typeof(DrivableInput), "IsReleased"),
+                        prefix: new HarmonyMethod(typeof(Session), nameof(GuestDriveIsReleased)));
+            var enterDrive = new HarmonyMethod(typeof(Session), nameof(EnterDriveScope));
+            var exitDrive = new HarmonyMethod(typeof(Session), nameof(ExitDriveScope));
+            var enterAimDrive = new HarmonyMethod(typeof(Session), nameof(EnterAimDriveScope));
+            void HookDrive(Type t, string method, bool aim = false)
+            {
+                var m = AccessTools.Method(t, method);
+                if (m != null)
+                    patch.Patch(m, prefix: aim ? enterAimDrive : enterDrive, finalizer: exitDrive);
+            }
+            HookDrive(typeof(CarBehaviour), "Update");
+            HookDrive(typeof(CarBehaviour), "FixedUpdate");
+            HookDrive(typeof(VehicleBehaviour), "Update");
+            HookDrive(typeof(VehicleBehaviour), "FixedUpdate");
+            HookDrive(typeof(EBikeBehaviour), "FixedUpdate");
+            HookDrive(typeof(HovercarBehaviour), "RespondToDriver");
+            HookDrive(typeof(TankBarrelBehaviour), "Update", true);
+            HookDrive(typeof(TankBarrelBehaviour), "FixedUpdate", true);
+            HookDrive(typeof(CeilingTurretBehaviour), "Update", true);
+            HookDrive(typeof(GatlingTurretBehaviour), "Update", true);
+            HookDrive(typeof(LaserTurretBehaviour), "Update", true);
+            HookDrive(typeof(LaserTurretBehaviour), "FixedUpdate", true);
+            HookDrive(typeof(SentryTurretBehaviour), "FixedUpdate", true);
+            HookDrive(typeof(SentryTurretGunBehaviour), "Update", true);
+            HookDrive(typeof(SentryTurretGunBehaviour), "FixedUpdate", true);
+            HookDrive(typeof(PointerBehaviour), "FixedUpdate", true);
+        }
+        static DrivableBehaviour ExtractDrivable(object instance)
+        {
+            if (instance is CarBehaviour)
+                return (DrivableBehaviour)carDrivableField.GetValue(instance);
+            if (instance is VehicleBehaviour)
+                return (DrivableBehaviour)vehicleDrivableField.GetValue(instance);
+            if (instance is EBikeBehaviour)
+                return (DrivableBehaviour)ebikeDrivableField.GetValue(instance);
+            if (instance is HovercarBehaviour)
+                return (DrivableBehaviour)hovercarDrivableField.GetValue(instance);
+            if (instance is TankBarrelBehaviour)
+                return (DrivableBehaviour)tankDrivableField.GetValue(instance);
+            if (instance is CeilingTurretBehaviour)
+                return (DrivableBehaviour)ceilingDrivableField.GetValue(instance);
+            if (instance is GatlingTurretBehaviour)
+                return (DrivableBehaviour)gatlingDrivableField.GetValue(instance);
+            if (instance is LaserTurretBehaviour)
+                return (DrivableBehaviour)laserDrivableField.GetValue(instance);
+            if (instance is SentryTurretBehaviour)
+                return (DrivableBehaviour)sentryDrivableField.GetValue(instance);
+            if (instance is SentryTurretGunBehaviour)
+            {
+                var sentry = (SentryTurretBehaviour)sentryGunBehaviourField.GetValue(instance);
+                return sentry ? (DrivableBehaviour)sentryDrivableField.GetValue(sentry) : null;
+            }
+            if (instance is PointerBehaviour)
+                return (DrivableBehaviour)pointerDrivableField.GetValue(instance);
+            return null;
+        }
+        bool HostIsDriving(DrivableBehaviour d) =>
+            d && Global.main && Global.main.DrivableManager != null &&
+            Global.main.DrivableManager.IsDriving(d);
+        static int DriveBit(string actionKey) => Array.IndexOf(driveActions, actionKey);
+        static void GuestIsDriving(DrivableBehaviour __instance, ref bool __result)
+        {
+            if (!__result && Online && Main.Host && Main.guestDriving.Contains(__instance))
+                __result = true;
+        }
+        static void GuestShouldRespond(DrivableBehaviour __instance, ref bool __result)
+        {
+            if (!__result && Online && Main.Host && Main.guestDriving.Contains(__instance) &&
+                !Main.HostIsDriving(__instance))
+                __result = true;
+        }
+        static bool GuestDriveIsHeld(ref DrivableInput __instance, ref bool __result)
+        {
+            if (!inGuestDriveTick)
+                return true;
+            int bit = DriveBit(__instance.ActionKey);
+            __result = bit >= 0 && (Main.guestDriveHeld & (1 << bit)) != 0;
+            return false;
+        }
+        static bool GuestDriveIsPressed(ref DrivableInput __instance, ref bool __result)
+        {
+            if (!inGuestDriveTick)
+                return true;
+            int bit = DriveBit(__instance.ActionKey);
+            if (bit < 0 || !activeGuestDrivable ||
+                !Main.pendingDriveDown.TryGetValue(activeGuestDrivable, out byte mask))
+            {
+                __result = false;
+                return false;
+            }
+            byte flag = (byte)(1 << bit);
+            if ((mask & flag) == 0)
+            {
+                __result = false;
+                return false;
+            }
+            Main.pendingDriveDown[activeGuestDrivable] = (byte)(mask & ~flag);
+            __result = true;
+            return false;
+        }
+        static bool GuestDriveIsReleased(ref DrivableInput __instance, ref bool __result)
+        {
+            if (!inGuestDriveTick)
+                return true;
+            int bit = DriveBit(__instance.ActionKey);
+            if (bit < 0 || !activeGuestDrivable ||
+                !Main.pendingDriveUp.TryGetValue(activeGuestDrivable, out byte mask))
+            {
+                __result = false;
+                return false;
+            }
+            byte flag = (byte)(1 << bit);
+            if ((mask & flag) == 0)
+            {
+                __result = false;
+                return false;
+            }
+            Main.pendingDriveUp[activeGuestDrivable] = (byte)(mask & ~flag);
+            __result = true;
+            return false;
+        }
+        static void EnterDriveScope(object __instance, out DriveScope __state) =>
+            EnterDriveScopeInternal(__instance, false, out __state);
+        static void EnterAimDriveScope(object __instance, out DriveScope __state) =>
+            EnterDriveScopeInternal(__instance, true, out __state);
+        static void EnterDriveScopeInternal(object __instance, bool aim, out DriveScope state)
+        {
+            state = default;
+            if (!Online || !Main.Host || Main.guestDriving.Count == 0)
+                return;
+            var d = ExtractDrivable(__instance);
+            if (!d || !Main.guestDriving.Contains(d) || Main.HostIsDriving(d))
+                return;
+            state.active = true;
+            state.prevIn = inGuestDriveTick;
+            state.prevDriv = activeGuestDrivable;
+            inGuestDriveTick = true;
+            activeGuestDrivable = d;
+            if (aim && Global.main && Main.hasRemote)
+            {
+                state.mouse = true;
+                state.prevMouse = Global.main.MousePosition;
+                Global.main.MousePosition = new Vector3(Main.cursor.x, Main.cursor.y, state.prevMouse.z);
+            }
+        }
+        static Exception ExitDriveScope(DriveScope __state, Exception __exception)
+        {
+            if (__state.active)
+            {
+                if (__state.mouse && Global.main)
+                    Global.main.MousePosition = __state.prevMouse;
+                inGuestDriveTick = __state.prevIn;
+                activeGuestDrivable = __state.prevDriv;
+            }
+            return __exception;
+        }
+        static void OnGuestDriveChanged()
+        {
+            if (!IsReplica || Main.suppressDriveSync || Main.link == null || !Main.link.Ready)
+                return;
+            Main.SyncGuestDrivables();
+        }
+        void SyncGuestDrivables()
+        {
+            if (!Guest || !started || link == null || !link.Ready || !Global.main ||
+                Global.main.DrivableManager == null)
+                return;
+            var list = new List<int>();
+            foreach (var d in Global.main.DrivableManager.CurrentlyDriving)
+            {
+                if (!d)
+                    continue;
+                var p = d.GetComponent<PhysicalBehaviour>() ?? d.GetComponentInChildren<PhysicalBehaviour>();
+                if (Identify(p, out int id, out int index))
+                {
+                    list.Add(id);
+                    list.Add(index);
+                }
+                if (list.Count >= 256)
+                    break;
+            }
+            if (list.Count == 0)
+                guestSentDriveHeld = 0;
+            Send(Drive, w =>
+                        {
+                            w.Write((byte)0);
+                            w.Write((ushort)(list.Count / 2));
+                            for (int i = 0; i < list.Count; i++)
+                                w.Write(list[i]);
+                        });
+        }
+        void TickGuestDrive()
+        {
+            if (!Guest || !Global.main || Global.main.DrivableManager == null ||
+                Global.main.DrivableManager.DrivingCount == 0)
+                return;
+            byte heldMask = 0, downMask = 0;
+            bool allow = Application.isFocused && !blocked && !Global.main.GetPausedMenu() &&
+                         !Global.ActiveUiBlock && !DialogBox.IsAnyDialogboxOpen;
+            if (allow)
+            {
+                for (int i = 0; i < driveActions.Length; i++)
+                {
+                    byte bit = (byte)(1 << i);
+                    if (InputSystem.Held(driveActions[i]))
+                        heldMask |= bit;
+                    if (InputSystem.Down(driveActions[i]))
+                        downMask |= bit;
+                }
+            }
+            if (heldMask == guestSentDriveHeld && downMask == 0)
+                return;
+            byte upMask = (byte)(guestSentDriveHeld & ~heldMask);
+            guestSentDriveHeld = heldMask;
+            Send(Drive, w =>
+                        {
+                            w.Write((byte)1);
+                            w.Write(heldMask);
+                            w.Write(downMask);
+                            w.Write(upMask);
+                        });
+        }
+        void StopGuestDriveInput()
+        {
+            if (!Guest || guestSentDriveHeld == 0 || link == null || !link.Ready)
+                return;
+            byte upMask = guestSentDriveHeld;
+            guestSentDriveHeld = 0;
+            Send(Drive, w =>
+                        {
+                            w.Write((byte)1);
+                            w.Write((byte)0);
+                            w.Write((byte)0);
+                            w.Write(upMask);
+                        });
+        }
+        void ApplyDrive(BinaryReader r)
+        {
+            byte sub = r.ReadByte();
+            if (sub == 0)
+            {
+                int count = r.ReadUInt16();
+                if (count > 128)
+                    throw new IOException();
+                var nextSet = new HashSet<DrivableBehaviour>();
+                for (int i = 0; i < count; i++)
+                {
+                    int id = r.ReadInt32(), index = r.ReadInt32();
+                    if (!Body(id, index, out var body))
+                        continue;
+                    var d = body.GetComponent<DrivableBehaviour>() ??
+                            body.GetComponentInParent<DrivableBehaviour>();
+                    if (d)
+                        nextSet.Add(d);
+                }
+                List<DrivableBehaviour> removed = null;
+                foreach (var d in guestDriving)
+                    if (!d || !nextSet.Contains(d))
+                        (removed ?? (removed = new List<DrivableBehaviour>())).Add(d);
+                if (removed != null)
+                {
+                    for (int i = 0; i < removed.Count; i++)
+                    {
+                        var d = removed[i];
+                        guestDriving.Remove(d);
+                        pendingDriveDown.Remove(d);
+                        pendingDriveUp.Remove(d);
+                        if (d && !HostIsDriving(d))
+                            d.OnDriveEnd?.Invoke();
+                    }
+                }
+                foreach (var d in nextSet)
+                {
+                    if (!guestDriving.Add(d))
+                        continue;
+                    if (!HostIsDriving(d))
+                        d.OnDriveStart?.Invoke();
+                }
+                if (guestDriving.Count == 0)
+                {
+                    guestDriveHeld = 0;
+                    pendingDriveDown.Clear();
+                    pendingDriveUp.Clear();
+                }
+                return;
+            }
+            if (sub == 1)
+            {
+                byte heldMask = r.ReadByte();
+                byte downMask = r.ReadByte();
+                byte upMask = r.BaseStream.Position < r.BaseStream.Length ? r.ReadByte() : (byte)0;
+                guestDriveHeld = heldMask;
+                if (downMask != 0 || upMask != 0)
+                {
+                    foreach (var d in guestDriving)
+                    {
+                        if (!d)
+                            continue;
+                        if (downMask != 0)
+                        {
+                            pendingDriveDown.TryGetValue(d, out byte curDown);
+                            pendingDriveDown[d] = (byte)(curDown | downMask);
+                        }
+                        if (upMask != 0)
+                        {
+                            pendingDriveUp.TryGetValue(d, out byte curUp);
+                            pendingDriveUp[d] = (byte)(curUp | upMask);
+                        }
+                    }
+                }
+            }
+        }
+        void ResetGuestDrive()
+        {
+            if (Guest && Global.main && Global.main.DrivableManager != null)
+            {
+                suppressDriveSync = true;
+                try
+                {
+                    Global.main.DrivableManager.StopDrivingAll();
+                }
+                finally
+                {
+                    suppressDriveSync = false;
+                }
+            }
+            guestSentDriveHeld = 0;
+            guestDriveHeld = 0;
+            inGuestDriveTick = false;
+            activeGuestDrivable = null;
+            pendingDriveDown.Clear();
+            pendingDriveUp.Clear();
+            if (guestDriving.Count > 0)
+            {
+                var prev = guestDriving.ToArray();
+                guestDriving.Clear();
+                for (int i = 0; i < prev.Length; i++)
+                {
+                    var d = prev[i];
+                    if (d && !HostIsDriving(d))
+                        d.OnDriveEnd?.Invoke();
+                }
+            }
+        }
+        // Match ToolControllerBehaviour.HandleIndirectInteraction and DragTool.OnHold: send only
+        // direct channel 0 (Green). Calling ForceSendUse blasts AllChannels {0, 1, 2}, which turns
+        // CarBehaviour ON (0), reverses gear (1), and immediately turns it right back OFF (2).
+        static void SendDirectUse(PhysicalBehaviour p)
+        {
+            if (!p || p.isDisintegrated)
+                return;
+            var prop = new ActivationPropagation(true, ActivationPropagation.Green, p.gameObject)
+            {
+                Target = p.gameObject
+            };
+            Utils.Activations.SendOnce(prop, p);
+            p.gameObject.BroadcastMessage("Use", prop, SendMessageOptions.DontRequireReceiver);
         }
         static bool UseNativeSelection(ToolControllerBehaviour __instance) =>
             !IsReplica || (Main.mode < 0 && __instance.CurrentTool is DragTool);
@@ -311,7 +725,8 @@ namespace PlayLink
                                       List<GameObject> ___dynamicButtons)
         {
             if (!IsReplica || ___dynamicButtons == null || ___dynamicButtons.Count == 0 ||
-                string.IsNullOrEmpty(__0.Identity) || __0.Identity == "inspectLimb")
+                string.IsNullOrEmpty(__0.Identity) || __0.Identity == "inspectLimb" ||
+                __0.Identity == "drive")
                 return;
             var go = ___dynamicButtons[___dynamicButtons.Count - 1];
             if (!go)
@@ -458,6 +873,7 @@ namespace PlayLink
             contextWire = 0;
             resizingBodies.Clear();
             continuousTargets.Clear();
+            ResetGuestDrive();
             SelectionController.Main.ClearSelection();
             SelectionController.Main.SetHovering(null);
             ClearEffects();
@@ -705,7 +1121,7 @@ namespace PlayLink
                                            SendMessageOptions.DontRequireReceiver);
                         break;
                     case ActionId.Use:
-                        p.ForceSendUse();
+                        SendDirectUse(p);
                         break;
                     case ActionId.Ignite:
                         if (p.FinalFlammability <= float.Epsilon)

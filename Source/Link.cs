@@ -170,8 +170,10 @@ namespace PlayLink
         }
         static void Write(Stream s, byte[] data)
         {
-            s.Write(BitConverter.GetBytes(data.Length), 0, 4);
-            s.Write(data, 0, data.Length);
+            var packet = new byte[data.Length + 4];
+            Buffer.BlockCopy(BitConverter.GetBytes(data.Length), 0, packet, 0, 4);
+            Buffer.BlockCopy(data, 0, packet, 4, data.Length);
+            s.Write(packet, 0, packet.Length);
         }
         public bool Receive(out byte[] data) => inbox.TryDequeue(out data);
         public bool Closed => stopped;
