@@ -14,6 +14,7 @@ static partial class Setup
 {
     const string Repo = "Stonki13/people-playground-multiplayer-better";
     const string Asset = "PlayLink-27681857.dll";
+    const string ManagerAsset = "PlayLink-Manager.exe";
     internal const string Manager = Mod + "PlayLink-Manager.exe";
     const string Backup = Mod + "previous.bin";
     const string LegacyHash = "543C8A3F9E272FB95974BDB8FD9BB91DB5C7C88A56E3F13F353F87FE637154C0";
@@ -90,26 +91,31 @@ static partial class Setup
         return Parse(Encoding.UTF8.GetString(
             Fetch("https://api.github.com/repos/" + Repo + "/releases/latest", 1024 * 1024)));
     }
-    static Download FileFor(Release release)
+    static Download AssetByName(Release release, string assetName)
     {
-        var file = (release.assets ?? new Download[0]).SingleOrDefault(x => x.name == Asset);
+        var file = (release.assets ?? new Download[0]).SingleOrDefault(x => x.name == assetName);
         if (file == null || file.size <= 0 || file.size > 8388608 ||
             !Regex.IsMatch(file.digest ?? "", @"\Asha256:[0-9a-f]{64}\z"))
-            throw new IOException("No verified update for this game build. Check the release notes.");
+            throw new IOException("No verified update for " + assetName + ". Check the release notes.");
         return file;
     }
-    internal static void VerifyBytes(Release release, byte[] data)
+    static Download FileFor(Release release)
     {
-        var file = FileFor(release);
+        return AssetByName(release, Asset);
+    }
+    internal static void VerifyBytes(Release release, byte[] data, string assetName = Asset)
+    {
+        var file = AssetByName(release, assetName);
         if (file.size != data.Length || file.digest != "sha256:" + Hash(data).ToLowerInvariant())
             throw new IOException("Download checksum mismatch. The current version was kept.");
     }
-    internal static byte[] VerifyDownload(Release release)
+    internal static byte[] VerifyDownload(Release release, string assetName = Asset)
     {
-        var file = FileFor(release);
+        var file = AssetByName(release, assetName);
         var bytes = Fetch(
-            "https://github.com/" + Repo + "/releases/download/" + release.tag_name + "/" + Asset, file.size);
-        VerifyBytes(release, bytes);
+            "https://github.com/" + Repo + "/releases/download/" + release.tag_name + "/" + assetName,
+            file.size);
+        VerifyBytes(release, bytes, assetName);
         return bytes;
     }
     internal static bool Running(string game)
@@ -165,8 +171,17 @@ static partial class Setup
                 Path.Combine(game, @"People Playground_Data\Managed\Assembly-CSharp.dll"))) != GameHash)
             throw new IOException("Select the Steam folder for People Playground build 27681857.");
         foreach (string sub in new[] { "Mods", Mod, Mod + "plugins", Mod + "core", Marker, Plugin, Backup,
-                                       Manager, Mod + "README.md", Loader, Ini })
+                                       Manager, Manager + ".old", Mod + "README.md", Loader, Ini })
             CheckPath(Path.Combine(game, sub));
+        try
+        {
+            var oldMgr = Path.Combine(game, Manager + ".old");
+            if (File.Exists(oldMgr))
+                File.Delete(oldMgr);
+        }
+        catch
+        {
+        }
         if (File.Exists(Path.Combine(game, Manager)) &&
             FileVersionInfo.GetVersionInfo(Path.Combine(game, Manager)).ProductName != "PlayLink")
             throw new IOException("Unexpected file at the manager path.");
@@ -215,6 +230,58 @@ static partial class Setup
                 return;
         }
         AtomicWrite(target, File.ReadAllBytes(self));
+    }
+    static void UpdateManager(string game, Release release)
+    {
+        if (release == null || !(release.assets ?? new Download[0]).Any(x => x.name == ManagerAsset))
+        {
+            KeepManager(game);
+            return;
+        }
+        var target = Path.Combine(game, Manager);
+        var expected = new SemVer(release.Number.Major, release.Number.Minor, release.Number.Build, 0);
+        if (File.Exists(target))
+        {
+            var local = FileVersionInfo.GetVersionInfo(target);
+            if (local.ProductName != "PlayLink")
+                throw new IOException("Manager file conflict. Nothing was replaced.");
+            if (new SemVer(local.FileVersion) >= expected)
+                return;
+        }
+        var bytes = VerifyDownload(release, ManagerAsset);
+        var stage = Stage(Path.GetDirectoryName(target), bytes);
+        try
+        {
+            var info = FileVersionInfo.GetVersionInfo(stage);
+            if (info.ProductName != "PlayLink" || new SemVer(info.FileVersion) != expected)
+                throw new IOException("Manager version does not match the release.");
+            string self = Assembly.GetExecutingAssembly().Location;
+            if (String.Equals(target, self, StringComparison.OrdinalIgnoreCase))
+            {
+                var old = target + ".old";
+                if (File.Exists(old))
+                    File.Delete(old);
+                File.Move(target, old);
+                try
+                {
+                    File.Move(stage, target);
+                }
+                catch
+                {
+                    File.Move(old, target);
+                    throw;
+                }
+            }
+            else if (File.Exists(target))
+                File.Replace(stage, target, null);
+            else
+                File.Move(stage, target);
+        }
+        finally
+        {
+            if (File.Exists(stage))
+                File.Delete(stage);
+        }
     }
     static byte[] Previous(string game)
     {
@@ -318,11 +385,16 @@ static partial class Setup
             var target = online ? release.Number : Bundled;
             if (installed != null && installed >= target)
             {
-                KeepManager(game);
+                if (online)
+                    UpdateManager(game, release);
+                else
+                    KeepManager(game);
                 return;
             }
             var bytes = online ? VerifyDownload(release) : Resource("PlayLink.dll");
             WritePlugin(game, bytes, target, false);
+            if (online)
+                UpdateManager(game, release);
         });
     }
 }

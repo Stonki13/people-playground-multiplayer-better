@@ -101,7 +101,9 @@ namespace PlayLink
                 Main.resizeDue = Time.unscaledTime + .05f;
             }
             else
-                return;
+            {
+                Main.resizeDue = 0;
+            }
             Main.SendTargets(Resize, __instance.Targets);
         }
         void SendTargets(byte op, PhysicalBehaviour[] group)
@@ -142,7 +144,7 @@ namespace PlayLink
                     var scale = Point(r);
                     var pos = Point(r);
                     if (!p || !p.Resizable || Mathf.Abs(scale.x) < .05f || Mathf.Abs(scale.x) > 100 ||
-                        scale.y < .05f || scale.y > 100)
+                        Mathf.Abs(scale.y) < .05f || Mathf.Abs(scale.y) > 100)
                         continue;
                     p.transform.localScale = new Vector3(scale.x, scale.y, 1);
                     if (multi)

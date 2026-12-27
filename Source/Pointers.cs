@@ -14,7 +14,7 @@ namespace PlayLink
         uint outgoing, incoming;
         int intent = -1, intentPart, remoteTool = -1, previousIntent = -1, previousTool = -1;
         byte buttons, previousButtons;
-        float pointerDue, lastSeen, clickAt = -1;
+        float pointerDue, lastSeen, clickAt = -1, nameDue;
         Vector2 shownCursor, grabOffset;
         float turnSpeed, grabAngle, anchorAngle, turn;
         bool rotating;
@@ -29,7 +29,7 @@ namespace PlayLink
             rotating = false;
             hasRemote = false;
             incoming = outgoing = 0;
-            pointerDue = next = 0;
+            pointerDue = next = nameDue = 0;
             grabOffset = Vector2.zero;
             intent = previousIntent = held = remoteTool = previousTool = -1;
             clickAt = -1;
@@ -39,13 +39,20 @@ namespace PlayLink
         }
         void TickPointer()
         {
-            if (remoteName == null)
+            if (remoteName == null && Time.unscaledTime >= nameDue)
             {
+                nameDue = Time.unscaledTime + .5f;
                 string name = link.Steam ? link.PeerName : null;
-                remoteName = string.IsNullOrWhiteSpace(name) ? (Host ? "GUEST" : "HOST")
-                                                             : name.Replace("\n", " ").Replace("\r", " ");
-                if (remoteName.Length > 22)
-                    remoteName = remoteName.Substring(0, 22);
+                if (!link.Steam)
+                {
+                    remoteName = Host ? "GUEST" : "HOST";
+                }
+                else if (!string.IsNullOrWhiteSpace(name))
+                {
+                    remoteName = name.Replace("\n", " ").Replace("\r", " ");
+                    if (remoteName.Length > 22)
+                        remoteName = remoteName.Substring(0, 22);
+                }
             }
             byte bits = 0;
             if (!Application.isFocused || blocked || Global.main.GetPausedMenu() || Global.ActiveUiBlock)
@@ -241,7 +248,7 @@ namespace PlayLink
             float age = Time.unscaledTime - click;
             if (age < .20f && name != null)
             {
-                float radius = age < .28f ? 12 + age * 52 : 12;
+                float radius = 12 + age * 52;
                 GUI.color = accent;
                 GUI.DrawTexture(new Rect(p.x - radius, p.y - radius, radius * 2, radius * 2), ring);
             }

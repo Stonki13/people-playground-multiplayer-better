@@ -119,9 +119,20 @@ sealed class Window : Form
         {
             if (working && e.CloseReason == CloseReason.UserClosing)
                 e.Cancel = true;
+            else if (queued && !working && e.CloseReason == CloseReason.UserClosing)
+            {
+                if (MessageBox.Show(
+                        this,
+                        "An update is queued for when People Playground closes. Cancel the queued update " +
+                            "and exit?",
+                        "Queued update", MessageBoxButtons.YesNo, MessageBoxIcon.Question) !=
+                    DialogResult.Yes)
+                    e.Cancel = true;
+            }
             if (!e.Cancel)
                 timer.Stop();
         };
+        FormClosed += delegate { timer.Dispose(); };
     }
     void Buttons()
     {

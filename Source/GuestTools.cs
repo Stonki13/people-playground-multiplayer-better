@@ -254,17 +254,17 @@ namespace PlayLink
             return false;
         }
         ObjectState[] copied;
-        static void CopyOnHost(Vector3 __1)
+        static void CopyOnHost(IEnumerable<PhysicalBehaviour> __0, Vector3 __1)
         {
             if (IsReplica)
-                Main.RequestEdit(ActionId.Copy, __1);
+                Main.RequestEdit(ActionId.Copy, __1, __0);
         }
-        static bool PasteOnHost(IEnumerable<ObjectState> __0, Vector3 __1, ref GameObject[] __result)
+        static bool PasteOnHost(IEnumerable<ObjectState> __0, Vector3 __1, bool __2, ref GameObject[] __result)
         {
             if (!IsReplica || !ClipboardControllerBehaviour.Main ||
                 !ReferenceEquals(__0, ClipboardControllerBehaviour.Main.ObjectStateInClipboard?.States))
                 return true;
-            Main.RequestEdit(ActionId.PasteCopy, __1);
+            Main.RequestEdit(ActionId.PasteCopy, __1, null, __2);
             __result = Array.Empty<GameObject>();
             return false;
         }
@@ -353,6 +353,7 @@ namespace PlayLink
             ClearEffects();
             if (Guest)
             {
+                clearingAll = true;
                 ClearTimeline();
                 savedMap = null;
             }
@@ -378,12 +379,14 @@ namespace PlayLink
                 mirroringClear = false;
             }
         }
-        void RequestEdit(ActionId kind, Vector2 point = default)
+        void RequestEdit(ActionId kind, Vector2 point = default,
+                         IEnumerable<PhysicalBehaviour> explicitTargets = null, bool flip = false)
         {
             var targets = new List<int>();
             if (kind >= ActionId.Freeze && kind != ActionId.PasteCopy)
             {
-                foreach (var p in SelectionController.Main.SelectedObjects)
+                var source = explicitTargets ?? SelectionController.Main.SelectedObjects;
+                foreach (var p in source)
                 {
                     if (!Identify(p, out int key, out int part))
                         continue;
@@ -397,6 +400,8 @@ namespace PlayLink
                        {
                            w.Write((byte)kind);
                            Point(w, point);
+                           if (kind == ActionId.PasteCopy)
+                               w.Write(flip);
                            w.Write(targets.Count / 2);
                            foreach (int i in targets)
                                w.Write(i);
@@ -412,6 +417,8 @@ namespace PlayLink
         {
             var kind = (ActionId)r.ReadByte();
             var point = Point(r);
+            bool flip = kind == ActionId.PasteCopy && r.BaseStream.Position < r.BaseStream.Length &&
+                        r.ReadBoolean();
             int count = r.ReadInt32();
             if (count < 0 || count > 2048 || kind > ActionId.PasteCopy)
                 throw new IOException();
@@ -446,7 +453,7 @@ namespace PlayLink
             if (kind == ActionId.PasteCopy)
             {
                 if (copied != null && copied.Length + items.Count <= 256)
-                    Remember(ObjectStateConverter.Convert(copied, point));
+                    Remember(ObjectStateConverter.Convert(copied, point, flip));
                 else
                     Tell("Copy a selection in this session first or check the object limit");
                 return;

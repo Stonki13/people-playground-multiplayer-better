@@ -107,7 +107,13 @@ public partial class Lab
             Global.main.TogglePaused();
             var phys = pasted[0].GetComponent<PhysicalBehaviour>();
             phys.transform.localScale = new Vector3(-1.5f, 1.5f, 1);
-            Call("SendTargets", (byte)24, new PhysicalBehaviour[] { phys });
+            var resizeGo = new GameObject("PlayLink resize test");
+            resizeGo.SetActive(false);
+            var handles = resizeGo.AddComponent<ResizeHandles>();
+            handles.Targets = new[] { phys };
+            AccessTools.Field(st, "resizeDue").SetValue(s, Time.unscaledTime + 10f);
+            AccessTools.Method(st, "ResizeSelection").Invoke(null, new object[] { handles, false });
+            UnityEngine.Object.Destroy(resizeGo);
             var field = typeof(EnvironmentalSettings).GetField("Ambient_temperature");
             AccessTools.Method(typeof(EnvironmentSettingsController), "SetValue")
                 .Invoke(EnvironmentSettingsController.Main, new object[] { field, 31f });

@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("2.5.0.0")]
+[assembly:System.Reflection.AssemblyVersion("2.6.0.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "2.5.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "2.6.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -73,12 +73,12 @@ namespace PlayLink
             allowAction = Time.unscaledTime + delay;
             Read(frame);
         }
-        bool started, show = false, remotePaused, blocked;
+        bool started, show = false, remotePaused, blocked, clearingAll;
         string map, status = "Choose a map to play";
         string[] addresses;
         int address;
         Rect panel = new Rect(-1, 58, 315, 241);
-        const byte Spawn = 1, Remove = 2, State = 3, Move = 4, Activate = 6;
+        const byte Spawn = 1, Remove = 2, State = 3, Move = 4, Activate = 6, Repair = 17;
         bool Host => link != null && link.Host;
         bool Guest => link != null && !link.Host;
         internal int Count => items.Count;
@@ -88,6 +88,14 @@ namespace PlayLink
             Main = this;
             Steamworks.SteamFriends.OnGameLobbyJoinRequested += Invited;
             Steamworks.SteamMatchmaking.OnLobbyInvite += Offered;
+            try
+            {
+                if (SteamworksInitialiser.IsInitialised && Steamworks.SteamClient.IsLoggedOn)
+                    Steamworks.SteamNetworkingUtils.InitRelayNetworkAccess();
+            }
+            catch
+            {
+            }
             Application.runInBackground = true;
             var patch = new Harmony("playlink.coop");
             PatchWorld(patch);
@@ -187,6 +195,7 @@ namespace PlayLink
             items.Clear();
             ids.Clear();
             started = false;
+            clearingAll = false;
             held = -1;
             serial = 0;
             allowAction = 0;
@@ -323,7 +332,7 @@ namespace PlayLink
             if (x.bodies.Length != old.bodies.Length)
                 throw new IOException("Prefab changed");
             repairs++;
-            Send(17, w => w.Write(id));
+            Send(Repair, w => w.Write(id));
             return x;
         }
         void Snapshot(BinaryWriter w)
@@ -375,12 +384,33 @@ namespace PlayLink
             int n = r.ReadInt32();
             if (n != items.Count)
                 throw new IOException("World changed");
+            if (n == 0)
+                clearingAll = false;
             for (int j = 0; j < n; j++)
             {
                 int id = r.ReadInt32();
                 var x = items[id];
                 Vector2 pos = Point(r), scale = Point(r);
                 float facing = Number(r);
+                if (clearingAll && !x.root)
+                {
+                    for (int i = 0; i < x.bodies.Length; i++)
+                    {
+                        if (!r.ReadBoolean())
+                            continue;
+                        Point(r);
+                        Number(r);
+                        Number(r);
+                        Number(r);
+                        Number(r, 1e15f);
+                        Number(r);
+                        Number(r);
+                        Number(r, 1e12f);
+                        Number(r, float.MaxValue);
+                        r.ReadByte();
+                    }
+                    continue;
+                }
                 if (!x.root || x.repair)
                     x = RestoreItem(id, x, pos, scale, facing);
                 var root = x.root.transform;
@@ -530,7 +560,9 @@ namespace PlayLink
                     {
                         if (intent == id)
                             intent = -1;
-                        var root = items[id].root;
+                        if (!items.TryGetValue(id, out var removed))
+                            return;
+                        var root = removed.root;
                         ids.Remove(root);
                         items.Remove(id);
                         if (root)
@@ -539,6 +571,7 @@ namespace PlayLink
                     }
                     if (op != Spawn || items.ContainsKey(id) || items.Count >= 256)
                         throw new IOException();
+                    clearingAll = false;
                     var a = Lookup(r.ReadString());
                     var pos = Point(r);
                     float sx = Number(r), sy = Number(r), angle = Number(r);
@@ -552,7 +585,7 @@ namespace PlayLink
                         throw new IOException("Prefab mismatch");
                     return;
                 }
-                if (op == 17)
+                if (op == Repair)
                 {
                     if (items.TryGetValue(r.ReadInt32(), out var repaired))
                     {
@@ -617,6 +650,10 @@ namespace PlayLink
                 }
                 else if (op == Remove)
                 {
+                    var p = target.parts[index];
+                    if (p && !p.Deletable)
+                        return;
+                    target.root.SendMessage("OnUserDelete", SendMessageOptions.DontRequireReceiver);
                     Erase(target.root);
                 }
             }
@@ -862,7 +899,7 @@ namespace PlayLink
         }
         void Window(int n)
         {
-            if (GUI.Button(new Rect(14, 202, 286, 27), "PlayLink 2.5    /    Manage updates"))
+            if (GUI.Button(new Rect(14, 202, 286, 27), "PlayLink 2.6    /    Manage updates"))
             {
                 try
                 {

@@ -1,8 +1,8 @@
 # People Playground Multiplayer Better
 
-**PlayLink 2.5** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
+**PlayLink 2.6** is an unofficial two-player co-op mod for People Playground on Windows x64. One player runs the physics simulation. The other can drag objects, fire weapons, build connections and spawn items in the same scene.
 
-**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.5.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
+**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-2.6.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
 ## Install once
 
@@ -13,7 +13,7 @@
 
 Open **F4 → Manage updates** in a map or run `Mods\PlayLink\PlayLink-Manager.exe` directly. Opening the manager checks this repository's latest stable release. Click **Update** to apply it. If the game is open, click **Update on exit** and leave the manager open while you save and close the game. You can cancel before the game closes.
 
-Regular updates replace only the PlayLink plugin. The manager checks the GitHub asset size, SHA-256 digest and assembly version. It keeps one previous plugin version. Choose **Restore previous** with the game closed to switch back. If you roll back to 2.4, open the manager file directly to update again. Both players should run the same version.
+Regular updates replace the PlayLink plugin and, when included in a release, update `PlayLink-Manager.exe` in place. The manager checks the GitHub asset size, SHA-256 digest and assembly version. It keeps one previous plugin version. Choose **Restore previous** with the game closed to switch back. If you roll back to 2.4, open the manager file directly to update again. Both players should run the same version.
 
 The manager is unsigned. It runs only when opened and needs GitHub access for new releases. You can still use the bundled plugin offline with a compatible loader already installed or cached. **Remove mod** removes PlayLink and the loader files, leaving the manager, backup, settings and logs. Older separate game copies and shortcuts are unused.
 
@@ -23,7 +23,7 @@ The manager is unsigned. It runs only when opened and needs GitHub access for ne
 2. Start People Playground from Steam on both PCs.
 3. Both players open the same map. Start with **Default** and leave the guest map empty.
 4. Press **F4** and choose **Host private Steam lobby**. Use **Invite from friends list** or **Steam overlay**. The guest should already have PlayLink open before accepting the invite.
-5. The guest accepts in Steam or clicks **Join Steam invite** in PlayLink. Wait for **Steam connected** before spawning. Steam P2P allows relay fallback without a VPN. A private lobby ID alone may be insufficient without an invite.
+5. The guest accepts in Steam or clicks **Join Steam invite** in PlayLink. Wait for **Steam connected** before spawning. Steam sessions use **SteamNetworkingSockets** with Steam Datagram Relay (SDR) so friends connect without a VPN or port forwarding. A private lobby ID alone may be insufficient without an invite.
 
 If joining fails, verify the map, game version and Steam login. Disconnect before switching maps. For two players on a trusted local network, **Switch to LAN** on both machines and share the host's clipboard invite privately. LAN uses unencrypted TCP on port 28172.
 
@@ -31,7 +31,7 @@ If joining fails, verify the map, game version and Steam login. Disconnect befor
 
 You play as the cursor. Your local cursor stays unchanged. Your partner's cursor is mint for the host and amber for the guest. Steam sessions show the other player's Steam name. LAN uses role labels. Click rings, tool labels and edge arrows show what your partner is doing, even when your cameras differ. F4 reopens the lobby panel. Both players should use matching versions.
 
-Cursor updates run independently of the 30 Hz world stream, up to 60 Hz. On Steam, button transitions use reliable messages and motion uses sequenced, disposable samples. Every sample includes the current grab target. A release, loss of focus or 450 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
+Cursor updates run independently of the 30 Hz world stream, up to 60 Hz. On Steam (`SteamNetworkingSockets`), button transitions use reliable no-nagle messages and motion uses unreliable no-delay samples. Every sample includes the current grab target. A release, loss of focus or 450 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
 
 The guest shows the world slightly late, by 45 to 250 ms beyond the network delay, depending on how unevenly packets arrive. That buffer keeps motion continuous on a poor connection. After a stall the guest plays the missed motion back quickly instead of teleporting. Clicks that arrive together are queued and run in order.
 

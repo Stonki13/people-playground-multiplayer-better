@@ -1,7 +1,7 @@
 using System;
 using System.Linq;
-using System.Collections.Generic;
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 
 using Steamworks;
 using Steamworks.Data;
@@ -11,18 +11,29 @@ namespace PlayLink
 {
     public sealed partial class Link
     {
-        const int Channel = 172;
+        const int VirtualPort = 172;
         const byte Hello = 240, Welcome = 241, Ack = 242, Bye = 243;
         // Steam is initialized and pumped by People Playground. Never initialize or shut down its client
         // here.
         Lobby lobby;
+        SocketManager socket;
+        ConnectionManager client;
+        Connection activeConnection;
         ulong peerId;
-        bool joined, helloSent;
+        bool joined, helloSent, transportConnected, nameRequested;
         string version;
-        float deadline, lastMessage;
+        float deadline, lastMessage, pumpNow;
         // Cap reliable frames in flight so that a slow connection drops intermediate poses.
         int outstanding;
-        readonly ConcurrentQueue<ulong> requests = new ConcurrentQueue<ulong>();
+        struct IncomingConn
+        {
+            public Connection connection;
+            public ulong sender;
+        }
+        readonly ConcurrentQueue<IncomingConn> incomingQueue = new ConcurrentQueue<IncomingConn>();
+        readonly ConcurrentQueue<Connection> connectedQueue = new ConcurrentQueue<Connection>(),
+                                             disconnectedQueue = new ConcurrentQueue<Connection>();
+        volatile bool clientConnectedEvent, clientDisconnectedEvent;
         public bool Steam { get; private set; }
         public bool InLobby => joined;
         public bool InviteFriend(ulong id) => joined && Host && lobby.InviteFriend(id);
@@ -31,30 +42,84 @@ namespace PlayLink
             if (joined && Host)
                 SteamFriends.OpenGameInviteOverlay(lobby.Id);
         }
+        sealed class HostSocket : ISocketManager
+        {
+            readonly Link link;
+            public HostSocket(Link link) => this.link = link;
+            public void OnConnecting(Connection connection, ConnectionInfo info)
+            {
+                if (link.stopped)
+                    return;
+                ulong sender = info.Identity.IsSteamId ? (ulong)info.Identity.SteamId : 0UL;
+                if (link.incomingQueue.Count < 16)
+                    link.incomingQueue.Enqueue(new IncomingConn { connection = connection, sender = sender });
+                else
+                    link.disconnectedQueue.Enqueue(connection);
+            }
+            public void OnConnected(Connection connection, ConnectionInfo info)
+            {
+                if (!link.stopped)
+                    link.connectedQueue.Enqueue(connection);
+            }
+            public void OnDisconnected(Connection connection, ConnectionInfo info)
+            {
+                link.disconnectedQueue.Enqueue(connection);
+            }
+            public void OnMessage(Connection connection, NetIdentity identity, IntPtr data, int size,
+                                  long messageNum, long recvTime, int channel)
+            {
+                if (link.stopped || connection.Id != link.activeConnection.Id || !identity.IsSteamId ||
+                    (ulong)identity.SteamId != link.peerId || size < 9 || size > Max + 8)
+                    return;
+                var raw = new byte[size];
+                Marshal.Copy(data, raw, 0, size);
+                link.HandleSteamPacket(raw, link.pumpNow);
+            }
+        }
+        sealed class ClientConnection : IConnectionManager
+        {
+            readonly Link link;
+            public ClientConnection(Link link) => this.link = link;
+            public void OnConnecting(ConnectionInfo info)
+            {
+            }
+            public void OnConnected(ConnectionInfo info)
+            {
+                if (!link.stopped)
+                    link.clientConnectedEvent = true;
+            }
+            public void OnDisconnected(ConnectionInfo info)
+            {
+                link.clientDisconnectedEvent = true;
+            }
+            public void OnMessage(IntPtr data, int size, long messageNum, long recvTime, int channel)
+            {
+                if (link.stopped || size < 9 || size > Max + 8)
+                    return;
+                var raw = new byte[size];
+                Marshal.Copy(data, raw, 0, size);
+                link.HandleSteamPacket(raw, link.pumpNow);
+            }
+        }
         public void OpenSteam(ulong id, string map)
         {
             if (!SteamworksInitialiser.IsInitialised || !SteamClient.IsLoggedOn)
                 throw new Exception("Sign in to Steam first");
+            SteamNetworkingUtils.InitRelayNetworkAccess();
+            try
+            {
+                if (SteamNetworkingUtils.SendBufferSize < 1048576)
+                    SteamNetworkingUtils.SendBufferSize = 1048576;
+            }
+            catch
+            {
+            }
             Steam = true;
             Host = id == 0;
-            version = "PL8|" + map;
+            version = "PL9|" + map;
             deadline = Time.realtimeSinceStartup + 45;
             Status = Host ? "Creating Steam lobby" : "Joining Steam lobby";
-            SteamNetworking.AllowP2PPacketRelay(true);
-            SteamNetworking.OnP2PSessionRequest += OnRequest;
-            SteamNetworking.OnP2PConnectionFailed += OnFailure;
             Open(id);
-        }
-        void OnRequest(SteamId id)
-        {
-            if (!stopped && requests.Count < 16)
-                requests.Enqueue(id);
-        }
-        volatile bool failed;
-        void OnFailure(SteamId id, P2PSessionError error)
-        {
-            if ((ulong)id == peerId)
-                failed = true;
         }
         async void Open(ulong id)
         {
@@ -88,6 +153,7 @@ namespace PlayLink
                     peerId = lobby.Owner.Id;
                     if (peerId == 0 || peerId == (ulong)SteamClient.SteamId)
                         throw new Exception("Host left");
+                    RequestName();
                     Status = "Contacting Steam host";
                 }
             }
@@ -96,19 +162,34 @@ namespace PlayLink
                 Fail(e.Message);
             }
         }
+        void RequestName()
+        {
+            if (nameRequested || peerId == 0)
+                return;
+            nameRequested = true;
+            try
+            {
+                SteamFriends.RequestUserInformation(peerId, true);
+            }
+            catch
+            {
+            }
+        }
         bool Member(ulong id) => id != 0 && id != (ulong)SteamClient.SteamId
                                  && lobby.Members.Any(f => (ulong)f.Id == id);
         public string PeerName =>
             joined ? lobby.Members.FirstOrDefault(f => (ulong)f.Id == peerId).Name : null;
         bool Packet(byte[] body, bool fast = false)
         {
-            if (peerId == 0 || stopped)
+            var conn = Host ? activeConnection : (client != null ? client.Connection : default);
+            if (stopped || !transportConnected || conn.Id == 0)
                 return false;
             var data = new byte[body.Length + 8];
             BitConverter.GetBytes((ulong)lobby.Id).CopyTo(data, 0);
             Buffer.BlockCopy(body, 0, data, 8, body.Length);
-            return SteamNetworking.SendP2PPacket(peerId, data, data.Length, Channel,
-                                                 fast ? P2PSend.UnreliableNoDelay : P2PSend.Reliable);
+            SendType flags = fast ? (SendType.Unreliable | SendType.NoDelay | SendType.NoNagle)
+                                  : (SendType.Reliable | SendType.NoNagle);
+            return conn.SendMessage(data, flags, 0) == Result.OK;
         }
         void SteamSend(byte[] bytes, bool transient)
         {
@@ -119,7 +200,7 @@ namespace PlayLink
             }
             if (transient && outstanding >= 5)
                 return;
-            if (!Packet(bytes))
+            if (!Packet(bytes, false))
             {
                 Fail("Steam send failed");
                 return;
@@ -127,13 +208,55 @@ namespace PlayLink
             if (bytes[0] == 3)
                 outstanding++;
         }
+        void HandleSteamPacket(byte[] data, float now)
+        {
+            if (data.Length < 9 || data.Length > Max + 8 ||
+                BitConverter.ToUInt64(data, 0) != (ulong)lobby.Id)
+                return;
+            lastMessage = now;
+            byte op = data[8];
+            if (op == Bye)
+            {
+                Fail("Friend disconnected");
+                return;
+            }
+            if (!Ready)
+            {
+                if (op != (Host ? Hello : Welcome))
+                    return;
+                if (Host && !Packet(new[] { Welcome }))
+                {
+                    Fail("Steam handshake failed");
+                    return;
+                }
+                Ready = true;
+                Status = "Steam connected";
+                return;
+            }
+            if (op == Ack)
+            {
+                if (outstanding > 0)
+                    outstanding--;
+                return;
+            }
+            if (op == 3)
+                Packet(new[] { Ack });
+            if (inbox.Count >= 256)
+            {
+                Fail("Steam queue full");
+                return;
+            }
+            var body = new byte[data.Length - 8];
+            Buffer.BlockCopy(data, 8, body, 0, body.Length);
+            inbox.Enqueue(body);
+        }
         public void Pump()
         {
             if (!Steam || stopped)
                 return;
-            float now = Time.realtimeSinceStartup;
-            if (failed || (!Ready && (!Host || !joined || peerId != 0) && now > deadline) ||
-                (Ready && now - lastMessage > 20))
+            pumpNow = Time.realtimeSinceStartup;
+            if ((!Ready && (!Host || !joined || peerId != 0) && pumpNow > deadline) ||
+                (Ready && pumpNow - lastMessage > 20))
             {
                 Fail("Steam connection timed out");
                 return;
@@ -145,97 +268,141 @@ namespace PlayLink
                 Fail("Friend left the lobby");
                 return;
             }
-            if (Host && peerId == 0)
+            if (Host)
             {
-                foreach (var friend in lobby.Members)
+                if (socket == null)
                 {
-                    if (friend.Id == SteamClient.SteamId)
-                        continue;
-                    peerId = friend.Id;
-                    deadline = now + 35;
-                    Status = "Waiting for handshake";
-                    break;
-                }
-            }
-            while (requests.TryDequeue(out var sender))
-            {
-                if (sender == peerId && Member(sender))
-                    SteamNetworking.AcceptP2PSessionWithUser(sender);
-            }
-            if (peerId == 0)
-                return;
-            if (!helloSent)
-            {
-                helloSent = true;
-                SteamNetworking.AcceptP2PSessionWithUser(peerId);
-                if (!Host && !Packet(new[] { Hello }))
-                {
-                    Fail("Steam handshake failed");
-                    return;
-                }
-            }
-            for (int i = 0; i < 160 && !stopped; i++)
-            {
-                var packet = SteamNetworking.ReadP2PPacket(Channel);
-                if (!packet.HasValue)
-                    break;
-                var data = packet.Value.Data;
-                if ((ulong)packet.Value.SteamId != peerId || data.Length < 9 || data.Length > Max + 8 ||
-                    BitConverter.ToUInt64(data, 0) != (ulong)lobby.Id)
-                    continue;
-                lastMessage = now;
-                byte op = data[8];
-                if (op == Bye)
-                {
-                    Fail("Friend disconnected");
-                    return;
-                }
-                if (!Ready)
-                {
-                    if (op != (Host ? Hello : Welcome))
-                        continue;
-                    if (Host && !Packet(new[] { Welcome }))
+                    socket = SteamNetworkingSockets.CreateRelaySocket(VirtualPort, new HostSocket(this));
+                    if (socket == null || (uint)socket.Socket == 0)
                     {
-                        Fail("Steam handshake failed");
+                        Fail("Steam relay socket unavailable");
                         return;
                     }
-                    Ready = true;
-                    Status = "Steam connected";
-                    continue;
                 }
-                if (op == Ack)
+                if (peerId == 0)
                 {
-                    if (outstanding > 0)
-                        outstanding--;
-                    continue;
+                    foreach (var friend in lobby.Members)
+                    {
+                        if (friend.Id == SteamClient.SteamId)
+                            continue;
+                        peerId = friend.Id;
+                        deadline = pumpNow + 35;
+                        RequestName();
+                        Status = "Waiting for handshake";
+                        break;
+                    }
                 }
-                if (op == 3)
-                    Packet(new[] { Ack });
-                if (inbox.Count >= 256)
+                while (incomingQueue.TryDequeue(out var item))
                 {
-                    Fail("Steam queue full");
+                    if (item.sender != 0 && Member(item.sender) &&
+                        (peerId == 0 || peerId == item.sender) && activeConnection.Id == 0)
+                    {
+                        if (peerId == 0)
+                        {
+                            peerId = item.sender;
+                            deadline = pumpNow + 35;
+                            RequestName();
+                            Status = "Waiting for handshake";
+                        }
+                        if (item.connection.Accept() == Result.OK)
+                            activeConnection = item.connection;
+                        else
+                            item.connection.Close(false, 0, "Accept failed");
+                    }
+                    else
+                    {
+                        item.connection.Close(false, 0, "Rejected");
+                    }
+                }
+                while (connectedQueue.TryDequeue(out var conn))
+                {
+                    if (conn.Id == activeConnection.Id)
+                        transportConnected = true;
+                }
+                while (disconnectedQueue.TryDequeue(out var conn))
+                {
+                    conn.Close(false, 0, "Disconnected");
+                    if (conn.Id == activeConnection.Id)
+                    {
+                        activeConnection = default;
+                        transportConnected = false;
+                        Fail(Ready ? "Friend disconnected" : "Steam connection failed");
+                        return;
+                    }
+                }
+                socket.Receive(160, false);
+            }
+            else
+            {
+                if (peerId == 0)
+                    return;
+                if (client == null)
+                {
+                    client = SteamNetworkingSockets.ConnectRelay(peerId, VirtualPort,
+                                                                 new ClientConnection(this));
+                    if (client == null || client.Connection.Id == 0)
+                    {
+                        Fail("Steam relay connect failed");
+                        return;
+                    }
+                }
+                if (clientDisconnectedEvent)
+                {
+                    clientDisconnectedEvent = false;
+                    Fail(Ready ? "Friend disconnected" : "Steam connection failed");
                     return;
                 }
-                var body = new byte[data.Length - 8];
-                Buffer.BlockCopy(data, 8, body, 0, body.Length);
-                inbox.Enqueue(body);
+                if (clientConnectedEvent)
+                {
+                    clientConnectedEvent = false;
+                    transportConnected = true;
+                    if (!helloSent)
+                    {
+                        helloSent = true;
+                        if (!Packet(new[] { Hello }))
+                        {
+                            Fail("Steam handshake failed");
+                            return;
+                        }
+                    }
+                }
+                client.Receive(160, false);
             }
         }
         void CloseSteam()
         {
-            SteamNetworking.OnP2PSessionRequest -= OnRequest;
-            SteamNetworking.OnP2PConnectionFailed -= OnFailure;
             if (!SteamClient.IsValid)
                 return;
-            if (peerId != 0)
+            while (incomingQueue.TryDequeue(out var pending))
+                pending.connection.Close(false, 0, "Closed");
+            if (Host)
             {
-                if (Ready)
-                    Packet(new[] { Bye });
-                SteamNetworking.CloseP2PSessionWithUser(peerId);
+                if (activeConnection.Id != 0)
+                {
+                    if (Ready && transportConnected)
+                        Packet(new[] { Bye });
+                    activeConnection.Close(Ready, 0, "Closed");
+                    activeConnection = default;
+                }
+                if (socket != null)
+                {
+                    socket.Close();
+                    socket = null;
+                }
             }
+            else if (client != null)
+            {
+                if (Ready && transportConnected)
+                    Packet(new[] { Bye });
+                client.Close(Ready, 0, "Closed");
+                client = null;
+            }
+            transportConnected = false;
             if (joined)
+            {
                 lobby.Leave();
-            joined = false;
+                joined = false;
+            }
         }
     }
 }
