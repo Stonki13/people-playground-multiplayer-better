@@ -16,18 +16,29 @@ namespace PlayLink
         // Non-matching contraptions transfer a strict, whitelisted, Deflate-compressed ObjectState[]
         // representation (never raw Ceras bytes) and reconstruct via PPG's native ObjectStateConverter.
         const byte BuildFormatVersion = 1;
-        const int MaxBuildRoots = 256;
-        const int MaxBuildChildrenPerRoot = 512;
-        const int MaxBuildTotalChildren = 4096;
-        const int MaxBuildComponentsPerNode = 128;
-        const int MaxBuildTotalComponents = 8192;
+        const int MaxBuildRoots = MaxWorldItems;
+        const int MaxBuildChildrenPerRoot = 1024;
+        const int MaxBuildTotalChildren = 16384;
+        const int MaxBuildComponentsPerNode = 256;
+        const int MaxBuildTotalComponents = 32768;
         const int MaxBuildMembersPerComponent = 128;
-        const int MaxBuildStringLength = 512;
+        const int MaxBuildStringLength = 1024;
         const int MaxBuildNameLength = 256;
-        const int MaxBuildArrayLength = 256;
-        const int MaxBuildPacketBytes = 245760;
-        const int MaxBuildDecompressedBytes = 2 * 1024 * 1024;
+        const int MaxBuildArrayLength = 1024;
+        const int MaxBuildPacketBytes = 2 * 1024 * 1024;
+        const int MaxBuildDecompressedBytes = 16 * 1024 * 1024;
+        const int SinglePasteMaxBytes = 245760;
+        const int PasteChunkSize = 200 * 1024;
+        const int MaxPasteChunks = 16;
         const float MaxBuildFiniteMagnitude = 1e6f;
+
+        sealed class PasteTransfer
+        {
+            public int totalLen, chunkCount, received;
+            public byte[][] chunks;
+            public float startedAt;
+        }
+        static uint pasteTransferSerial;
 
         enum BuildValueTag : byte
         {
@@ -1122,7 +1133,7 @@ namespace PlayLink
         {
             if (build?.ObjectStates == null || build.ObjectStates.Length < 1 ||
                 build.ObjectStates.Length > MaxBuildRoots)
-                throw new InvalidDataException("Choose a build with 1 to 256 objects");
+                throw new InvalidDataException("Choose a build with 1 to " + MaxBuildRoots + " objects");
             byte[] compressed = SerializeObjectStates(build.ObjectStates);
             var meta = CatalogBehaviour.Main.SelectedContraptionMetaData;
             string hash = FileId(meta);
@@ -1151,13 +1162,43 @@ namespace PlayLink
             }
             try
             {
+                byte[] body;
                 using (var stream = new MemoryStream()) using (var w = new BinaryWriter(stream))
                 {
-                    w.Write(Paste);
                     WriteBuild(w, __0, Global.main.MousePosition, __1);
-                    if (stream.Length > MaxBuildPacketBytes)
-                        throw new InvalidDataException("Build exceeds packet limit");
-                    Main.link.Send(stream.ToArray());
+                    body = stream.ToArray();
+                }
+                if (body.Length > MaxBuildPacketBytes)
+                    throw new InvalidDataException("Build exceeds size limit");
+                if (1 + body.Length <= SinglePasteMaxBytes)
+                {
+                    var frame = new byte[1 + body.Length];
+                    frame[0] = Paste;
+                    Buffer.BlockCopy(body, 0, frame, 1, body.Length);
+                    Main.link.Send(frame);
+                }
+                else
+                {
+                    uint transferId = ++pasteTransferSerial;
+                    int chunkCount = (body.Length + PasteChunkSize - 1) / PasteChunkSize;
+                    if (chunkCount > MaxPasteChunks)
+                        throw new InvalidDataException("Build exceeds chunk limit");
+                    for (int i = 0; i < chunkCount; i++)
+                    {
+                        int offset = i * PasteChunkSize;
+                        int len = Math.Min(PasteChunkSize, body.Length - offset);
+                        using (var cs = new MemoryStream(15 + len)) using (var cw = new BinaryWriter(cs))
+                        {
+                            cw.Write(PasteChunk);
+                            cw.Write(transferId);
+                            cw.Write((ushort)i);
+                            cw.Write((ushort)chunkCount);
+                            cw.Write(body.Length);
+                            cw.Write(len);
+                            cw.Write(body, offset, len);
+                            Main.link.Send(cs.ToArray(), false);
+                        }
+                    }
                 }
             }
             catch (Exception e)
@@ -1220,6 +1261,89 @@ namespace PlayLink
             {
                 Logger.LogWarning("PlayLink TellPeer failed: " + e.Message);
             }
+        }
+
+        internal void ReadPasteChunk(int peerId, BinaryReader r)
+        {
+            if (!Host)
+                return;
+            uint transferId = r.ReadUInt32();
+            int chunkIndex = r.ReadUInt16();
+            int chunkCount = r.ReadUInt16();
+            int totalLen = r.ReadInt32();
+            int chunkLen = r.ReadInt32();
+            if (!HasPerm(HostPerms.AllowContraptions))
+            {
+                if (chunkIndex == 0)
+                    DenyGuest(peerId, "Contraptions");
+                return;
+            }
+            if (chunkCount < 1 || chunkCount > MaxPasteChunks || chunkIndex >= chunkCount ||
+                totalLen < 1 || totalLen > MaxBuildPacketBytes ||
+                chunkLen < 1 || chunkLen > PasteChunkSize ||
+                chunkLen > r.BaseStream.Length - r.BaseStream.Position)
+            {
+                Logger.LogWarning("PlayLink rejected invalid PasteChunk from peer " + peerId);
+                return;
+            }
+            byte[] data = r.ReadBytes(chunkLen);
+            if (data.Length != chunkLen)
+                return;
+            var peer = GetPeer(peerId);
+            float now = Time.unscaledTime;
+            if (peer.pasteTransfers.Count > 0)
+            {
+                List<uint> expired = null;
+                foreach (var kv in peer.pasteTransfers)
+                    if (now - kv.Value.startedAt > 15f)
+                        (expired ?? (expired = new List<uint>())).Add(kv.Key);
+                if (expired != null)
+                    for (int i = 0; i < expired.Count; i++)
+                        peer.pasteTransfers.Remove(expired[i]);
+            }
+            if (!peer.pasteTransfers.TryGetValue(transferId, out var tr))
+            {
+                if (peer.pasteTransfers.Count >= 2)
+                {
+                    TellPeer(peerId, "Too many simultaneous build transfers");
+                    return;
+                }
+                tr = new PasteTransfer
+                {
+                    totalLen = totalLen,
+                    chunkCount = chunkCount,
+                    chunks = new byte[chunkCount][],
+                    startedAt = now
+                };
+                peer.pasteTransfers[transferId] = tr;
+            }
+            else if (tr.totalLen != totalLen || tr.chunkCount != chunkCount)
+            {
+                peer.pasteTransfers.Remove(transferId);
+                return;
+            }
+            if (tr.chunks[chunkIndex] == null)
+            {
+                tr.chunks[chunkIndex] = data;
+                tr.received++;
+            }
+            if (tr.received < tr.chunkCount)
+                return;
+            peer.pasteTransfers.Remove(transferId);
+            var full = new byte[tr.totalLen];
+            int pos = 0;
+            for (int i = 0; i < tr.chunkCount; i++)
+            {
+                var part = tr.chunks[i];
+                if (part == null || pos + part.Length > full.Length)
+                    return;
+                Buffer.BlockCopy(part, 0, full, pos, part.Length);
+                pos += part.Length;
+            }
+            if (pos != full.Length)
+                return;
+            using (var ms = new MemoryStream(full, false)) using (var br = new BinaryReader(ms))
+                PasteSelected(peerId, br);
         }
 
         internal void PasteSelected(BinaryReader r)
@@ -1303,9 +1427,10 @@ namespace PlayLink
                 }
                 refresh = 0;
                 CollectWires();
-                if (wireCount > 512 || wireCount + wires.Count > 512 || linkCount > 256 ||
-                    linkCount + deviceLinks.Count > 256 || pinCount > 256 || pinCount + pins.Count > 256 ||
-                    beltCount > 128 || beltCount + belts.Count > 128)
+                if (wireCount > MaxWorldWires || wireCount + wires.Count > MaxWorldWires ||
+                    linkCount > MaxWorldLinks || linkCount + deviceLinks.Count > MaxWorldLinks ||
+                    pinCount > MaxWorldPins || pinCount + pins.Count > MaxWorldPins ||
+                    beltCount > MaxWorldBelts || beltCount + belts.Count > MaxWorldBelts)
                 {
                     TellPeer(peerId, "Build exceeds world limits");
                     return;

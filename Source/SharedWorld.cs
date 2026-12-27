@@ -93,6 +93,8 @@ namespace PlayLink
                         postfix: new HarmonyMethod(typeof(Session), nameof(SelectedTool)));
             patch.Patch(AccessTools.Method(typeof(Global), "Update"),
                         transpiler: new HarmonyMethod(typeof(Session), nameof(MenuClock)));
+            patch.Patch(AccessTools.PropertySetter(typeof(Global), "Paused"),
+                        prefix: new HarmonyMethod(typeof(Session), nameof(BeforeSetPaused)));
             patch.Patch(AccessTools.Method(typeof(Global), "OnGameOverlayActivated"),
                         prefix: new HarmonyMethod(typeof(Session), nameof(Overlay)));
 
@@ -101,6 +103,11 @@ namespace PlayLink
             PatchEffects(patch);
         }
         static bool LocalTools() => !IsReplica;
+        static void BeforeSetPaused(bool value)
+        {
+            if (Online && Main.Host && !value && Global.main && Global.main.Paused)
+                Main.ReleaseAllPauseDrags();
+        }
         static bool Overlay() => !Online;
         static void SelectedTool(ToolControllerBehaviour __instance)
         {

@@ -775,7 +775,31 @@ namespace PlayLink
             return false;
         }
 
+        static GameObject cachedJavelinExplosionPrefab, cachedJavelinSparkPrefab;
         static System.Reflection.FieldInfo javelinHoistedThisField;
+
+        bool TryLocateJavelin(JavelinMissileBehaviour jav, out int id, out int index)
+        {
+            if (TryLocateChildComponent(jav, out id, out index))
+                return true;
+            if (jav && TryLocateMissile(jav.transform.root.gameObject, out id))
+            {
+                index = -1;
+                return true;
+            }
+            id = -1;
+            index = -1;
+            return false;
+        }
+
+        JavelinMissileBehaviour ResolveReplicaJavelin(int id, int index)
+        {
+            if (index == -1)
+                return missiles.TryGetValue(id, out var mgo) && mgo
+                           ? mgo.GetComponentInChildren<JavelinMissileBehaviour>(true)
+                           : null;
+            return items.TryGetValue(id, out var x) ? FindChildComponent<JavelinMissileBehaviour>(x, index) : null;
+        }
         static JavelinMissileBehaviour GetJavelinFromTakeOffCoro(object coro)
         {
             if (coro == null || javelinCoroThisField == null)
@@ -803,7 +827,7 @@ namespace PlayLink
             var jav = GetJavelinFromTakeOffCoro(__instance);
             if (!jav || javelinTakenOffField == null || !(bool)javelinTakenOffField.GetValue(jav))
                 return;
-            if (Main.TryLocateChildComponent(jav, out int id, out int index))
+            if (Main.TryLocateJavelin(jav, out int id, out int index))
             {
                 Main.Send(DebrisFx, w =>
                                     {
@@ -951,7 +975,7 @@ namespace PlayLink
             {
                 bool exploded = javelinExplodedField != null && (bool)javelinExplodedField.GetValue(__instance);
                 bool takenOff = javelinTakenOffField == null || (bool)javelinTakenOffField.GetValue(__instance);
-                if (!exploded && takenOff && Main.TryLocateChildComponent(__instance, out int id, out int index))
+                if (!exploded && takenOff && Main.TryLocateJavelin(__instance, out int id, out int index))
                 {
                     Vector2 pos = __instance.transform.position;
                     Main.Send(DebrisFx, w =>
@@ -976,7 +1000,7 @@ namespace PlayLink
             if (Main.Host && __instance)
             {
                 bool broken = javelinBrokenField != null && (bool)javelinBrokenField.GetValue(__instance);
-                if (!broken && Main.TryLocateChildComponent(__instance, out int id, out int index))
+                if (!broken && Main.TryLocateJavelin(__instance, out int id, out int index))
                 {
                     Vector2 pos = __instance.transform.position;
                     Main.Send(DebrisFx, w =>
@@ -2242,26 +2266,31 @@ namespace PlayLink
             else if (kind == ItemFxJavelinExplode)
             {
                 var pos = Point(r);
-                // Capture prefab & trail BEFORE Remove destroys x.root!
+                // Capture prefab & trail BEFORE Remove/ReadMissiles destroys the missile!
                 GameObject explosionPrefab = null;
                 ParticleSystem trail = null;
                 GameObject glow = null;
-                if (items.TryGetValue(id, out var x))
+                var jav = ResolveReplicaJavelin(id, index);
+                if (jav)
                 {
-                    var jav = FindChildComponent<JavelinMissileBehaviour>(x, index);
-                    if (jav)
+                    explosionPrefab = jav.ExplosionEffect;
+                    if (explosionPrefab)
+                        cachedJavelinExplosionPrefab = explosionPrefab;
+                    if (jav.SparkPrefab)
+                        cachedJavelinSparkPrefab = jav.SparkPrefab;
+                    trail = jav.TrailParticleEffect;
+                    glow = jav.Glow;
+                    if (trail)
                     {
-                        explosionPrefab = jav.ExplosionEffect;
-                        trail = jav.TrailParticleEffect;
-                        glow = jav.Glow;
-                        if (trail)
-                        {
-                            trail.transform.SetParent(null, true);
-                            trail.Stop(true, ParticleSystemStopBehavior.StopEmitting);
-                            trail.gameObject.AddComponent<DeleteAfterTime>().Life = 5f;
-                        }
+                        trail.transform.SetParent(null, true);
+                        trail.Stop(true, ParticleSystemStopBehavior.StopEmitting);
+                        var del = trail.gameObject.GetComponent<DeleteAfterTime>() ??
+                                  trail.gameObject.AddComponent<DeleteAfterTime>();
+                        del.Life = 5f;
                     }
                 }
+                if (!explosionPrefab)
+                    explosionPrefab = cachedJavelinExplosionPrefab;
                 QueueFx(time, () =>
                               {
                                   if (glow)
@@ -2276,19 +2305,19 @@ namespace PlayLink
             else if (kind == ItemFxJavelinEmp)
             {
                 var pos = Point(r);
-                GameObject sparkPrefab = null;
-                if (items.TryGetValue(id, out var x))
-                    sparkPrefab = FindChildComponent<JavelinMissileBehaviour>(x, index)?.SparkPrefab;
+                var javInit = ResolveReplicaJavelin(id, index);
+                GameObject sparkPrefab = javInit ? javInit.SparkPrefab : null;
+                if (sparkPrefab)
+                    cachedJavelinSparkPrefab = sparkPrefab;
+                else
+                    sparkPrefab = cachedJavelinSparkPrefab;
                 QueueFx(time, () =>
                               {
                                   if (sparkPrefab)
                                       Instantiate(sparkPrefab, (Vector3)pos, Quaternion.identity);
-                                  if (items.TryGetValue(id, out var x2))
-                                  {
-                                      var jav = FindChildComponent<JavelinMissileBehaviour>(x2, index);
-                                      if (jav && jav.TrailParticleEffect)
-                                          jav.TrailParticleEffect.gameObject.SetActive(false);
-                                  }
+                                  var jav = ResolveReplicaJavelin(id, index);
+                                  if (jav && jav.TrailParticleEffect)
+                                      jav.TrailParticleEffect.gameObject.SetActive(false);
                               });
             }
             else if (kind == ItemFxFireworkUse)
@@ -2557,11 +2586,13 @@ namespace PlayLink
             {
                 QueueFx(time, () =>
                               {
-                                  if (!items.TryGetValue(id, out var x) || !x.root)
-                                      return;
-                                  var jav = FindChildComponent<JavelinMissileBehaviour>(x, index);
+                                  var jav = ResolveReplicaJavelin(id, index);
                                   if (!jav)
                                       return;
+                                  if (jav.ExplosionEffect)
+                                      cachedJavelinExplosionPrefab = jav.ExplosionEffect;
+                                  if (jav.SparkPrefab)
+                                      cachedJavelinSparkPrefab = jav.SparkPrefab;
                                   if (jav.TrailParticleEffect)
                                   {
                                       jav.TrailParticleEffect.gameObject.SetActive(true);

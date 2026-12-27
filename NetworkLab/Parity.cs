@@ -181,5 +181,133 @@ public partial class Lab
                 " target=" + other.transform.position + " gesture=" + Field("groupGesture"));
         Log.Log("LAB group=" + together);
         yield return Wait(65);
+        // PlayLink 3.1.1 hotfix checks:
+        // 1) FixedCableTool to wall must not yank the body onto the wall anchor.
+        // 2) Paused drag on a FixedCableTool+CableWireTool body must stay where dragged after unpause.
+        // 3) Slow Motion client motion must interpolate smoothly instead of staircase-freezing.
+        if (!host)
+            Global.main.TogglePaused();
+        yield return Wait(65.8);
+        if (!host)
+            Resources.FindObjectsOfTypeAll<ClearButtonBehaviour>()
+                .First(x => x.gameObject.scene.isLoaded)
+                .ClearEverything();
+        double clearDeadline = 68.0;
+        while ((int)Prop("Count") != 0 && clock < clearDeadline)
+            yield return null;
+        if (host)
+        {
+            var pistol = CatalogBehaviour.Main.GetSpawnable("Pistol");
+            Vector2[] spots = { new Vector2(-6, 6), new Vector2(0, 6), new Vector2(2, 6), new Vector2(8, 12) };
+            for (int i = 0; i < spots.Length; i++)
+            {
+                var go = (GameObject)Call("Create", pistol, spots[i], false);
+                var rb = go.GetComponent<Rigidbody2D>();
+                rb.bodyType = RigidbodyType2D.Dynamic;
+                rb.gravityScale = 0f;
+                rb.velocity = Vector2.zero;
+                rb.angularVelocity = 0f;
+                Log.Log(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                      "LAB hotspawn i={0} name={1} req=({2:0.00},{3:0.00}) actual=({4:0.000},{5:0.000})",
+                                      i, go.name, spots[i].x, spots[i].y, go.transform.position.x,
+                                      go.transform.position.y));
+            }
+        }
+        double spawnDeadline = 69.6;
+        while ((int)Prop("Count") < 4 && clock < spawnDeadline)
+            yield return null;
+        var hotIds = Items.Keys.Cast<int>().OrderBy(id => id).ToArray();
+        if (hotIds.Length < 4)
+        {
+            Log.Log("LAB hotfix wallStay=False stretchStay=False slowSmooth=False count=" + hotIds.Length);
+            yield break;
+        }
+        int idWall = hotIds[0], idA = hotIds[1], idB = hotIds[2], idSlow = hotIds[3];
+        const double baseT = 70.0;
+        yield return Wait(baseT);
+        Vector2 wallStart = Root(idWall).transform.position;
+        if (!host)
+        {
+            Call("RequestWire", 2, idWall, 0, Vector2.zero, -1, -1, new Vector2(-2, 6));
+            Call("RequestWire", 2, idA, 0, Vector2.zero, idB, 0, Vector2.zero);
+            Call("RequestWire", 0, idA, 0, Vector2.zero, idB, 0, Vector2.zero);
+        }
+        yield return Wait(baseT + 1.1);
+        Vector2 wallNow = Root(idWall).transform.position;
+        float wallDist = Vector2.Distance(wallNow, new Vector2(-6, 6));
+        float wallShift = Vector2.Distance(wallNow, wallStart);
+        bool wallStay = wallShift < 0.10f;
+        string fjDiag = "";
+        if (host)
+        {
+            var fjs = Root(idWall).GetComponentsInChildren<FixedJoint2D>(true);
+            var wbs = Root(idWall).GetComponentsInChildren<WireBehaviour>(true);
+            if (fjs.Length > 0)
+            {
+                var fj = fjs[0];
+                fjDiag = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                       " fjCount={0} wbCount={1} fjAuto={2} fjConn=({3:0.000},{4:0.000})",
+                                       fjs.Length, wbs.Length, fj.autoConfigureConnectedAnchor,
+                                       fj.connectedAnchor.x, fj.connectedAnchor.y);
+            }
+            else
+            {
+                fjDiag = " fjCount=0 wbCount=" + wbs.Length +
+                         " idWall=" + idWall + " name=" + Root(idWall).name;
+            }
+        }
+        if (!host)
+            Global.main.TogglePaused();
+        yield return Wait(baseT + 2.1);
+        hotfixDragStart = baseT + 2.1;
+        if (!host)
+            Call("Command", idA, 0, (Vector2)Root(idA).transform.position, "grab");
+        yield return Wait(baseT + 4.3);
+        if (!host)
+            Global.main.TogglePaused();
+        yield return Wait(baseT + 5.5);
+        float stretchDist = Vector2.Distance(Root(idA).transform.position, new Vector2(0, 9));
+        bool stretchStay = stretchDist < 0.35f;
+        int hotWires = (int)Prop("WireCount");
+        if (host)
+        {
+            var srb = Root(idSlow).GetComponent<Rigidbody2D>();
+            srb.gravityScale = 0f;
+            srb.velocity = new Vector2(3f, 0f);
+        }
+        else
+        {
+            Global.main.ToggleSlowmotion();
+        }
+        yield return Wait(baseT + 6.5);
+        var slowXs = new List<float>();
+        while (clock < baseT + 7.7)
+        {
+            yield return new WaitForEndOfFrame();
+            if (Root(idSlow))
+                slowXs.Add(Root(idSlow).transform.position.x);
+        }
+        float slowDx = slowXs.Count > 1 ? slowXs[slowXs.Count - 1] - slowXs[0] : 0f;
+        int slowMoving = 0;
+        float slowMaxJump = 0f;
+        for (int i = 1; i < slowXs.Count; i++)
+        {
+            float d = Mathf.Abs(slowXs[i] - slowXs[i - 1]);
+            if (d > 1e-4f)
+                slowMoving++;
+            if (d > slowMaxJump)
+                slowMaxJump = d;
+        }
+        float slowRatio = slowXs.Count > 1 ? (float)slowMoving / (slowXs.Count - 1) : 0f;
+        bool slowSmooth = slowDx > 0.3f && slowRatio >= 0.45f && slowMaxJump < 0.08f;
+        Log.Log(string.Format(
+            System.Globalization.CultureInfo.InvariantCulture,
+            "LAB hotfix wallStay={0} stretchStay={1} slowSmooth={2} wallDist={3:0.000} wallShift={11:0.000} " +
+                "wallStart=({12:0.000},{13:0.000}) wallNow=({14:0.000},{15:0.000}){16} stretchDist={4:0.000} " +
+                "wires={5} slowDx={6:0.000} slowRatio={7:0.000} slowMaxJump={8:0.000} slowSamples={9} ts={10:0.000}",
+            wallStay, stretchStay, slowSmooth, wallDist, stretchDist, hotWires, slowDx, slowRatio,
+            slowMaxJump, slowXs.Count, Time.timeScale, wallShift, wallStart.x, wallStart.y, wallNow.x,
+            wallNow.y, fjDiag));
+        yield return Wait(baseT + 8.0);
     }
 }

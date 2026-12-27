@@ -11,6 +11,7 @@ namespace PlayLink
             public readonly int peerId;
             public GameObject draggerObj;
             public Rigidbody2D draggerBody, dragBody, pauseDragBody;
+            public readonly List<Rigidbody2D> pauseDragGroup = new List<Rigidbody2D>();
             public HingeJoint2D dragJoint;
             public uint dragGesture, activeGesture;
             public bool pauseDragNotified, pauseSnapInit, waitingForGroup, remoteControlRot;
@@ -103,7 +104,7 @@ namespace PlayLink
             {
                 if (slot.peerId == excludePeerId)
                     continue;
-                if (slot.dragBody == b || slot.pauseDragBody == b)
+                if (slot.dragBody == b || slot.pauseDragBody == b || slot.pauseDragGroup.Contains(b))
                     return true;
             }
             return false;
@@ -155,14 +156,33 @@ namespace PlayLink
 
         void ReleasePauseDrag(DragSlot slot)
         {
-            if (slot == null || !slot.pauseDragNotified)
+            if (slot == null || (!slot.pauseDragNotified && slot.pauseDragGroup.Count == 0))
                 return;
             var prev = slot.pauseDragBody;
             slot.pauseDragNotified = false;
             slot.pauseDragBody = null;
             slot.pauseSnapInit = false;
+            Rigidbody2D[] groupCopy = slot.pauseDragGroup.Count > 0 ? slot.pauseDragGroup.ToArray() : null;
+            slot.pauseDragGroup.Clear();
             if (prev && !IsOtherSlotHolding(slot.peerId, prev))
                 prev.BroadcastMessage("OnPlayerDragEnd", SendMessageOptions.DontRequireReceiver);
+            if (groupCopy != null)
+            {
+                for (int i = 0; i < groupCopy.Length; i++)
+                {
+                    var gb = groupCopy[i];
+                    if (gb && gb != prev && !IsOtherSlotHolding(slot.peerId, gb))
+                        gb.BroadcastMessage("OnPlayerDragEnd", SendMessageOptions.DontRequireReceiver);
+                }
+            }
+        }
+
+        internal void ReleaseAllPauseDrags()
+        {
+            RefreshDragSlotKeys();
+            for (int i = 0; i < dragSlotKeys.Count; i++)
+                if (dragSlots.TryGetValue(dragSlotKeys[i], out var slot))
+                    ReleasePauseDrag(slot);
         }
 
         internal Vector2 GetPeerCursor(int peerId)
@@ -380,6 +400,21 @@ namespace PlayLink
                     if (!alreadyHolding)
                         b.BroadcastMessage("OnPlayerDragStart", SendMessageOptions.DontRequireReceiver);
                 }
+                if (peers.TryGetValue(slot.peerId, out var pausePeer) &&
+                    pausePeer.groupGesture == slot.activeGesture && pausePeer.dragGroup.Count > 0)
+                {
+                    foreach (var gb in pausePeer.dragGroup)
+                    {
+                        if (!gb || gb == b ||
+                            (gb.TryGetComponent<PhysicalBehaviour>(out var gbp) && !gbp.PauseDragOverride) ||
+                            slot.pauseDragGroup.Contains(gb))
+                            continue;
+                        bool otherHolding = IsOtherSlotHolding(slot.peerId, gb);
+                        slot.pauseDragGroup.Add(gb);
+                        if (!otherHolding)
+                            gb.BroadcastMessage("OnPlayerDragStart", SendMessageOptions.DontRequireReceiver);
+                    }
+                }
                 float rotation;
                 int angleSnap = (slot.buttons & SnapAngle) != 0 && UserPreferenceManager.Current != null
                                     ? UserPreferenceManager.Current.AngleSnap
@@ -414,8 +449,6 @@ namespace PlayLink
                 activeGesture = slot.activeGesture;
                 MoveGroup(slot.peerId, b, goal, rotation);
                 float nextAngle = b.transform.eulerAngles.z + rotation;
-                b.rotation = nextAngle;
-                b.position = goal;
                 b.transform.SetPositionAndRotation(new Vector3(goal.x, goal.y, b.transform.position.z),
                                                    Quaternion.Euler(0, 0, nextAngle));
             }

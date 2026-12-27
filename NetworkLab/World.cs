@@ -17,6 +17,8 @@ public partial class Lab
     static readonly Vector2 offA = new Vector2(.2f, .1f), offB = new Vector2(-.15f, .12f);
     static readonly double[] cuts = { 7.5, 13, 26 };
     static int human;
+    static bool hotfixDragReleased;
+    static double hotfixDragStart = -1;
     static Vector2 grabbed;
     static IDictionary Items => (IDictionary)Field("items");
     static T Get<T>(object item, string name) => (T)AccessTools.Field(item.GetType(), name).GetValue(item);
@@ -58,6 +60,22 @@ public partial class Lab
     static bool WorldPointer()
     {
         double t = clock;
+        if (!host && hotfixDragStart > 0 && t >= hotfixDragStart && t < hotfixDragStart + 1.4)
+        {
+            if (Time.unscaledTime >= next && (int)Field("intent") > 0)
+            {
+                next = Time.unscaledTime + 1f / 60;
+                Call("SendPointer", new Vector2(0, 9), (byte)1, (int)Field("intent"), 0, false);
+            }
+            return false;
+        }
+        if (!host && hotfixDragStart > 0 && t >= hotfixDragStart + 1.4 && !hotfixDragReleased)
+        {
+            hotfixDragReleased = true;
+            AccessTools.Field(st, "intent").SetValue(s, -1);
+            Call("SendPointer", new Vector2(0, 9), (byte)0, -1, 0, true);
+            return false;
+        }
         if (!host && ((t >= 56 && t < 58) || (t >= 60 && t < 62)))
         {
             if (Time.unscaledTime >= next && (int)Field("intent") > 0)

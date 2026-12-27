@@ -8,13 +8,15 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.1.0.0")]
+[assembly:System.Reflection.AssemblyVersion("3.1.1.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.1.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.1.1")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
+        internal const int MaxWorldItems = 1024;
+        const byte PasteChunk = 48;
         internal Link link;
         class Item
         {
@@ -59,6 +61,8 @@ namespace PlayLink
             public readonly HashSet<Rigidbody2D> dragGroup = new HashSet<Rigidbody2D>();
             public uint groupGesture;
             public ObjectState[] copied;
+            public readonly Dictionary<uint, PasteTransfer> pasteTransfers =
+                new Dictionary<uint, PasteTransfer>();
             public readonly Queue<byte[]> commands = new Queue<byte[]>();
             public bool warnedBusy;
             public PeerState(int id)
@@ -106,11 +110,12 @@ namespace PlayLink
                 }
                 if (!started || !InMap)
                     return;
-                if (Host && (op == Spawn || op == Activate || op == Connect || op == Paste || op == Cut ||
-                             op == Edit || op == Remove || op == Drive || op == DialogSync))
+                if (Host && (op == Spawn || op == Activate || op == Connect || op == Paste ||
+                             op == PasteChunk || op == Cut || op == Edit || op == Remove || op == Drive ||
+                             op == DialogSync))
                 {
                     var peer = GetPeer(fromPeerId);
-                    if (peer.commands.Count < 64)
+                    if (peer.commands.Count < 128)
                         peer.commands.Enqueue(frame);
                     else if (!peer.warnedBusy)
                     {
@@ -686,6 +691,8 @@ namespace PlayLink
             ReleasePeerDrive(peerId);
             ClearPeerMods(peerId);
             ClearPeerPerms(peerId);
+            if (peers.TryGetValue(peerId, out var leaving))
+                leaving.pasteTransfers.Clear();
             peers.Remove(peerId);
             RefreshPeerMapReady();
             Notify(name + " left");
@@ -799,6 +806,7 @@ namespace PlayLink
                 p.dragGroup.Clear();
                 p.groupGesture = 0;
                 p.copied = null;
+                p.pasteTransfers.Clear();
                 p.commands.Clear();
                 p.warnedBusy = false;
             }
@@ -1008,7 +1016,7 @@ namespace PlayLink
             }
             foreach (var root in CatalogBehaviour.SpawnedGameObjects)
             {
-                if (!root || ids.ContainsKey(root) || items.Count >= 256)
+                if (!root || ids.ContainsKey(root) || items.Count >= MaxWorldItems)
                     continue;
                 var info = root.GetComponent<SerialiseInstructions>();
                 if (!info || !info.OriginalSpawnableAsset)
@@ -1145,9 +1153,9 @@ namespace PlayLink
                     w.Write((bool)b);
                     if (!b)
                         continue;
-                    bool useTransform = !x.first && !Global.main.Paused &&
-                                        b.bodyType == RigidbodyType2D.Dynamic &&
-                                        b.interpolation != RigidbodyInterpolation2D.None;
+                    bool useTransform = Global.main.Paused ||
+                                        (b.bodyType == RigidbodyType2D.Dynamic &&
+                                         b.interpolation != RigidbodyInterpolation2D.None);
                     Point(w, useTransform ? (Vector2)b.transform.position : b.position);
                     w.Write(Finite(Mathf.Repeat(useTransform ? b.transform.eulerAngles.z : b.rotation, 360f),
                                    360f));
@@ -1596,7 +1604,7 @@ namespace PlayLink
                             Erase(root);
                         return;
                     }
-                    if (op != Spawn || items.ContainsKey(id) || items.Count >= 256)
+                    if (op != Spawn || items.ContainsKey(id) || items.Count >= MaxWorldItems)
                         throw new IOException();
                     clearingAll = false;
                     string spawnKey = r.ReadString();
@@ -1630,11 +1638,16 @@ namespace PlayLink
                     }
                     return;
                 }
-                if (op == Connect || op == Paste || op == Cut)
+                if (op == Connect || op == Paste || op == PasteChunk || op == Cut)
                 {
                     if (op == Paste)
                     {
                         PasteSelected(activePeerId, r);
+                        return;
+                    }
+                    if (op == PasteChunk)
+                    {
+                        ReadPasteChunk(activePeerId, r);
                         return;
                     }
                     if (!HasPerm(HostPerms.AllowWires))
@@ -1655,7 +1668,7 @@ namespace PlayLink
                         DenyGuest(activePeerId, "Spawn");
                         return;
                     }
-                    if (items.Count >= 256)
+                    if (items.Count >= MaxWorldItems)
                     {
                         TellPeer(activePeerId, "Object limit reached");
                         return;
@@ -2003,7 +2016,7 @@ namespace PlayLink
                 // Sample after Update + FixedUpdate + Rigidbody2D interpolation so moving objects
                 // carry smoothly interpolated render poses aligned to Time.unscaledTime (no 50-vs-60 Hz
                 // beat-frequency micro-stutter).
-                bool activeDrag = held >= 0;
+                bool activeDrag = IsAnyPeerDragging || InputSystem.Held("drag");
                 float interval = link.SteamCongested ? 1f / 30f
                                : (!link.Steam ? 1f / 120f : 1f / 65f);
                 if (paused && !activeDrag && !fixedStepped && now < next + 0.05f)

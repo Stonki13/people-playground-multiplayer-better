@@ -522,6 +522,20 @@ class Check
         host.SendTo(g1.LocalPeerId, new byte[] { 35, 1, 0, 0, 0 });
         SteamClient.SteamId = 2; g1.Pump();
         Assert(g1.Receive(out var ms) && ms[0] == 35, "MapSync (35) delivered");
+
+        // Verify 200 KB PasteChunk (op 48) reliable frame arrives intact on Steam.
+        var bigChunk = new byte[200 * 1024];
+        bigChunk[0] = 48;
+        bigChunk[1] = 0x5A;
+        bigChunk[bigChunk.Length - 1] = 0xA5;
+        SteamClient.SteamId = 2;
+        g1.Send(bigChunk, false);
+        PumpAll(host, (2, g1), (3, g2), (4, g3));
+        var bigRecv = DrainAll(host);
+        Assert(bigRecv.Any(x => x.peerId == g1.LocalPeerId && x.frame.Length == bigChunk.Length &&
+                                x.frame[0] == 48 && x.frame[1] == 0x5A &&
+                                x.frame[x.frame.Length - 1] == 0xA5),
+               "Steam 200 KB PasteChunk (48) delivered intact");
         g1.Send(new byte[] { 36, 1, 0, 0, 0 });
         SteamClient.SteamId = 1; host.Pump();
         Assert(host.Receive(out int mrPeer, out var mr) && mrPeer == g1.LocalPeerId && mr[0] == 36,
@@ -679,6 +693,18 @@ class Check
             while (c3.Receive(out var f)) if (f[1] == 99) ok3 = true;
             return ok1 || ok3;
         }), "LAN traffic continues after Kick");
+
+        // Verify 200 KB PasteChunk (op 48) reliable frame arrives intact on LAN.
+        var lanChunk = new byte[200 * 1024];
+        lanChunk[0] = 48;
+        lanChunk[1] = 0x3C;
+        lanChunk[lanChunk.Length - 1] = 0xC3;
+        c1.Send(lanChunk, false);
+        Assert(WaitUntil(() => DrainAll(host).Any(x => x.peerId == c1.LocalPeerId &&
+                                                       x.frame.Length == lanChunk.Length &&
+                                                       x.frame[0] == 48 && x.frame[1] == 0x3C &&
+                                                       x.frame[x.frame.Length - 1] == 0xC3)),
+               "LAN 200 KB PasteChunk (48) delivered intact");
 
         // Late joiner connects AFTER kick and reuses freed peerId.
         using var late = new Link();

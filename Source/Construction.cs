@@ -10,6 +10,8 @@ namespace PlayLink
     public sealed partial class Session
     {
         const byte Connect = 13, Cut = 14, Paste = 15, Notice = 16;
+        internal const int MaxWorldWires = 2048, MaxWorldLinks = 1024, MaxWorldPins = 1024,
+                           MaxWorldBelts = 512;
         // Keep indices 0..9 identical for NetworkLab compatibility.
         static readonly Type[] Tools = {
             typeof(CableWireTool),              // 0
@@ -182,7 +184,7 @@ namespace PlayLink
             {
                 if (!x.root)
                     continue;
-                if (wires.Count < 512)
+                if (wires.Count < MaxWorldWires)
                 {
                     x.root.GetComponentsInChildren(false, found);
                     foreach (var wire in found)
@@ -190,11 +192,11 @@ namespace PlayLink
                         if (!wire || !wire.lineRenderer || wire.lineRenderer.positionCount < 2)
                             continue;
                         wires[wire.GetInstanceID()] = wire;
-                        if (wires.Count >= 512)
+                        if (wires.Count >= MaxWorldWires)
                             break;
                     }
                 }
-                if (deviceLinks.Count < 256)
+                if (deviceLinks.Count < MaxWorldLinks)
                 {
                     x.root.GetComponentsInChildren(false, foundDevices);
                     foreach (var dev in foundDevices)
@@ -202,11 +204,11 @@ namespace PlayLink
                         if (!dev || !dev.Other)
                             continue;
                         deviceLinks[dev.GetInstanceID()] = dev;
-                        if (deviceLinks.Count >= 256)
+                        if (deviceLinks.Count >= MaxWorldLinks)
                             break;
                     }
                 }
-                if (pins.Count < 256)
+                if (pins.Count < MaxWorldPins)
                 {
                     x.root.GetComponentsInChildren(false, foundPins);
                     foreach (var pin in foundPins)
@@ -214,11 +216,11 @@ namespace PlayLink
                         if (!pin)
                             continue;
                         pins[pin.GetInstanceID()] = pin;
-                        if (pins.Count >= 256)
+                        if (pins.Count >= MaxWorldPins)
                             break;
                     }
                 }
-                if (belts.Count < 128)
+                if (belts.Count < MaxWorldBelts)
                 {
                     x.root.GetComponentsInChildren(false, foundBelts);
                     foreach (var belt in foundBelts)
@@ -226,7 +228,7 @@ namespace PlayLink
                         if (!belt || !belt.Self || !belt.Other)
                             continue;
                         belts[belt.GetInstanceID()] = belt;
-                        if (belts.Count >= 128)
+                        if (belts.Count >= MaxWorldBelts)
                             break;
                     }
                 }
@@ -802,7 +804,7 @@ namespace PlayLink
             // 1. WireBehaviour entries
             var stale = new HashSet<int>(lines.Keys);
             int count = r.ReadInt32();
-            if (count < 0 || count > 512)
+            if (count < 0 || count > MaxWorldWires)
                 throw new IOException();
             for (int i = 0; i < count; i++)
             {
@@ -844,7 +846,7 @@ namespace PlayLink
             // 2. LinkDeviceBehaviour entries (PhaseLink, ActivationLink)
             var staleDev = new HashSet<int>(deviceLines.Keys);
             int devCount = r.ReadInt32();
-            if (devCount < 0 || devCount > 256)
+            if (devCount < 0 || devCount > MaxWorldLinks)
                 throw new IOException();
             for (int i = 0; i < devCount; i++)
             {
@@ -966,7 +968,7 @@ namespace PlayLink
             // 3. PinBehaviour entries
             var stalePins = new HashSet<int>(pinVisuals.Keys);
             int pinCount = r.ReadInt32();
-            if (pinCount < 0 || pinCount > 256)
+            if (pinCount < 0 || pinCount > MaxWorldPins)
                 throw new IOException();
             for (int i = 0; i < pinCount; i++)
             {
@@ -1019,7 +1021,7 @@ namespace PlayLink
             // 4. SerpentineBeltBehaviour entries
             var staleBelts = new HashSet<int>(beltLines.Keys);
             int beltCount = r.ReadInt32();
-            if (beltCount < 0 || beltCount > 128)
+            if (beltCount < 0 || beltCount > MaxWorldBelts)
                 throw new IOException();
             for (int i = 0; i < beltCount; i++)
             {
@@ -1103,14 +1105,14 @@ namespace PlayLink
             Type toolType = Tools[kind];
             if (IsPinTool(toolType))
             {
-                if (pins.Count >= 256)
+                if (pins.Count >= MaxWorldPins)
                     return;
                 AttachPin(toolType, from, anchor);
                 return;
             }
             if (IsLinkDeviceTool(toolType))
             {
-                if (deviceLinks.Count >= 256 || b == -1 || !Body(b, bi, out var target) || target == from ||
+                if (deviceLinks.Count >= MaxWorldLinks || b == -1 || !Body(b, bi, out var target) || target == from ||
                     end.magnitude > 50)
                     return;
                 AttachLinkDevice(toolType, from, anchor, target, end);
@@ -1118,12 +1120,12 @@ namespace PlayLink
             }
             if (IsBeltTool(toolType))
             {
-                if (belts.Count >= 128 || b == -1 || !Body(b, bi, out var target) || target == from)
+                if (belts.Count >= MaxWorldBelts || b == -1 || !Body(b, bi, out var target) || target == from)
                     return;
                 AttachBelt(from, target);
                 return;
             }
-            if (wires.Count >= 512)
+            if (wires.Count >= MaxWorldWires)
                 return;
             Rigidbody2D to = null;
             if (b != -1 && (!Body(b, bi, out to) || (to == from && !IsBandageTool(toolType)) ||
@@ -1249,11 +1251,12 @@ namespace PlayLink
 
                 joint.anchor = anchor;
                 joint.enableCollision = true;
-                if (isFixed && to)
+                if (isFixed)
                 {
                     // Exact match to PPG FixedWireTool.OnDeselect: auto-configure connectedAnchor
-                    // BEFORE assigning connectedBody so Box2D locks the current relative offset
-                    // instead of teleporting the object onto body B's anchor!
+                    // for both body-to-body and body-to-world FixedJoint2Ds so Box2D locks the
+                    // current offset instead of yanking the object onto `end`, and so
+                    // FixedJointWireBehaviour.OnChangePause can re-bake after paused drags.
                     joint.autoConfigureConnectedAnchor = true;
                     joint.connectedBody = to;
                 }
@@ -1266,8 +1269,15 @@ namespace PlayLink
 
                 if (joint is DistanceJoint2D d)
                 {
-                    d.autoConfigureDistance = false;
-                    d.distance = distance > 0 ? Mathf.Clamp(distance, .001f, 128) : length;
+                    if (distance > 0)
+                    {
+                        d.autoConfigureDistance = false;
+                        d.distance = Mathf.Clamp(distance, .001f, 128);
+                    }
+                    else
+                    {
+                        d.autoConfigureDistance = true;
+                    }
                     d.maxDistanceOnly = true;
                 }
                 if (joint is SpringJoint2D s)
@@ -1679,6 +1689,7 @@ namespace PlayLink
                     if (m)
                         Destroy(m);
             missiles.Clear();
+            missileIds.Clear();
             wires.Clear();
             lines.Clear();
             paths.Clear();

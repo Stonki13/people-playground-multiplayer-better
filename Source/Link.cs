@@ -23,7 +23,7 @@ namespace PlayLink
     public sealed partial class Link : IDisposable
     {
         public const int MaxPlayers = 12, MaxGuests = 11;
-        const int Port = 28172, Max = 262144, MaxNameBytes = 32;
+        const int Port = 28172, Max = 512000, MaxNameBytes = 32;
         const byte Hello = 240, Welcome = 241, Ack = 242, Bye = 243, Ping = 244, Pong = 245;
         const int PingIntervalMs = 2000;
 

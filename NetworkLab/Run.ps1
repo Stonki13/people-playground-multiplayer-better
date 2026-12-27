@@ -93,6 +93,10 @@ if($Scenario -contains 'world'){
         if($logs["world/$role"] -notcontains 'LAB linked=True'){$problems+="Flipped paste or spring attachment failed on $role"}
         if(!($logs["world/$role"] -like 'LAB parity parts=2 wires=1 blasts=1 env=True')){$problems+="Guest paste, blast or weather mismatch on $role"}
     }
+    $hotfixGuest=$results | Where-Object {$_ -like 'LAB hotfix *'}
+    if(!$hotfixGuest -or $hotfixGuest -notmatch 'wallStay=True stretchStay=True slowSmooth=True'){$problems+="Hotfix check failed on guest: $hotfixGuest"}
+    $hotfixHost=$logs['world/host'] | Where-Object {$_ -like 'LAB hotfix *'}
+    if(!$hotfixHost -or $hotfixHost -notmatch 'wallStay=True stretchStay=True'){$problems+="Hotfix check failed on host: $hotfixHost"}
     $state=$results | Where-Object {$_ -like 'LAB world *'}
     if(!$state -or (Read-Number $state 'differs') -ne 0 -or (Read-Number $state 'wounds') -lt 1){$problems+='Worlds differ'}
     else{foreach($field in 'position','angle','health','wound'){if((Read-Number $state $field) -gt $(if($field -eq 'health'){0.1}else{0.01})){$problems+="Worlds differ in $field"}}}

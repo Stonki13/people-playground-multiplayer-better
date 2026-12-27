@@ -1640,11 +1640,11 @@ namespace PlayLink
                 var parent = b.transform.parent;
                 if (parent && dragGroup.Contains(parent.GetComponentInParent<Rigidbody2D>()))
                     continue;
-                Vector2 nextPos = goal + (Vector2)(q * (b.position - primary.position));
-                float nextAngle = b.rotation + rotation;
-                b.position = nextPos;
-                b.rotation = nextAngle;
-                // Paused physics does not advance interpolation. Update the host renderer as well.
+                Vector2 nextPos =
+                    goal + (Vector2)(q * ((Vector2)b.transform.position - (Vector2)primary.transform.position));
+                float nextAngle = b.transform.eulerAngles.z + rotation;
+                // Paused physics does not advance interpolation. Update the host transform only so
+                // Box2D auto-reconfiguring joints match vanilla PPG DragTool.OnHold.
                 b.transform.SetPositionAndRotation(new Vector3(nextPos.x, nextPos.y, b.transform.position.z),
                                                   Quaternion.Euler(0, 0, nextAngle));
             }
@@ -1666,11 +1666,11 @@ namespace PlayLink
                 var parent = b.transform.parent;
                 if (parent && peer.dragGroup.Contains(parent.GetComponentInParent<Rigidbody2D>()))
                     continue;
-                Vector2 nextPos = goal + (Vector2)(q * (b.position - primary.position));
-                float nextAngle = b.rotation + rotation;
-                b.position = nextPos;
-                b.rotation = nextAngle;
-                // Paused physics does not advance interpolation. Update the host renderer as well.
+                Vector2 nextPos =
+                    goal + (Vector2)(q * ((Vector2)b.transform.position - (Vector2)primary.transform.position));
+                float nextAngle = b.transform.eulerAngles.z + rotation;
+                // Paused physics does not advance interpolation. Update the host transform only so
+                // Box2D auto-reconfiguring joints match vanilla PPG DragTool.OnHold.
                 b.transform.SetPositionAndRotation(new Vector3(nextPos.x, nextPos.y, b.transform.position.z),
                                                   Quaternion.Euler(0, 0, nextAngle));
             }

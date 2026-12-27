@@ -89,6 +89,7 @@ namespace PlayLink
         readonly Dictionary<int, ClientTracer> clientTracers = new Dictionary<int, ClientTracer>();
         readonly List<ClientBolt> clientBolts = new List<ClientBolt>();
         readonly Dictionary<int, GameObject> missiles = new Dictionary<int, GameObject>();
+        readonly Dictionary<GameObject, int> missileIds = new Dictionary<GameObject, int>();
         readonly Dictionary<FirearmBehaviour,
                             UnityEngine.Events.UnityAction<BallisticsEmitter.CallbackParams>> hits =
             new Dictionary<FirearmBehaviour,
@@ -723,6 +724,7 @@ namespace PlayLink
                     continue;
                 int id = ++serial;
                 missiles[id] = missile;
+                missileIds[missile] = id;
                 Send(Launch, w =>
                              {
                                  w.Write(pair.Key);
@@ -734,10 +736,37 @@ namespace PlayLink
             }
         }
 
+        bool TryLocateMissile(GameObject root, out int missileId)
+        {
+            if (root && missileIds.TryGetValue(root, out missileId))
+                return true;
+            missileId = 0;
+            return false;
+        }
+
+        static void DetachMissileTrails(GameObject go)
+        {
+            if (!go)
+                return;
+            var systems = go.GetComponentsInChildren<ParticleSystem>(false);
+            for (int i = 0; i < systems.Length; i++)
+            {
+                var ps = systems[i];
+                if (!ps || (!ps.isPlaying && !ps.isEmitting && ps.particleCount == 0))
+                    continue;
+                ps.transform.SetParent(null, true);
+                ps.Stop(true, ParticleSystemStopBehavior.StopEmitting);
+                var del = ps.gameObject.GetComponent<DeleteAfterTime>() ?? ps.gameObject.AddComponent<DeleteAfterTime>();
+                del.Life = 5f;
+            }
+        }
+
         void WriteMissiles(BinaryWriter w)
         {
             foreach (int id in missiles.Where(p => !p.Value).Select(p => p.Key).ToArray())
                 missiles.Remove(id);
+            foreach (var k in missileIds.Where(p => !p.Key).Select(p => p.Key).ToArray())
+                missileIds.Remove(k);
             w.Write(missiles.Count);
             foreach (var pair in missiles)
             {
@@ -763,7 +792,9 @@ namespace PlayLink
             }
             foreach (int id in remaining)
             {
-                Destroy(missiles[id]);
+                var gone = missiles[id];
+                DetachMissileTrails(gone);
+                Destroy(gone);
                 missiles.Remove(id);
             }
         }
@@ -1292,18 +1323,78 @@ namespace PlayLink
                 return;
             var model =
                 launcher.projectileAsset ? launcher.projectileAsset.Prefab : launcher.projectilePrefab;
-            var go = new GameObject("Remote projectile");
-            missiles[id] = go;
-            go.transform.position = pos;
-            var sprite = model ? model.GetComponentInChildren<SpriteRenderer>() : null;
-            if (sprite)
+            GameObject go;
+            var javPrefab = model ? model.GetComponentInChildren<JavelinMissileBehaviour>(true) : null;
+            if (javPrefab != null)
             {
-                var sr = go.AddComponent<SpriteRenderer>();
-                sr.sprite = sprite.sprite;
-                sr.color = sprite.color;
-                sr.sortingLayerID = sprite.sortingLayerID;
-                go.transform.localScale = sprite.transform.lossyScale;
+                go = Instantiate(model, (Vector3)pos, Quaternion.identity);
+                foreach (var rb in go.GetComponentsInChildren<Rigidbody2D>(true))
+                {
+                    rb.simulated = false;
+                    rb.interpolation = RigidbodyInterpolation2D.None;
+                }
+                foreach (var col in go.GetComponentsInChildren<Collider2D>(true))
+                    col.enabled = false;
+                foreach (var src in go.GetComponentsInChildren<AudioSource>(true))
+                {
+                    src.Stop();
+                    src.mute = true;
+                    src.enabled = false;
+                }
+                foreach (var phys in go.GetComponentsInChildren<PhysicalBehaviour>(true))
+                    phys.enabled = false;
+                foreach (var proj in go.GetComponentsInChildren<ProjectileBehaviour>(true))
+                    proj.enabled = false;
+                foreach (var deb in go.GetComponentsInChildren<DebrisComponent>(true))
+                    deb.enabled = false;
+                var jav = go.GetComponentInChildren<JavelinMissileBehaviour>(true);
+                if (jav)
+                {
+                    if (jav.ExplosionEffect)
+                        cachedJavelinExplosionPrefab = jav.ExplosionEffect;
+                    if (jav.SparkPrefab)
+                        cachedJavelinSparkPrefab = jav.SparkPrefab;
+                    if (jav.TrailParticleEffect)
+                        jav.TrailParticleEffect.gameObject.SetActive(false);
+                    if (jav.Glow)
+                        jav.Glow.SetActive(false);
+                }
             }
+            else if (model && (model.GetComponentInChildren<ParticleSystem>(true) ||
+                               model.GetComponentInChildren<TrailRenderer>(true)))
+            {
+                go = Instantiate(model, (Vector3)pos, Quaternion.identity);
+                foreach (var rb in go.GetComponentsInChildren<Rigidbody2D>(true))
+                {
+                    rb.simulated = false;
+                    rb.interpolation = RigidbodyInterpolation2D.None;
+                }
+                foreach (var col in go.GetComponentsInChildren<Collider2D>(true))
+                    col.enabled = false;
+                foreach (var src in go.GetComponentsInChildren<AudioSource>(true))
+                {
+                    src.Stop();
+                    src.mute = true;
+                    src.enabled = false;
+                }
+                foreach (var mb in go.GetComponentsInChildren<MonoBehaviour>(true))
+                    mb.enabled = false;
+            }
+            else
+            {
+                go = new GameObject("Remote projectile");
+                go.transform.position = pos;
+                var sprite = model ? model.GetComponentInChildren<SpriteRenderer>() : null;
+                if (sprite)
+                {
+                    var sr = go.AddComponent<SpriteRenderer>();
+                    sr.sprite = sprite.sprite;
+                    sr.color = sprite.color;
+                    sr.sortingLayerID = sprite.sortingLayerID;
+                    go.transform.localScale = sprite.transform.lossyScale;
+                }
+            }
+            missiles[id] = go;
             if (launcher.muzzleFlashPrefab)
                 Instantiate(launcher.muzzleFlashPrefab, (Vector3)pos, launcher.transform.rotation)
                     .transform.right = launcher.GetBarrelDirection();
