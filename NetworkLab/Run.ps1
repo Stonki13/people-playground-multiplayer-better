@@ -15,7 +15,7 @@ New-Item $LabRoot -ItemType Directory | Out-Null
 $LabRoot=(Resolve-Path $LabRoot).Path
 Write-Host "Keeping test copies and logs in $LabRoot"
 $managed=Join-Path $Game 'People Playground_Data\Managed'
-$refs='mscorlib','System','System.Core','netstandard','UnityEngine','UnityEngine.CoreModule','UnityEngine.Physics2DModule','UnityEngine.ParticleSystemModule','UnityEngine.UI','UnityEngine.UIModule','Assembly-CSharp','Assembly-CSharp-firstpass' | ForEach-Object { "/reference:$managed\$_.dll" }
+$refs='mscorlib','System','System.Core','netstandard','UnityEngine','UnityEngine.CoreModule','UnityEngine.AudioModule','UnityEngine.Physics2DModule','UnityEngine.ParticleSystemModule','UnityEngine.UI','UnityEngine.UIModule','Assembly-CSharp','Assembly-CSharp-firstpass' | ForEach-Object { "/reference:$managed\$_.dll" }
 $refs+="/reference:$core\BepInEx.dll"
 $refs+="/reference:$core\0Harmony.dll"
 $sdk=dotnet --version

@@ -1,8 +1,8 @@
 # People Playground Multiplayer Better
 
-**PlayLink 3.0.1** is an unofficial up-to-12-player co-op mod for People Playground on Windows x64. One player hosts the physics simulation. Up to 11 friends can join, drag objects, fire weapons, drive vehicles, build connections, use shared Workshop mods, and spawn items in the same scene.
+**PlayLink 3.1.0** is an unofficial up-to-12-player co-op mod for People Playground on Windows x64. One player hosts the physics simulation. Up to 11 friends can join, drag objects, fire weapons, drive vehicles, build connections, use shared Workshop mods, chat, and spawn items in the same scene.
 
-**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-3.0.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
+**[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-3.1.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
 ## Install once
 
@@ -43,7 +43,7 @@ Both players use their usual input bindings. The host simulates physics and hold
 - Spawn items and saved builds with Q/E. Activate, hold to fire, delete, flip, copy, paste and undo with the game's bindings. Undo acts on shared history.
 - Right-click to freeze, ignite, toggle weightlessness, change collision, delete wires, or use dynamic context options (such as making humans walk or sit). Both players can resize, arrange layers, edit weather, pause, use slow motion and clear the chamber, living things or debris.
 - Select a supported wire tool in the toolbar or cycle with B. Drag to connect. Delete cuts the closest wire in wire or drag mode. Backspace switches to drag.
-- **Host permissions.** In the F4 panel, the host can toggle guest permissions live (`Spawn`, `Contraptions`, `Pause`, `SlowMo`, `Clear`, `Delete`, `Explosives`, `Environment`, `Wires`, `Vehicles`, `Context Actions`) or kick players. Denied actions send a targeted notice only to the requesting guest.
+- **Host permissions & chat.** In the F4 panel, the host can toggle global or per-player guest permissions live (`Spawn`, `Contraptions`, `Pause`, `Slow Mo`, `Clear Map`, `Delete / Undo`, `Explosives`, `Environment`, `Wires`, `Vehicles`, `Context Menu`, `Powers`), mute players in chat, or kick players. Denied actions send a targeted notice only to the requesting guest. Press `Enter` to open in-game chat.
 - **Workshop mods.** The active mod list syncs between host and guests so everyone can compare matching/missing mods in the F4 **Mods** tab. Modded items (including items with custom `InstantiateOverride`) work when players share the mod.
 
 **Contraptions.** The host can paste a vanilla build and the guest receives its supported objects and wire geometry. Guests can select their own saved build and press Q or E. The host can leave their selection alone. PlayLink uses the host's local copy when the file matches. Otherwise it rebuilds supported vanilla parts, poses, frozen bodies, pins, wires, and component settings through People Playground's native converter from a strict, Deflate-compressed description. Mod components and unsupported types are skipped. No raw save files cross the network. Workshop downloads must finish before selecting them.

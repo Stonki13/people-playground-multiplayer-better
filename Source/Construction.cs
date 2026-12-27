@@ -38,7 +38,10 @@ namespace PlayLink
             typeof(ActivationLinkTool),         // 23
             typeof(PinTool),                    // 24
             typeof(WoodPinTool),                // 25
-            typeof(SerpentineBeltTool)          // 26
+            typeof(SerpentineBeltTool),         // 26
+#pragma warning disable 0612, 0618
+            typeof(SliderTool)                  // 27
+#pragma warning restore 0612, 0618
         };
         static readonly string[] Names = {
             "Cable",        "Rigid",          "Fixed",       "Activation",     "Power",
@@ -46,7 +49,7 @@ namespace PlayLink
             "Steel Binding","Wood Binding",   "Chain",       "Rope",           "Wood Strut",
             "Heat Pipe",    "Bandage",        "Strong Spring","Destr. Spring", "Destr. Activation",
             "Destr. Blue",  "Destr. Red",     "Phase Link",  "Activation Link","Pin",
-            "Wood Pin",     "Belt"
+            "Wood Pin",     "Belt",           "Slider"
         };
 
         readonly Dictionary<int, LineRenderer> lines = new Dictionary<int, LineRenderer>();
@@ -110,6 +113,13 @@ namespace PlayLink
 
         static bool IsFixedTool(Type t) => typeof(FixedWireTool).IsAssignableFrom(t);
         static bool IsSpringTool(Type t) => typeof(SpringJointWireTool).IsAssignableFrom(t);
+#pragma warning disable 0612, 0618
+        static bool IsSliderTool(Type t) => typeof(SliderTool).IsAssignableFrom(t);
+        static readonly System.Reflection.FieldInfo
+            sliderWireColorField = AccessTools.Field(typeof(SliderTool), "WireColor"),
+            sliderWireMaterialField = AccessTools.Field(typeof(SliderTool), "WireMaterial"),
+            sliderWireWidthField = AccessTools.Field(typeof(SliderTool), "WireWidth");
+#pragma warning restore 0612, 0618
         static bool IsLinkDeviceTool(Type t) => typeof(LinkDeviceTool).IsAssignableFrom(t);
         static bool IsPinTool(Type t) => typeof(PinTool).IsAssignableFrom(t);
         static bool IsBeltTool(Type t) => typeof(SerpentineBeltTool).IsAssignableFrom(t);
@@ -1224,10 +1234,13 @@ namespace PlayLink
                 var tool = toolObject.AddComponent(toolType);
                 bool isFixed = IsFixedTool(toolType);
                 bool isSpring = IsSpringTool(toolType);
+                bool isSlider = IsSliderTool(toolType);
                 if (isFixed)
                     joint = from.gameObject.AddComponent<FixedJoint2D>();
                 else if (isSpring)
                     joint = from.gameObject.AddComponent<SpringJoint2D>();
+                else if (isSlider)
+                    joint = from.gameObject.AddComponent<SliderJoint2D>();
                 else
                     joint = from.gameObject.AddComponent<DistanceJoint2D>();
 
@@ -1262,6 +1275,15 @@ namespace PlayLink
                     s.autoConfigureDistance = false;
                     s.distance = length;
                     s.frequency = 3;
+                }
+                if (joint is SliderJoint2D slider)
+                {
+                    slider.autoConfigureAngle = true;
+                    slider.useLimits = false;
+                    sliderWireColorField?.SetValue(tool, Color.white);
+                    if (sliderWireMaterialField != null && !(sliderWireMaterialField.GetValue(tool) as Material))
+                        sliderWireMaterialField.SetValue(tool, Resources.Load<Material>("Materials/SlidePiston"));
+                    sliderWireWidthField?.SetValue(tool, 0.1f);
                 }
                 var method = AccessTools.Method(toolType, "OnJointCreate");
                 method.Invoke(tool, isFixed ? new object[] { joint, world } : new object[] { joint });
@@ -1500,6 +1522,12 @@ namespace PlayLink
                 matName = "Wire";
                 width = 0.03f;
                 color = SerpentineBeltTool.WireColor;
+                break;
+            case 27:
+                matName = "SlidePiston";
+                width = 0.1f;
+                texMode = LineTextureMode.Stretch;
+                caps = 0;
                 break;
             }
             preview.sharedMaterial = WireStyle(matName);

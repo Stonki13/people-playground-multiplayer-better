@@ -544,12 +544,21 @@ class Check
         host.SendTo(g1.LocalPeerId, new byte[] { 40, 1, 0 });
         host.SendTo(g1.LocalPeerId, new byte[] { 41, 1, 0 });
         host.SendTo(g1.LocalPeerId, new byte[] { 42, 1, 0 });
+        host.SendTo(g1.LocalPeerId, new byte[] { 44, 1, 0 });
+        host.SendTo(g1.LocalPeerId, new byte[] { 45, 1, 0 });
+        host.SendTo(g1.LocalPeerId, new byte[] { 47, 1, 0 });
         g1.Send(new byte[] { 39, 1, 0, 0, 0 });
+        g1.Send(new byte[] { 43, 1, 0, 0, 0 });
+        g1.Send(new byte[] { 46, 1, 0, 0, 0 });
         PumpAll(host, (2, g1), (3, g2), (4, g3));
         var ops = DrainAll(g1).Select(x => x.frame[0]).ToHashSet();
         Assert(ops.Contains(38) && ops.Contains(40) && ops.Contains(41) && ops.Contains(42),
                "AudioLoop (38), WallBloodFx (40), PermsSync (41), ModList (42) delivered");
-        Assert(host.Receive(out var dr) && dr[0] == 39, "Drive (39) delivered");
+        Assert(ops.Contains(44) && ops.Contains(45) && ops.Contains(47),
+               "LiquidFx (44), DisplaySync (45), ChatOp (47) delivered");
+        var hostOps = DrainAll(host).Select(x => x.frame[0]).ToHashSet();
+        Assert(hostOps.Contains(39) && hostOps.Contains(43) && hostOps.Contains(46),
+               "Drive (39), PowerOp (43), DialogSync (46) delivered");
 
         // Kick g2 while g1 and g3 stay connected.
         int kickedId = g2.LocalPeerId;

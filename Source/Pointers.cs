@@ -8,7 +8,8 @@ namespace PlayLink
     public sealed partial class Session
     {
         const byte PointerOp = 5;
-        const byte Down = 1, Right = 2, Using = 4, Away = 8, LockAngle = 16, SnapAngle = 32, InMenu = 64;
+        const byte Down = 1, Right = 2, Using = 4, Away = 8, LockAngle = 16, SnapAngle = 32, InMenu = 64,
+                   GentleDrag = 128;
 
         // Subtle, high-contrast PPG-compatible palette (no neon slabs).
         static readonly Color[] PeerPalette = new Color[]
@@ -220,6 +221,9 @@ namespace PlayLink
                 bits |= Using;
             if (InputSystem.Held("snap"))
                 bits |= SnapAngle;
+            if (Global.main.ToolControllerBehaviour &&
+                Global.main.ToolControllerBehaviour.CurrentTool is GentleDragTool)
+                bits |= GentleDrag;
             Vector2 target = InputSystem.Held("snap")
                                  ? (Vector2)(Utils.Snap((Vector3)p + WorldGridOffset.Offset,
                                                         1.2136364f * UserPreferenceManager.Current.GridSnap) -
@@ -307,6 +311,9 @@ namespace PlayLink
                     bits |= Right;
                 if (InputSystem.Held("activateDirect"))
                     bits |= Using;
+                if (Global.main.ToolControllerBehaviour &&
+                    Global.main.ToolControllerBehaviour.CurrentTool is GentleDragTool)
+                    bits |= GentleDrag;
             }
             if ((bits & Down) == 0 || mode >= 0)
             {

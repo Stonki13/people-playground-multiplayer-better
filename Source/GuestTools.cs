@@ -10,7 +10,95 @@ namespace PlayLink
 {
     public sealed partial class Session
     {
-        const byte Edit = 21, Cleared = 22, Drive = 39;
+        const byte Edit = 21, Cleared = 22, Drive = 39, DialogSync = 46;
+        enum DialogValueKind : byte
+        {
+            Text = 0,
+            Float = 1,
+            Int = 2,
+            KeyCode = 3,
+            Color = 4
+        }
+        sealed class PendingDialogCapture
+        {
+            public string identity;
+            public readonly List<int> targets = new List<int>();
+            public bool openedDialog;
+        }
+        sealed class HostDialogInjection
+        {
+            public bool suppressOnly;
+            public DialogValueKind kind;
+            public string textVal = "";
+            public KeyCode keyVal = KeyCode.None;
+            public Color colorVal = Color.white;
+            public UnityEngine.Events.UnityAction[] deferredTextActions;
+            public UnityEngine.Events.UnityAction[] deferredKeyActions;
+            public ColorpickerDialogBehaviour colorTarget;
+            public UnityEngine.Events.UnityEvent<Color> savedOnApply;
+            public UnityEngine.Events.UnityEvent savedOnCancel;
+            public UnityEngine.Events.UnityEvent<Color> tempOnApply;
+            public bool applied;
+        }
+        static readonly HashSet<string> DialogButtonIds = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "couplerStickDistance", "setLoudness", "setBulbColour", "setCounterWrap",
+            "setDetectorRange", "changeDisplayText", "setEditableTint", "setColour",
+            "setGateMaxPower", "setGateThreshold",
+            "heatingElementThingWhateverWhoCaresAtThisPoint", "setHoverThrusterRange",
+            "changeKeyTrigger", "changeKeyTriggerDescription", "setLagboxDelay",
+            "setLaserColour", "setLiquidGateThreshold", "setMetronomeFrequency",
+            "servoSetDelta", "servoSetSpeed", "setAngle", "setTemperature",
+            "pointerSetSpeed", "rotorSetSpeed", "setPhase", "setSpeed",
+            "setTimedGateDuration", "changeRadioChannel", "winchSetLower", "winchSetUpper"
+        };
+        static PendingDialogCapture activeGuestDialog;
+        static PendingDialogCapture activeGuestColorDialog;
+        static HostDialogInjection activeHostDialog;
+        static GameObject hostDialogStubGo;
+        static DialogBox hostDialogStub;
+        static readonly FieldInfo dialogTextMeshField = AccessTools.Field(typeof(DialogBox), "TextMesh");
+        static readonly FieldInfo dialogInputFieldField = AccessTools.Field(typeof(DialogBox), "InputField");
+        static readonly Type tmpTextType = AccessTools.TypeByName("TMPro.TextMeshProUGUI");
+        static readonly Type tmpInputFieldType = AccessTools.TypeByName("TMPro.TMP_InputField");
+        static readonly PropertyInfo tmpInputTextProp =
+            tmpInputFieldType != null ? AccessTools.Property(tmpInputFieldType, "text") : null;
+        static readonly PropertyInfo tmpInputContentTypeProp =
+            tmpInputFieldType != null ? AccessTools.Property(tmpInputFieldType, "contentType") : null;
+        static readonly PropertyInfo tmpInputTextCompProp =
+            tmpInputFieldType != null ? AccessTools.Property(tmpInputFieldType, "textComponent") : null;
+        static readonly PropertyInfo tmpInputPlaceholderProp =
+            tmpInputFieldType != null ? AccessTools.Property(tmpInputFieldType, "placeholder") : null;
+        static void SetDialogInputText(DialogBox dialog, string text)
+        {
+            if (!dialog || dialogInputFieldField == null || tmpInputTextProp == null)
+                return;
+            var input = dialogInputFieldField.GetValue(dialog);
+            if (input != null)
+                tmpInputTextProp.SetValue(input, text ?? "", null);
+        }
+        static string GetDialogInputText(DialogBox dialog)
+        {
+            if (!dialog)
+                return "";
+            if (dialogInputFieldField != null && tmpInputTextProp != null)
+            {
+                var input = dialogInputFieldField.GetValue(dialog);
+                if (input != null)
+                    return tmpInputTextProp.GetValue(input, null) as string ?? "";
+            }
+            return dialog.EnteredText ?? "";
+        }
+        static int GetDialogInputContentType(DialogBox dialog)
+        {
+            if (!dialog || dialogInputFieldField == null || tmpInputContentTypeProp == null)
+                return 0;
+            var input = dialogInputFieldField.GetValue(dialog);
+            if (input == null)
+                return 0;
+            var val = tmpInputContentTypeProp.GetValue(input, null);
+            return val != null ? Convert.ToInt32(val) : 0;
+        }
         static readonly string[] driveActions = {
             "driveLeft", "driveRight", "driveShoot",
             "driveExtra1", "driveExtra2", "driveExtra3", "driveExtra4"
@@ -119,6 +207,7 @@ namespace PlayLink
                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeThermalVisionUpdate)));
             patch.Patch(AccessTools.Method(typeof(ThermalVisionTempDisplayBehaviour), "Update"),
                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterThermalTempDisplayUpdate)));
+            PatchDialogs(patch);
             PatchDriving(patch);
         }
         static readonly FieldInfo thermalTexField = AccessTools.Field(typeof(ThermalVisionBehaviour), "tex"),
@@ -932,6 +1021,443 @@ namespace PlayLink
             if (IsReplica)
                 Main.contextWire = 0;
         }
+        static void PatchDialogs(Harmony patch)
+        {
+            var textEntry = AccessTools.Method(
+                typeof(DialogBoxManager), "TextEntry",
+                new[] { typeof(string), typeof(string), typeof(DialogButton[]) });
+            if (textEntry != null)
+                patch.Patch(textEntry,
+                            prefix: new HarmonyMethod(typeof(Session), nameof(BeforeDialogTextEntry)),
+                            postfix: new HarmonyMethod(typeof(Session), nameof(AfterDialogTextEntry)));
+            var keyEntry = AccessTools.Method(
+                typeof(DialogBoxManager), "KeyEntry",
+                new[] { typeof(string), typeof(KeyCode), typeof(DialogButton[]) });
+            if (keyEntry != null)
+                patch.Patch(keyEntry,
+                            prefix: new HarmonyMethod(typeof(Session), nameof(BeforeDialogKeyEntry)),
+                            postfix: new HarmonyMethod(typeof(Session), nameof(AfterDialogKeyEntry)));
+            var colorOpen = AccessTools.Method(typeof(ColorpickerDialogBehaviour), "Open",
+                                               new[] { typeof(Color) });
+            if (colorOpen != null)
+                patch.Patch(colorOpen,
+                            prefix: new HarmonyMethod(typeof(Session), nameof(BeforeColorpickerOpen)));
+            var colorApply = AccessTools.Method(typeof(ColorpickerDialogBehaviour), "Apply");
+            if (colorApply != null)
+                patch.Patch(colorApply,
+                            prefix: new HarmonyMethod(typeof(Session), nameof(BeforeColorpickerApply)));
+            var colorCancel = AccessTools.Method(typeof(ColorpickerDialogBehaviour), "Cancel");
+            if (colorCancel != null)
+                patch.Patch(colorCancel,
+                            postfix: new HarmonyMethod(typeof(Session), nameof(AfterColorpickerCancel)));
+        }
+        static DialogBox EnsureHostDialogStub(bool keyBox)
+        {
+            if (!hostDialogStubGo)
+            {
+                hostDialogStubGo = new GameObject("PlayLinkHostDialogStub");
+                hostDialogStubGo.SetActive(false);
+                DontDestroyOnLoad(hostDialogStubGo);
+                hostDialogStub = hostDialogStubGo.AddComponent<DialogBox>();
+                var titleGo = new GameObject("Title");
+                titleGo.transform.SetParent(hostDialogStubGo.transform, false);
+                if (tmpTextType != null && dialogTextMeshField != null)
+                    dialogTextMeshField.SetValue(hostDialogStub, titleGo.AddComponent(tmpTextType));
+                var inputGo = new GameObject("Input");
+                inputGo.transform.SetParent(hostDialogStubGo.transform, false);
+                if (tmpInputFieldType != null && dialogInputFieldField != null)
+                {
+                    var input = inputGo.AddComponent(tmpInputFieldType);
+                    dialogInputFieldField.SetValue(hostDialogStub, input);
+                    if (tmpTextType != null)
+                    {
+                        var textGo = new GameObject("Text");
+                        textGo.transform.SetParent(inputGo.transform, false);
+                        tmpInputTextCompProp?.SetValue(input, textGo.AddComponent(tmpTextType), null);
+                        var phGo = new GameObject("Placeholder");
+                        phGo.transform.SetParent(inputGo.transform, false);
+                        tmpInputPlaceholderProp?.SetValue(input, phGo.AddComponent(tmpTextType), null);
+                    }
+                }
+                var keyGo = new GameObject("Key");
+                keyGo.transform.SetParent(hostDialogStubGo.transform, false);
+                hostDialogStub.KeyField = keyGo.AddComponent<KeyTriggerEditor>();
+            }
+            hostDialogStub.ShowTextBox = !keyBox;
+            hostDialogStub.ShowKeyBox = keyBox;
+            return hostDialogStub;
+        }
+        static UnityEngine.Events.UnityAction[] FindApplyActions(DialogButton[] buttons)
+        {
+            if (buttons == null || buttons.Length == 0)
+                return null;
+            for (int i = 0; i < buttons.Length; i++)
+            {
+                string label = buttons[i].Label;
+                if (string.Equals(label, "Apply", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(label, "OK", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(label, "Set", StringComparison.OrdinalIgnoreCase))
+                    return buttons[i].Actions;
+            }
+            return buttons[0].Actions;
+        }
+        static bool BeforeDialogTextEntry(DialogButton[] __2, ref DialogBox __result)
+        {
+            if (activeHostDialog == null)
+                return true;
+            var stub = EnsureHostDialogStub(false);
+            if (!activeHostDialog.suppressOnly)
+            {
+                SetDialogInputText(stub, activeHostDialog.textVal);
+                activeHostDialog.deferredTextActions = FindApplyActions(__2);
+            }
+            __result = stub;
+            return false;
+        }
+        static void AfterDialogTextEntry(DialogBox __result)
+        {
+            if (!IsReplica || activeGuestDialog == null || !__result || __result.Buttons == null)
+                return;
+            var cap = activeGuestDialog;
+            cap.openedDialog = true;
+            WrapGuestDialogApply(__result, cap, false);
+        }
+        static bool BeforeDialogKeyEntry(DialogButton[] __2, ref DialogBox __result)
+        {
+            if (activeHostDialog == null)
+                return true;
+            var stub = EnsureHostDialogStub(true);
+            if (!activeHostDialog.suppressOnly)
+            {
+                stub.KeyField.SetKey = activeHostDialog.keyVal;
+                activeHostDialog.deferredKeyActions = FindApplyActions(__2);
+            }
+            __result = stub;
+            return false;
+        }
+        static void AfterDialogKeyEntry(DialogBox __result)
+        {
+            if (!IsReplica || activeGuestDialog == null || !__result || __result.Buttons == null)
+                return;
+            var cap = activeGuestDialog;
+            cap.openedDialog = true;
+            WrapGuestDialogApply(__result, cap, true);
+        }
+        static void WrapGuestDialogApply(DialogBox dialog, PendingDialogCapture cap, bool isKey)
+        {
+            int targetIdx = -1;
+            for (int i = 0; i < dialog.Buttons.Length; i++)
+            {
+                string label = dialog.Buttons[i].Label;
+                if (string.Equals(label, "Apply", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(label, "OK", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(label, "Set", StringComparison.OrdinalIgnoreCase))
+                {
+                    targetIdx = i;
+                    break;
+                }
+            }
+            if (targetIdx < 0)
+                return;
+            var btn = dialog.Buttons[targetIdx];
+            var orig = btn.Actions ?? Array.Empty<UnityEngine.Events.UnityAction>();
+            var wrapped = new UnityEngine.Events.UnityAction[orig.Length + 1];
+            wrapped[0] = () =>
+            {
+                if (!IsReplica || !Main || !dialog)
+                    return;
+                if (isKey)
+                {
+                    Main.SendDialogSync(cap, DialogValueKind.KeyCode, "", 0f, 0, (int)dialog.InputKey,
+                                        Color.white);
+                    return;
+                }
+                string raw = GetDialogInputText(dialog);
+                if (raw.Length > 256)
+                    raw = raw.Substring(0, 256);
+                int ct = GetDialogInputContentType(dialog);
+                if (ct == 2) // TMP_InputField.ContentType.IntegerNumber
+                {
+                    if (int.TryParse(raw, System.Globalization.NumberStyles.Integer,
+                                     System.Globalization.CultureInfo.CurrentCulture, out int iv) ||
+                        int.TryParse(raw, System.Globalization.NumberStyles.Integer,
+                                     System.Globalization.CultureInfo.InvariantCulture, out iv))
+                        Main.SendDialogSync(cap, DialogValueKind.Int, "", 0f, iv, 0, Color.white);
+                }
+                else if (ct == 3) // TMP_InputField.ContentType.DecimalNumber
+                {
+                    if (float.TryParse(raw, System.Globalization.NumberStyles.Float,
+                                       System.Globalization.CultureInfo.CurrentCulture, out float fv) ||
+                        float.TryParse(raw, System.Globalization.NumberStyles.Float,
+                                       System.Globalization.CultureInfo.InvariantCulture, out fv))
+                        Main.SendDialogSync(cap, DialogValueKind.Float, "", fv, 0, 0, Color.white);
+                }
+                else
+                {
+                    Main.SendDialogSync(cap, DialogValueKind.Text, raw, 0f, 0, 0, Color.white);
+                }
+            };
+            Array.Copy(orig, 0, wrapped, 1, orig.Length);
+            btn.Actions = wrapped;
+            dialog.Buttons[targetIdx] = btn;
+        }
+        static bool BeforeColorpickerOpen(ColorpickerDialogBehaviour __instance)
+        {
+            if (activeHostDialog != null)
+            {
+                if (!activeHostDialog.suppressOnly && __instance)
+                {
+                    activeHostDialog.colorTarget = __instance;
+                    activeHostDialog.savedOnApply = __instance.OnApply;
+                    activeHostDialog.savedOnCancel = __instance.OnCancel;
+                    activeHostDialog.tempOnApply = new UnityEngine.Events.UnityEvent<Color>();
+                    __instance.OnApply = activeHostDialog.tempOnApply;
+                    __instance.OnCancel = new UnityEngine.Events.UnityEvent();
+                }
+                return false;
+            }
+            if (IsReplica && activeGuestDialog != null)
+            {
+                activeGuestDialog.openedDialog = true;
+                activeGuestColorDialog = activeGuestDialog;
+            }
+            return true;
+        }
+        static void BeforeColorpickerApply(ColorpickerDialogBehaviour __instance)
+        {
+            if (!IsReplica || activeGuestColorDialog == null || !__instance)
+                return;
+            var cap = activeGuestColorDialog;
+            activeGuestColorDialog = null;
+            Main.SendDialogSync(cap, DialogValueKind.Color, "", 0f, 0, 0, __instance.RGB);
+        }
+        static void AfterColorpickerCancel()
+        {
+            if (IsReplica)
+                activeGuestColorDialog = null;
+        }
+        void SendDialogSync(PendingDialogCapture cap, DialogValueKind kind, string textVal, float floatVal,
+                            int intVal, int keyVal, Color colorVal)
+        {
+            if (!Guest || !started || link == null || !link.Ready || cap == null ||
+                string.IsNullOrEmpty(cap.identity) || cap.targets.Count < 2)
+                return;
+            Send(DialogSync, w =>
+            {
+                w.Write(cap.targets[0]);
+                w.Write(cap.targets[1]);
+                w.Write(cap.identity);
+                w.Write((byte)kind);
+                switch (kind)
+                {
+                case DialogValueKind.Text:
+                    w.Write(textVal ?? "");
+                    break;
+                case DialogValueKind.Float:
+                    w.Write(Finite(floatVal, 1e12f));
+                    break;
+                case DialogValueKind.Int:
+                    w.Write(intVal);
+                    break;
+                case DialogValueKind.KeyCode:
+                    w.Write(keyVal);
+                    break;
+                case DialogValueKind.Color:
+                    w.Write(Mathf.Clamp01(colorVal.r));
+                    w.Write(Mathf.Clamp01(colorVal.g));
+                    w.Write(Mathf.Clamp01(colorVal.b));
+                    w.Write(Mathf.Clamp01(colorVal.a));
+                    break;
+                }
+                int extraPairs = Math.Min(255, (cap.targets.Count - 2) / 2);
+                w.Write(extraPairs);
+                for (int i = 0; i < extraPairs; i++)
+                {
+                    w.Write(cap.targets[2 + i * 2]);
+                    w.Write(cap.targets[3 + i * 2]);
+                }
+            });
+        }
+        static void RestoreHostColorpicker(HostDialogInjection inj)
+        {
+            if (inj != null && inj.colorTarget)
+            {
+                if (inj.savedOnApply != null)
+                    inj.colorTarget.OnApply = inj.savedOnApply;
+                if (inj.savedOnCancel != null)
+                    inj.colorTarget.OnCancel = inj.savedOnCancel;
+                inj.colorTarget = null;
+                inj.savedOnApply = null;
+                inj.savedOnCancel = null;
+                inj.tempOnApply = null;
+            }
+        }
+        void ApplyDialogSync(int peerId, BinaryReader r)
+        {
+            if (!Host)
+                return;
+            if (!HasPerm(HostPerms.AllowContextActions))
+            {
+                DenyGuest(peerId, "Context Menu");
+                return;
+            }
+            int primaryItem = r.ReadInt32();
+            int primaryPart = r.ReadInt32();
+            string identity = r.ReadString();
+            if (string.IsNullOrEmpty(identity) || identity.Length > 128)
+                throw new IOException();
+            var kind = (DialogValueKind)r.ReadByte();
+            string textVal = "";
+            float floatVal = 0f;
+            int intVal = 0, keyVal = 0;
+            Color colorVal = Color.white;
+            switch (kind)
+            {
+            case DialogValueKind.Text:
+                textVal = r.ReadString() ?? "";
+                if (textVal.Length > 256)
+                    textVal = textVal.Substring(0, 256);
+                break;
+            case DialogValueKind.Float:
+                floatVal = Number(r, 1e12f);
+                textVal = floatVal.ToString("R", System.Globalization.CultureInfo.CurrentCulture);
+                break;
+            case DialogValueKind.Int:
+                intVal = r.ReadInt32();
+                textVal = intVal.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                break;
+            case DialogValueKind.KeyCode:
+                keyVal = r.ReadInt32();
+                if (!Enum.IsDefined(typeof(KeyCode), keyVal))
+                    return;
+                break;
+            case DialogValueKind.Color:
+                colorVal = new Color(Mathf.Clamp01(Number(r, 1f)), Mathf.Clamp01(Number(r, 1f)),
+                                     Mathf.Clamp01(Number(r, 1f)), Mathf.Clamp01(Number(r, 1f)));
+                break;
+            default:
+                throw new IOException();
+            }
+            int extraPairs = r.BaseStream.Position < r.BaseStream.Length ? r.ReadInt32() : 0;
+            if (extraPairs < 0 || extraPairs > 256)
+                throw new IOException();
+            var group = new List<PhysicalBehaviour>();
+            if (Body(primaryItem, primaryPart, out var pBody) &&
+                pBody.TryGetComponent<PhysicalBehaviour>(out var pPhys) && pPhys.Selectable)
+                group.Add(pPhys);
+            for (int i = 0; i < extraPairs; i++)
+            {
+                int eid = r.ReadInt32(), epart = r.ReadInt32();
+                if (Body(eid, epart, out var eb) && eb.TryGetComponent<PhysicalBehaviour>(out var ep) &&
+                    ep.Selectable && !group.Contains(ep))
+                    group.Add(ep);
+            }
+            if (group.Count == 0)
+                return;
+            var selection = SelectionController.Main;
+            var field = AccessTools.Field(typeof(SelectionController), "rawSelection");
+            var raw = (List<PhysicalBehaviour>)field.GetValue(selection);
+            var saved = raw.ToArray();
+            var prevHostDialog = activeHostDialog;
+            var inj = new HostDialogInjection
+            {
+                kind = kind,
+                textVal = textVal,
+                keyVal = (KeyCode)keyVal,
+                colorVal = colorVal
+            };
+            activeHostDialog = inj;
+            try
+            {
+                raw.Clear();
+                raw.AddRange(group);
+                var seen = new HashSet<UnityEngine.Events.UnityAction>();
+                foreach (var p in group)
+                {
+                    var opts = p.ContextMenuOptions;
+                    if (!opts || opts.Buttons == null)
+                        continue;
+                    foreach (var b in opts.Buttons)
+                    {
+                        if (b.Identity != identity || b.Actions == null)
+                            continue;
+                        foreach (var act in b.Actions)
+                        {
+                            if (act == null || !seen.Add(act))
+                                continue;
+                            inj.deferredTextActions = null;
+                            inj.deferredKeyActions = null;
+                            try
+                            {
+                                act();
+                                if (inj.deferredTextActions != null)
+                                {
+                                    var deferred = inj.deferredTextActions;
+                                    inj.deferredTextActions = null;
+                                    if (hostDialogStub)
+                                        SetDialogInputText(hostDialogStub, inj.textVal);
+                                    for (int d = 0; d < deferred.Length; d++)
+                                        deferred[d]?.Invoke();
+                                    inj.applied = true;
+                                }
+                                if (inj.deferredKeyActions != null)
+                                {
+                                    var deferred = inj.deferredKeyActions;
+                                    inj.deferredKeyActions = null;
+                                    if (hostDialogStub && hostDialogStub.KeyField)
+                                        hostDialogStub.KeyField.SetKey = inj.keyVal;
+                                    for (int d = 0; d < deferred.Length; d++)
+                                        deferred[d]?.Invoke();
+                                    inj.applied = true;
+                                }
+                                if (inj.tempOnApply != null)
+                                {
+                                    var ev = inj.tempOnApply;
+                                    RestoreHostColorpicker(inj);
+                                    ev.Invoke(inj.colorVal);
+                                    inj.applied = true;
+                                }
+                            }
+                            catch (Exception e)
+                            {
+                                Logger.LogWarning("PlayLink DialogSync failed id=" + identity + ": " +
+                                                  e.Message);
+                            }
+                            finally
+                            {
+                                RestoreHostColorpicker(inj);
+                            }
+                            if (kind == DialogValueKind.Color && inj.applied)
+                                return;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                RestoreHostColorpicker(inj);
+                activeHostDialog = prevHostDialog;
+                raw.Clear();
+                raw.AddRange(saved.Where(p => p));
+                selection.RefreshOutlines();
+            }
+        }
+        internal void ResetDialogs()
+        {
+            activeGuestDialog = null;
+            activeGuestColorDialog = null;
+            if (activeHostDialog != null)
+            {
+                RestoreHostColorpicker(activeHostDialog);
+                activeHostDialog = null;
+            }
+            if (hostDialogStubGo)
+            {
+                Destroy(hostDialogStubGo);
+                hostDialogStubGo = null;
+                hostDialogStub = null;
+            }
+        }
         static void BindDynamicButton(ContextMenuBehaviour __instance, ContextMenuButton __0,
                                       List<GameObject> ___dynamicButtons)
         {
@@ -946,6 +1472,51 @@ namespace PlayLink
             if (!btn)
                 return;
             string identity = __0.Identity;
+            if (DialogButtonIds.Contains(identity) && __0.Actions != null && __0.Actions.Count > 0)
+            {
+                var origActions = __0.Actions.ToArray();
+                btn.onClick.RemoveAllListeners();
+                btn.onClick.AddListener(() =>
+                {
+                    var cap = new PendingDialogCapture { identity = identity };
+                    foreach (var p in SelectionController.Main.SelectedObjects)
+                    {
+                        if (!Main.Identify(p, out int key, out int part))
+                            continue;
+                        cap.targets.Add(key);
+                        cap.targets.Add(part);
+                    }
+                    if (cap.targets.Count == 0 || cap.targets.Count > 512)
+                    {
+                        __instance.Hide();
+                        return;
+                    }
+                    activeGuestDialog = cap;
+                    try
+                    {
+                        for (int i = 0; i < origActions.Length; i++)
+                        {
+                            try
+                            {
+                                origActions[i]?.Invoke();
+                            }
+                            catch (Exception e)
+                            {
+                                Main.Logger.LogWarning("PlayLink dialog open failed id=" + identity + ": " +
+                                                       e.Message);
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        activeGuestDialog = null;
+                    }
+                    if (!cap.openedDialog)
+                        Main.RequestContextOption(identity);
+                    __instance.Hide();
+                });
+                return;
+            }
             btn.onClick.RemoveAllListeners();
             btn.onClick.AddListener(() =>
                                     {
@@ -1390,16 +1961,26 @@ namespace PlayLink
                                     actions.Add(act);
                         }
                     }
-                    foreach (var act in actions)
+                    var prevHostDialog = activeHostDialog;
+                    var guard = new HostDialogInjection { suppressOnly = true };
+                    activeHostDialog = guard;
+                    try
                     {
-                        try
+                        foreach (var act in actions)
                         {
-                            act();
+                            try
+                            {
+                                act();
+                            }
+                            catch (Exception e)
+                            {
+                                Logger.LogWarning(e);
+                            }
                         }
-                        catch (Exception e)
-                        {
-                            Logger.LogWarning(e);
-                        }
+                    }
+                    finally
+                    {
+                        activeHostDialog = prevHostDialog;
                     }
                     return;
                 }

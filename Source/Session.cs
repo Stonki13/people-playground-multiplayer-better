@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.0.1.0")]
+[assembly:System.Reflection.AssemblyVersion("3.1.0.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.0.1")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.1.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -99,7 +99,7 @@ namespace PlayLink
                 if (op == KeepAlive)
                     return;
                 if (op == MapSync || op == MapReady || op == Notice || op == PermsSync || op == ModList ||
-                    op == PointerOp)
+                    op == PointerOp || op == ChatOp)
                 {
                     Read(frame);
                     return;
@@ -107,7 +107,7 @@ namespace PlayLink
                 if (!started || !InMap)
                     return;
                 if (Host && (op == Spawn || op == Activate || op == Connect || op == Paste || op == Cut ||
-                             op == Edit || op == Remove || op == Drive))
+                             op == Edit || op == Remove || op == Drive || op == DialogSync))
                 {
                     var peer = GetPeer(fromPeerId);
                     if (peer.commands.Count < 64)
@@ -226,6 +226,8 @@ namespace PlayLink
             PatchWorld(patch);
             PatchAudio(patch);
             PatchWallBlood(patch);
+            PatchPowers(patch);
+            PatchLiquidsDisplays(patch);
             patch.Patch(AccessTools.Method(typeof(CatalogBehaviour), "Spawn",
                                            new[] { typeof(SpawnableAsset), typeof(bool) }),
                         prefix: new HarmonyMethod(typeof(Session), nameof(Intercept)));
@@ -630,6 +632,7 @@ namespace PlayLink
                 SendTo(peerId, State, Snapshot, false);
                 SendAllViewsTo(peerId);
                 SendAllWoundsTo(peerId);
+                SendAllLiquidsDisplaysTo(peerId);
                 // Snapshot/clear FX caches so active FX emit cleanly to only this late-joining peer.
                 var savedFxStates = new Dictionary<Component, FxToggleState>(fxStates);
                 var savedItemFx = new Dictionary<int, ItemFxCache>(itemFxCaches);
@@ -682,6 +685,7 @@ namespace PlayLink
             OnPeerLeftDrag(peerId);
             ReleasePeerDrive(peerId);
             ClearPeerMods(peerId);
+            ClearPeerPerms(peerId);
             peers.Remove(peerId);
             RefreshPeerMapReady();
             Notify(name + " left");
@@ -746,6 +750,30 @@ namespace PlayLink
             catch (Exception e)
             {
                 Logger.LogWarning("PlayLink ResetMapSession ResetWallBlood: " + e.Message);
+            }
+            try
+            {
+                ResetDialogs();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink ResetMapSession ResetDialogs: " + e.Message);
+            }
+            try
+            {
+                ResetPowers();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink ResetMapSession ResetPowers: " + e.Message);
+            }
+            try
+            {
+                ResetLiquidsDisplays();
+            }
+            catch (Exception e)
+            {
+                Logger.LogWarning("PlayLink ResetMapSession ResetLiquidsDisplays: " + e.Message);
             }
             try
             {
@@ -881,7 +909,7 @@ namespace PlayLink
         static Vector2 Point(BinaryReader r) => new Vector2(Number(r), Number(r));
         static bool IsLobbyOp(byte op) =>
             op == MapSync || op == MapReady || op == KeepAlive || op == Notice || op == Move ||
-            op == PointerOp || op == PermsSync || op == ModList;
+            op == PointerOp || op == PermsSync || op == ModList || op == ChatOp;
         void Send(byte type, Action<BinaryWriter> payload, bool transient = false)
         {
             if (link == null)
@@ -1453,6 +1481,11 @@ namespace PlayLink
                     ReadPointerRelay(activePeerId, r);
                     return;
                 }
+                if (op == ChatOp)
+                {
+                    ReadChat(activePeerId, r);
+                    return;
+                }
                 if (op == MapSync && Guest)
                 {
                     HandleMapSync(r.ReadInt32(), r.ReadString(), r.ReadString());
@@ -1484,6 +1517,16 @@ namespace PlayLink
                 if (op == Edit && Host)
                 {
                     ApplyEdit(activePeerId, r);
+                    return;
+                }
+                if (op == DialogSync && Host)
+                {
+                    ApplyDialogSync(activePeerId, r);
+                    return;
+                }
+                if (IsPowerOp(op))
+                {
+                    ReadPower(r);
                     return;
                 }
                 if (op == Drive && Host)
@@ -1526,6 +1569,11 @@ namespace PlayLink
                     if (IsWallBloodOp(op))
                     {
                         ReadWallBlood(op, r);
+                        return;
+                    }
+                    if (IsLiquidDisplayOp(op))
+                    {
+                        ReadLiquidsDisplays(op, r);
                         return;
                     }
                     if (op >= Shot && op <= Damage)
@@ -1931,6 +1979,8 @@ namespace PlayLink
                 WeatherEffects();
                 TickAudio();
                 TickWallBlood();
+                TickPowers();
+                TickLiquidsDisplays();
             }
             catch (Exception e)
             {

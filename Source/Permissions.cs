@@ -20,8 +20,10 @@ namespace PlayLink
         AllowWires = 1u << 8,
         AllowVehicles = 1u << 9,
         AllowContextActions = 1u << 10,
+        AllowPowers = 1u << 11,
         All = AllowSpawn | AllowContraptions | AllowPause | AllowSlowMo | AllowClear | AllowDelete |
-              AllowExplosives | AllowEnvironment | AllowWires | AllowVehicles | AllowContextActions
+              AllowExplosives | AllowEnvironment | AllowWires | AllowVehicles | AllowContextActions |
+              AllowPowers
     }
 
     public struct PermRow
@@ -38,9 +40,29 @@ namespace PlayLink
         }
     }
 
+    public struct ChatMessage
+    {
+        public readonly int PeerId;
+        public readonly string Sender;
+        public readonly string Text;
+        public readonly float Time;
+        public readonly bool IsSystem;
+
+        public ChatMessage(int peerId, string sender, string text, float time, bool isSystem = false)
+        {
+            PeerId = peerId;
+            Sender = sender;
+            Text = text;
+            Time = time;
+            IsSystem = isSystem;
+        }
+    }
+
     public sealed partial class Session
     {
-        const byte PermsSync = 41;
+        const byte PermsSync = 41, ChatOp = 47;
+        const int MaxChatMessages = 50, MaxChatLength = 160;
+        const float ChatCooldownSeconds = 0.4f;
 
         static readonly KeyValuePair<HostPerms, string>[] PermDefinitions =
         {
@@ -54,19 +76,41 @@ namespace PlayLink
             new KeyValuePair<HostPerms, string>(HostPerms.AllowEnvironment, "Environment"),
             new KeyValuePair<HostPerms, string>(HostPerms.AllowWires, "Wires"),
             new KeyValuePair<HostPerms, string>(HostPerms.AllowVehicles, "Vehicles"),
-            new KeyValuePair<HostPerms, string>(HostPerms.AllowContextActions, "Context Menu")
+            new KeyValuePair<HostPerms, string>(HostPerms.AllowContextActions, "Context Menu"),
+            new KeyValuePair<HostPerms, string>(HostPerms.AllowPowers, "Powers")
         };
 
         HostPerms hostPerms = HostPerms.All;
+        readonly Dictionary<int, HostPerms> peerPermOverrides = new Dictionary<int, HostPerms>();
+        readonly HashSet<int> mutedPeers = new HashSet<int>();
+        readonly Dictionary<int, float> chatCooldowns = new Dictionary<int, float>();
+        readonly List<ChatMessage> chatMessages = new List<ChatMessage>(MaxChatMessages);
+        int unreadChatCount;
+        float localChatCooldownUntil;
         readonly Dictionary<long, float> denyCooldowns = new Dictionary<long, float>();
         static readonly Dictionary<int, bool> explosiveAssetCache = new Dictionary<int, bool>();
 
         public HostPerms CurrentPerms => hostPerms;
+        public int UnreadChatCount => unreadChatCount;
+
+        public HostPerms GetEffectivePerms(int peerId)
+        {
+            if (peerId <= 0)
+                return hostPerms;
+            return peerPermOverrides.TryGetValue(peerId, out var custom) ? custom : hostPerms;
+        }
+
+        public bool HasPeerPermOverride(int peerId) =>
+            peerId > 0 && peerPermOverrides.ContainsKey(peerId);
 
         public bool GetPerm(HostPerms flag) => (hostPerms & flag) == flag;
 
-        // Returns the active permission flag value (on Host used to enforce guest actions; on Guest reflects host mirror).
-        public bool HasPerm(HostPerms flag) => (hostPerms & flag) == flag;
+        // Returns the active permission flag value (on Host checks activePeerId override if set; on Guest reflects host mirror).
+        public bool HasPerm(HostPerms flag)
+        {
+            HostPerms effective = Host && activePeerId > 0 ? GetEffectivePerms(activePeerId) : hostPerms;
+            return (effective & flag) == flag;
+        }
 
         public void SetPerm(HostPerms flag, bool enabled)
         {
@@ -97,23 +141,99 @@ namespace PlayLink
             BroadcastPerms();
         }
 
-        public PermRow[] GetPermRows()
+        public void SetPeerPerm(int peerId, HostPerms flag, bool enabled)
+        {
+            if (link != null && Guest)
+                return;
+            if (peerId <= 0)
+            {
+                SetPerm(flag, enabled);
+                return;
+            }
+            HostPerms cur = GetEffectivePerms(peerId);
+            HostPerms next = enabled
+                                 ? (cur | (flag & HostPerms.All))
+                                 : (cur & ~(flag & HostPerms.All));
+            if (peerPermOverrides.ContainsKey(peerId) && next == cur)
+                return;
+            peerPermOverrides[peerId] = next;
+            SyncPermsTo(peerId);
+        }
+
+        public void TogglePeerPerm(int peerId, HostPerms flag)
+        {
+            if (peerId <= 0)
+            {
+                TogglePerm(flag);
+                return;
+            }
+            SetPeerPerm(peerId, flag, (GetEffectivePerms(peerId) & flag) != flag);
+        }
+
+        public void ApplyPeerPreset(int peerId, bool allOn)
+        {
+            if (link != null && Guest)
+                return;
+            if (peerId <= 0)
+            {
+                ApplyPreset(allOn);
+                return;
+            }
+            HostPerms next = allOn ? HostPerms.All : HostPerms.None;
+            if (peerPermOverrides.TryGetValue(peerId, out var cur) && cur == next)
+                return;
+            peerPermOverrides[peerId] = next;
+            SyncPermsTo(peerId);
+        }
+
+        public void ResetPeerPerms(int peerId)
+        {
+            if (link != null && Guest)
+                return;
+            if (peerId <= 0 || !peerPermOverrides.Remove(peerId))
+                return;
+            SyncPermsTo(peerId);
+        }
+
+        public bool IsPeerMuted(int peerId) => peerId > 0 && mutedPeers.Contains(peerId);
+
+        public void SetPeerMuted(int peerId, bool muted)
+        {
+            if (link != null && Guest || peerId <= 0)
+                return;
+            if (muted)
+                mutedPeers.Add(peerId);
+            else
+                mutedPeers.Remove(peerId);
+        }
+
+        public void TogglePeerMuted(int peerId)
+        {
+            SetPeerMuted(peerId, !IsPeerMuted(peerId));
+        }
+
+        public PermRow[] GetPermRows() => BuildPermRows(hostPerms);
+
+        public PermRow[] GetPermRowsFor(int peerId) =>
+            peerId <= 0 ? BuildPermRows(hostPerms) : BuildPermRows(GetEffectivePerms(peerId));
+
+        static PermRow[] BuildPermRows(HostPerms mask)
         {
             var rows = new PermRow[PermDefinitions.Length];
             for (int i = 0; i < PermDefinitions.Length; i++)
             {
                 var def = PermDefinitions[i];
-                rows[i] = new PermRow(def.Key, def.Value, (hostPerms & def.Key) == def.Key);
+                rows[i] = new PermRow(def.Key, def.Value, (mask & def.Key) == def.Key);
             }
             return rows;
         }
 
-        byte[] BuildPermsPacket()
+        byte[] BuildPermsPacket(HostPerms mask)
         {
             using (var ms = new MemoryStream(5)) using (var w = new BinaryWriter(ms))
             {
                 w.Write(PermsSync);
-                w.Write((uint)(hostPerms & HostPerms.All));
+                w.Write((uint)(mask & HostPerms.All));
                 return ms.ToArray();
             }
         }
@@ -124,7 +244,7 @@ namespace PlayLink
                 return;
             try
             {
-                link.SendTo(peerId, BuildPermsPacket(), false);
+                link.SendTo(peerId, BuildPermsPacket(GetEffectivePerms(peerId)), false);
             }
             catch (Exception e)
             {
@@ -138,7 +258,12 @@ namespace PlayLink
                 return;
             try
             {
-                link.Send(BuildPermsPacket(), false);
+                var connected = link.Peers();
+                for (int i = 0; i < connected.Length; i++)
+                {
+                    int pid = connected[i].Id;
+                    link.SendTo(pid, BuildPermsPacket(GetEffectivePerms(pid)), false);
+                }
             }
             catch (Exception e)
             {
@@ -161,11 +286,161 @@ namespace PlayLink
             }
         }
 
+        internal void ClearPeerPerms(int peerId)
+        {
+            if (peerId <= 0)
+                return;
+            peerPermOverrides.Remove(peerId);
+            mutedPeers.Remove(peerId);
+            chatCooldowns.Remove(peerId);
+        }
+
         internal void ResetPerms()
         {
             hostPerms = HostPerms.All;
+            peerPermOverrides.Clear();
+            mutedPeers.Clear();
+            chatCooldowns.Clear();
+            chatMessages.Clear();
+            unreadChatCount = 0;
+            localChatCooldownUntil = 0f;
             denyCooldowns.Clear();
             explosiveAssetCache.Clear();
+        }
+
+        static string SanitizeChatText(string raw)
+        {
+            if (string.IsNullOrEmpty(raw))
+                return "";
+            var sb = new System.Text.StringBuilder(Math.Min(raw.Length, MaxChatLength));
+            bool prevSpace = false;
+            for (int i = 0; i < raw.Length && sb.Length < MaxChatLength; i++)
+            {
+                char c = raw[i];
+                if (c == '\r' || c == '\n' || c == '\t')
+                    c = ' ';
+                else if (char.IsControl(c))
+                    continue;
+                if (c == ' ')
+                {
+                    if (prevSpace || sb.Length == 0)
+                        continue;
+                    prevSpace = true;
+                }
+                else
+                {
+                    prevSpace = false;
+                }
+                sb.Append(c);
+            }
+            return sb.ToString().Trim();
+        }
+
+        void AppendChatMessage(int peerId, string sender, string text, bool isSystem)
+        {
+            if (string.IsNullOrEmpty(text))
+                return;
+            if (string.IsNullOrEmpty(sender))
+                sender = isSystem ? "System" : (peerId == 0 ? "Host" : ("Player " + peerId));
+            if (chatMessages.Count >= MaxChatMessages)
+                chatMessages.RemoveAt(0);
+            chatMessages.Add(new ChatMessage(peerId, sender, text, Time.realtimeSinceStartup, isSystem));
+            if (!isSystem && (link == null || peerId != link.LocalPeerId))
+                unreadChatCount++;
+        }
+
+        void BroadcastChatPacket(int senderPeerId, string senderName, string text, bool isSystem)
+        {
+            if (!Host || link == null || !link.Ready)
+                return;
+            Send(ChatOp, w =>
+            {
+                w.Write(senderPeerId);
+                w.Write(senderName ?? "");
+                w.Write(text ?? "");
+                w.Write(isSystem);
+            });
+        }
+
+        internal void AddSystemChat(string text, bool broadcast = false)
+        {
+            string clean = SanitizeChatText(text);
+            if (string.IsNullOrEmpty(clean))
+                return;
+            AppendChatMessage(-1, "System", clean, true);
+            if (broadcast && Host && link != null && link.Ready)
+                BroadcastChatPacket(-1, "System", clean, true);
+        }
+
+        public void SendChat(string text)
+        {
+            string clean = SanitizeChatText(text);
+            if (string.IsNullOrEmpty(clean))
+                return;
+            float now = Time.realtimeSinceStartup;
+            if (now < localChatCooldownUntil)
+                return;
+            localChatCooldownUntil = now + ChatCooldownSeconds;
+            if (link == null)
+            {
+                AppendChatMessage(0, "Local", clean, false);
+                return;
+            }
+            if (Host)
+            {
+                string sender = link.GetPeerName(0);
+                if (string.IsNullOrEmpty(sender))
+                    sender = "Host";
+                AppendChatMessage(0, sender, clean, false);
+                if (link.Ready)
+                    BroadcastChatPacket(0, sender, clean, false);
+                return;
+            }
+            if (!link.Ready)
+                return;
+            Send(ChatOp, w => w.Write(clean));
+        }
+
+        public ChatMessage[] GetChatMessages() => chatMessages.ToArray();
+
+        public void MarkChatRead() => unreadChatCount = 0;
+
+        internal void ReadChat(int fromPeerId, BinaryReader r)
+        {
+            if (Host)
+            {
+                if (fromPeerId <= 0)
+                    return;
+                string raw = r.ReadString();
+                if (IsPeerMuted(fromPeerId))
+                {
+                    TellPeer(fromPeerId, "You are muted by the host");
+                    return;
+                }
+                float now = Time.realtimeSinceStartup;
+                if (chatCooldowns.TryGetValue(fromPeerId, out float until) && now < until)
+                    return;
+                chatCooldowns[fromPeerId] = now + ChatCooldownSeconds;
+                string clean = SanitizeChatText(raw);
+                if (string.IsNullOrEmpty(clean))
+                    return;
+                string sender = link != null ? link.GetPeerName(fromPeerId) : ("Player " + fromPeerId);
+                if (string.IsNullOrEmpty(sender))
+                    sender = "Player " + fromPeerId;
+                AppendChatMessage(fromPeerId, sender, clean, false);
+                BroadcastChatPacket(fromPeerId, sender, clean, false);
+                return;
+            }
+            if (Guest)
+            {
+                int senderPeerId = r.ReadInt32();
+                string senderName = r.ReadString();
+                string text = SanitizeChatText(r.ReadString());
+                bool isSystem = r.BaseStream.Position < r.BaseStream.Length && r.ReadBoolean();
+                if (senderName.Length > 40)
+                    senderName = senderName.Substring(0, 40);
+                AppendChatMessage(senderPeerId, senderName, text, isSystem);
+            }
         }
 
         // Sends a targeted Notice to ONLY peerId (never broadcasts to other players).

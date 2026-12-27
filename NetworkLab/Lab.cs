@@ -133,8 +133,18 @@ public partial class Lab : BaseUnityPlugin
         }
         return false;
     }
+    static void MuteAudio()
+    {
+        AudioListener.volume = 0f;
+        AudioListener.pause = true;
+    }
+    void Awake()
+    {
+        MuteAudio();
+    }
     void Update()
     {
+        MuteAudio();
         if (!armed)
             return;
         long now = Now;

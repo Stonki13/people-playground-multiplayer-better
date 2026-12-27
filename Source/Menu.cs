@@ -7,21 +7,35 @@ namespace PlayLink
 {
     public sealed partial class Session
     {
-        const float MenuWidth = 344f;
+        const float MenuWidth = 396f;
         const float HeaderHeight = 30f;
         const float Pad = 8f;
         const float Gap = 6f;
+        const float ChatMaxWidth = 360f;
+        const float ChatInputHeight = 24f;
+        const float ChatVisibleSeconds = 8f;
+        const float ChatFadeDuration = 1.5f;
+        const int ChatMaxVisibleLines = 8;
+        const string ChatControlName = "PlayLinkChatInput";
 
         enum MenuTab { Lobby = 0, Players = 1, Permissions = 2, Mods = 3 }
         MenuTab menuTab = MenuTab.Lobby;
         Vector2 listScroll;
+        int permTargetPeerId;
+
+        bool chatOpen, chatFocusPending, chatBlocked;
+        int chatOpenFrame = -1, chatUnblockFrame = -1;
+        string chatDraft = "";
+        Global chatBlockedGlobal;
 
         Texture2D texBg, texPanel, texRowAlt, texBtn, texBtnHover, texBtnActive, texBtnPrimary;
         Texture2D texBorder, texBorderStrong, texDotOk, texDanger, texTextMain;
+        Texture2D texChatBg, texChatInput;
         GUIStyle stWindow, stHeaderTitle, stHint, stStatus, stLabel, stLabelMuted, stLabelSmall;
-        GUIStyle stBtn, stBtnPrimary, stBtnDanger, stBtnToggleOn, stBtnToggleOff;
+        GUIStyle stBtn, stBtnSmall, stBtnSmallPrimary, stBtnSmallDanger, stBtnPrimary, stBtnDanger, stBtnToggleOn, stBtnToggleOff;
         GUIStyle stTab, stTabActive, stTabAlert, stCloseBtn, stWireBar, stBadge;
         GUIStyle stCornerBtn, stCornerActive;
+        GUIStyle stChatInput, stChatText, stChatHint;
 
         static readonly Color ColBg = new Color(17f / 255f, 17f / 255f, 17f / 255f, 0.96f),
                               ColPanel = new Color(25f / 255f, 25f / 255f, 25f / 255f, 1f),
@@ -35,7 +49,9 @@ namespace PlayLink
                               ColText = new Color(232f / 255f, 232f / 255f, 232f / 255f, 1f),
                               ColMuted = new Color(136f / 255f, 136f / 255f, 136f / 255f, 1f),
                               ColDotOk = new Color(74f / 255f, 222f / 255f, 128f / 255f, 1f),
-                              ColDanger = new Color(224f / 255f, 82f / 255f, 82f / 255f, 1f);
+                              ColDanger = new Color(224f / 255f, 82f / 255f, 82f / 255f, 1f),
+                              ColChatBg = new Color(17f / 255f, 17f / 255f, 17f / 255f, 0.80f),
+                              ColChatInput = new Color(20f / 255f, 20f / 255f, 20f / 255f, 0.96f);
 
         static Texture2D Swatch(Color color)
         {
@@ -61,6 +77,8 @@ namespace PlayLink
             texDotOk = Swatch(ColDotOk);
             texDanger = Swatch(ColDanger);
             texTextMain = Swatch(ColText);
+            texChatBg = Swatch(ColChatBg);
+            texChatInput = Swatch(ColChatInput);
 
             stWindow = new GUIStyle
             {
@@ -134,6 +152,26 @@ namespace PlayLink
                 padding = new RectOffset(6, 6, 0, 0),
                 margin = new RectOffset(0, 0, 0, 0),
                 border = new RectOffset(0, 0, 0, 0)
+            };
+            stBtnSmall = new GUIStyle(stBtn)
+            {
+                fontSize = 10,
+                padding = new RectOffset(2, 2, 0, 0)
+            };
+            stBtnSmallPrimary = new GUIStyle(stBtnSmall)
+            {
+                fontStyle = FontStyle.Bold,
+                normal = { background = texBtnPrimary, textColor = ColText },
+                hover = { background = texBtnHover, textColor = ColText },
+                active = { background = texBtnActive, textColor = ColText },
+                focused = { background = texBtnPrimary, textColor = ColText }
+            };
+            stBtnSmallDanger = new GUIStyle(stBtnSmall)
+            {
+                normal = { background = texBtn, textColor = ColDanger },
+                hover = { background = texBtnHover, textColor = ColDanger },
+                active = { background = texBtnActive, textColor = ColDanger },
+                focused = { background = texBtn, textColor = ColDanger }
             };
             stBtnPrimary = new GUIStyle(stBtn)
             {
@@ -221,19 +259,52 @@ namespace PlayLink
                 fontStyle = FontStyle.Bold,
                 padding = new RectOffset(18, 8, 0, 0)
             };
+            stChatInput = new GUIStyle(GUI.skin.textField)
+            {
+                fontSize = 11,
+                alignment = TextAnchor.MiddleLeft,
+                normal = { background = texChatInput, textColor = ColText },
+                hover = { background = texChatInput, textColor = ColText },
+                focused = { background = texChatInput, textColor = ColText },
+                active = { background = texChatInput, textColor = ColText },
+                padding = new RectOffset(8, 8, 0, 0),
+                margin = new RectOffset(0, 0, 0, 0),
+                border = new RectOffset(0, 0, 0, 0),
+                clipping = TextClipping.Clip
+            };
+            stChatText = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 11,
+                richText = false,
+                wordWrap = true,
+                alignment = TextAnchor.UpperLeft,
+                normal = { textColor = ColText },
+                padding = new RectOffset(0, 0, 0, 0),
+                margin = new RectOffset(0, 0, 0, 0)
+            };
+            stChatHint = new GUIStyle(GUI.skin.label)
+            {
+                fontSize = 10,
+                alignment = TextAnchor.MiddleLeft,
+                normal = { textColor = ColMuted },
+                padding = new RectOffset(8, 8, 0, 0)
+            };
         }
 
         void ClearMenuAssets()
         {
+            ForceReleaseChatBlocker();
             Texture2D[] all = {
                 texBg, texPanel, texRowAlt, texBtn, texBtnPrimary, texBtnHover, texBtnActive,
-                texBorder, texBorderStrong, texDotOk, texDanger, texTextMain
+                texBorder, texBorderStrong, texDotOk, texDanger, texTextMain,
+                texChatBg, texChatInput
             };
             for (int i = 0; i < all.Length; i++)
                 if (all[i])
                     Destroy(all[i]);
             texBg = texPanel = texRowAlt = texBtn = texBtnPrimary = texBtnHover = texBtnActive = null;
             texBorder = texBorderStrong = texDotOk = texDanger = texTextMain = null;
+            texChatBg = texChatInput = null;
         }
 
         void DrawFrame(Rect r, Texture2D fill, Texture2D borderTex = null)
@@ -308,7 +379,11 @@ namespace PlayLink
             if (menuTab == MenuTab.Players)
                 return top + 194f + Pad;
             if (menuTab == MenuTab.Permissions)
-                return top + (Host ? 272f : 260f) + Pad;
+            {
+                int rowCount = GetPermRowsFor(Host ? permTargetPeerId : 0).Length;
+                float rowsH = rowCount * 21f + 2f;
+                return top + (Host ? (22f + Gap + 22f + Gap + rowsH) : (16f + rowsH)) + Pad;
+            }
             return top + 188f + Pad;
         }
 
@@ -354,6 +429,199 @@ namespace PlayLink
                 GUI.DrawTexture(new Rect(rect.x + 8f, rect.y + 10f, 6f, 6f), texDotOk);
         }
 
+        void AcquireChatBlocker()
+        {
+            if (chatBlocked || !Global.main)
+                return;
+            Global.main.AddUiBlocker();
+            chatBlockedGlobal = Global.main;
+            chatBlocked = true;
+        }
+
+        void ForceReleaseChatBlocker()
+        {
+            chatOpen = false;
+            chatFocusPending = false;
+            chatDraft = "";
+            chatOpenFrame = -1;
+            chatUnblockFrame = -1;
+            if (chatBlocked)
+            {
+                try
+                {
+                    if (Global.main && chatBlockedGlobal == Global.main)
+                        Global.main.RemoveUiBlocker();
+                }
+                catch
+                {
+                }
+                chatBlocked = false;
+                chatBlockedGlobal = null;
+            }
+        }
+
+        void CloseChatInput()
+        {
+            if (!chatOpen)
+                return;
+            chatOpen = false;
+            chatFocusPending = false;
+            chatDraft = "";
+            chatOpenFrame = -1;
+            chatUnblockFrame = Time.frameCount + 1;
+            GUIUtility.keyboardControl = 0;
+        }
+
+        void TickChatOverlayState()
+        {
+            if (chatBlocked && (!Global.main || chatBlockedGlobal != Global.main))
+            {
+                chatOpen = false;
+                chatFocusPending = false;
+                chatDraft = "";
+                chatBlocked = false;
+                chatBlockedGlobal = null;
+                chatUnblockFrame = -1;
+            }
+            if (link == null || !started || !InMap)
+            {
+                if (chatOpen || chatBlocked)
+                    ForceReleaseChatBlocker();
+                return;
+            }
+            if (!chatOpen && chatBlocked && chatUnblockFrame >= 0 &&
+                Time.frameCount >= chatUnblockFrame && !Input.GetKey(KeyCode.Escape))
+            {
+                ForceReleaseChatBlocker();
+            }
+        }
+
+        void DrawChatOverlay()
+        {
+            if (link == null || !started || !Global.main || !InMap)
+                return;
+
+            var ev = Event.current;
+            float width = Mathf.Min(ChatMaxWidth, Mathf.Max(200f, Screen.width - 24f));
+            float x = 12f;
+            float inputY = Screen.height - 16f - ChatInputHeight;
+            var inputRect = new Rect(x, inputY, width, ChatInputHeight);
+
+            if (!chatOpen && ev.type == EventType.KeyDown &&
+                (ev.keyCode == KeyCode.Return || ev.keyCode == KeyCode.KeypadEnter) &&
+                !Global.ActiveUiBlock && !DialogBox.IsAnyDialogboxOpen && !Global.main.GetPausedMenu())
+            {
+                chatOpen = true;
+                chatFocusPending = true;
+                chatOpenFrame = Time.frameCount;
+                chatDraft = "";
+                chatUnblockFrame = -1;
+                AcquireChatBlocker();
+                MarkChatRead();
+                ev.Use();
+            }
+
+            if (chatOpen)
+            {
+                if (ev.type == EventType.KeyDown)
+                {
+                    if (ev.keyCode == KeyCode.Escape)
+                    {
+                        CloseChatInput();
+                        ev.Use();
+                    }
+                    else if (ev.keyCode == KeyCode.Return || ev.keyCode == KeyCode.KeypadEnter)
+                    {
+                        if (Time.frameCount > chatOpenFrame)
+                        {
+                            string text = (chatDraft ?? "").Trim();
+                            if (text.Length > 0)
+                                SendChat(text);
+                            CloseChatInput();
+                        }
+                        ev.Use();
+                    }
+                    else if (ev.character == '\n' || ev.character == '\r')
+                    {
+                        ev.Use();
+                    }
+                }
+                else if (ev.type == EventType.MouseDown && !inputRect.Contains(ev.mousePosition))
+                {
+                    CloseChatInput();
+                }
+            }
+
+            var messages = GetChatMessages();
+            float now = Time.realtimeSinceStartup;
+            float cursorY = inputY - 6f;
+            int drawn = 0;
+
+            if (messages != null)
+            {
+                for (int i = messages.Length - 1; i >= 0 && drawn < ChatMaxVisibleLines; i--)
+                {
+                    var msg = messages[i];
+                    float alpha = 1f;
+                    if (!chatOpen)
+                    {
+                        float age = now - msg.Time;
+                        if (age >= ChatVisibleSeconds)
+                            continue;
+                        if (age > ChatVisibleSeconds - ChatFadeDuration)
+                            alpha = Mathf.Clamp01((ChatVisibleSeconds - age) / ChatFadeDuration);
+                    }
+
+                    string sender = msg.IsSystem ? "System" : ClipName(msg.Sender, 20);
+                    string line = msg.IsSystem ? msg.Text : (sender + ": " + msg.Text);
+                    var content = new GUIContent(line);
+                    float textX = x + 16f;
+                    float textW = width - 22f;
+                    float textH = Mathf.Max(14f, stChatText.CalcHeight(content, textW));
+                    float rowH = textH + 6f;
+                    float rowY = cursorY - rowH;
+                    if (rowY < 12f)
+                        break;
+
+                    var rowRect = new Rect(x, rowY, width, rowH);
+                    var prevGuiColor = GUI.color;
+                    GUI.color = new Color(1f, 1f, 1f, alpha);
+                    GUI.DrawTexture(rowRect, texChatBg);
+                    GUI.color = new Color(ColBorder.r, ColBorder.g, ColBorder.b, alpha * 0.5f);
+                    GUI.DrawTexture(new Rect(rowRect.x, rowRect.y, 1f, rowRect.height), texTextMain);
+
+                    Color dotColor = (msg.IsSystem || msg.PeerId < 0) ? ColMuted : PeerColor(msg.PeerId);
+                    GUI.color = new Color(dotColor.r, dotColor.g, dotColor.b, alpha);
+                    GUI.DrawTexture(new Rect(x + 6f, rowY + 7f, 6f, 6f), texTextMain);
+
+                    GUI.color = new Color(1f, 1f, 1f, alpha);
+                    var prevTextCol = stChatText.normal.textColor;
+                    stChatText.normal.textColor = msg.IsSystem ? ColMuted : ColText;
+                    GUI.Label(new Rect(textX, rowY + 3f, textW, textH), content, stChatText);
+                    stChatText.normal.textColor = prevTextCol;
+                    GUI.color = prevGuiColor;
+
+                    cursorY = rowY - 2f;
+                    drawn++;
+                }
+            }
+
+            if (chatOpen)
+            {
+                DrawFrame(inputRect, texChatInput, texBorderStrong);
+                GUI.SetNextControlName(ChatControlName);
+                chatDraft = GUI.TextField(inputRect, chatDraft, 160, stChatInput);
+                if (string.IsNullOrEmpty(chatDraft))
+                    GUI.Label(inputRect, "Message (Enter to send, Esc to cancel)", stChatHint);
+                if (chatFocusPending)
+                {
+                    GUI.FocusControl(ChatControlName);
+                    if (ev.type == EventType.Repaint && GUI.GetNameOfFocusedControl() == ChatControlName)
+                        chatFocusPending = false;
+                }
+            }
+        }
+
         void OnGUI()
         {
             if (Global.main && started)
@@ -361,6 +629,8 @@ namespace PlayLink
             if (link != null && link.Ready && !InMap)
                 RenderMainMenuCursors();
             EnsureMenuStyles();
+            TickChatOverlayState();
+            DrawChatOverlay();
             if (!show)
             {
                 if (Global.main && started && mode >= 0 && Guest)
@@ -684,9 +954,9 @@ namespace PlayLink
         {
             float inner = MenuWidth - Pad * 2f;
             float ox = Pad + 1f;
-            GUI.Label(new Rect(ox + 20f, y, 128f, 16f), "PLAYER", stLabelSmall);
-            GUI.Label(new Rect(ox + 148f, y, 54f, 16f), "ROLE", stLabelSmall);
-            GUI.Label(new Rect(ox + 202f, y, 46f, 16f), "PING", stLabelSmall);
+            GUI.Label(new Rect(ox + 20f, y, 114f, 16f), "PLAYER", stLabelSmall);
+            GUI.Label(new Rect(ox + 138f, y, 42f, 16f), "ROLE", stLabelSmall);
+            GUI.Label(new Rect(ox + 182f, y, 38f, 16f), "PING", stLabelSmall);
             y += 18f;
 
             var peers = link.Peers();
@@ -706,7 +976,7 @@ namespace PlayLink
             int localId = link.LocalPeerId >= 0 ? link.LocalPeerId : (Host ? 0 : 1);
             string localName = string.IsNullOrWhiteSpace(link.LocalName)
                                    ? (Host ? "Host" : "Player " + localId)
-                                   : ClipName(link.LocalName, 18);
+                                   : ClipName(link.LocalName, 16);
             DrawPlayerRow(0f, contentW, rowH, 0, localId, localName, Host ? "Host" : "You", -1, false);
 
             for (int i = 0; i < peers.Length; i++)
@@ -715,9 +985,9 @@ namespace PlayLink
                 string role = p.Id == 0 ? "Host" : (p.Ready ? "Guest" : "Joining");
                 string pName = string.IsNullOrWhiteSpace(p.Name)
                                    ? (p.Id == 0 ? "Host" : "Player " + p.Id)
-                                   : ClipName(p.Name, 18);
-                bool canKick = Host && p.Id != 0;
-                DrawPlayerRow((i + 1) * rowH, contentW, rowH, i + 1, p.Id, pName, role, p.PingMs, canKick);
+                                   : ClipName(p.Name, 16);
+                bool canManage = Host && p.Id > 0;
+                DrawPlayerRow((i + 1) * rowH, contentW, rowH, i + 1, p.Id, pName, role, p.PingMs, canManage);
             }
             GUI.EndScrollView();
 
@@ -728,7 +998,7 @@ namespace PlayLink
         }
 
         void DrawPlayerRow(float ry, float w, float h, int rowIndex, int peerId, string name,
-                           string role, int pingMs, bool canKick)
+                           string role, int pingMs, bool canManage)
         {
             if ((rowIndex & 1) == 1)
                 GUI.DrawTexture(new Rect(0f, ry, w, h), texRowAlt);
@@ -739,12 +1009,83 @@ namespace PlayLink
             GUI.DrawTexture(new Rect(7f, ry + 8f, 8f, 8f), texTextMain);
             GUI.color = prevColor;
 
-            GUI.Label(new Rect(20f, ry, 128f, h), name, stLabel);
-            GUI.Label(new Rect(148f, ry, 54f, h), role, stLabelMuted);
-            GUI.Label(new Rect(202f, ry, 46f, h), pingMs >= 0 ? (pingMs + "ms") : "--", stLabelMuted);
+            GUI.Label(new Rect(20f, ry, 114f, h), name, stLabel);
+            GUI.Label(new Rect(138f, ry, 42f, h), role, stLabelMuted);
+            GUI.Label(new Rect(182f, ry, 38f, h), pingMs >= 0 ? (pingMs + "ms") : "--", stLabelMuted);
 
-            if (canKick && FlatButton(new Rect(w - 50f, ry + 3f, 44f, 18f), "Kick", stBtnDanger))
-                link.Kick(peerId, "Kicked by host");
+            if (canManage)
+            {
+                bool hasCustom = HasPeerPermOverride(peerId);
+                if (FlatButton(new Rect(w - 140f, ry + 3f, 42f, 18f), "Perms",
+                               hasCustom ? stBtnSmallPrimary : stBtnSmall, hasCustom))
+                {
+                    permTargetPeerId = peerId;
+                    menuTab = MenuTab.Permissions;
+                    listScroll = Vector2.zero;
+                }
+                bool muted = IsPeerMuted(peerId);
+                if (FlatButton(new Rect(w - 95f, ry + 3f, 48f, 18f), muted ? "Unmute" : "Mute",
+                               muted ? stBtnToggleOff : stBtnSmall))
+                    TogglePeerMuted(peerId);
+                if (FlatButton(new Rect(w - 44f, ry + 3f, 38f, 18f), "Kick", stBtnSmallDanger))
+                {
+                    if (permTargetPeerId == peerId)
+                        permTargetPeerId = 0;
+                    link.Kick(peerId, "Kicked by host");
+                }
+            }
+        }
+
+        string ResolvePermTargetName(out bool targetValid)
+        {
+            targetValid = false;
+            if (!Host || permTargetPeerId <= 0 || link == null)
+            {
+                permTargetPeerId = 0;
+                return "Global";
+            }
+            var peers = link.Peers();
+            for (int i = 0; i < peers.Length; i++)
+            {
+                if (peers[i].Id == permTargetPeerId)
+                {
+                    targetValid = true;
+                    return string.IsNullOrWhiteSpace(peers[i].Name)
+                               ? ("Player " + permTargetPeerId)
+                               : ClipName(peers[i].Name, 18);
+                }
+            }
+            permTargetPeerId = 0;
+            return "Global";
+        }
+
+        void CyclePermTarget()
+        {
+            if (!Host || link == null)
+            {
+                permTargetPeerId = 0;
+                return;
+            }
+            var peers = link.Peers().Where(p => p.Id > 0).ToArray();
+            if (peers.Length == 0)
+            {
+                permTargetPeerId = 0;
+                return;
+            }
+            if (permTargetPeerId <= 0)
+            {
+                permTargetPeerId = peers[0].Id;
+                return;
+            }
+            for (int i = 0; i < peers.Length; i++)
+            {
+                if (peers[i].Id == permTargetPeerId)
+                {
+                    permTargetPeerId = (i + 1 < peers.Length) ? peers[i + 1].Id : 0;
+                    return;
+                }
+            }
+            permTargetPeerId = 0;
         }
 
         void DrawPermissionsTab(float y)
@@ -752,12 +1093,42 @@ namespace PlayLink
             float inner = MenuWidth - Pad * 2f;
             float half = (inner - Gap) * 0.5f;
 
+            int activeTarget = 0;
             if (Host)
             {
+                string targetName = ResolvePermTargetName(out bool targetValid);
+                activeTarget = targetValid ? permTargetPeerId : 0;
+                bool hasOverride = activeTarget > 0 && HasPeerPermOverride(activeTarget);
+
+                float scopeW = activeTarget > 0 ? (hasOverride ? inner - 108f : inner - 56f) : inner;
+                if (FlatButton(new Rect(Pad, y, scopeW, 22f),
+                               "Target: " + targetName,
+                               activeTarget > 0 ? stBtnPrimary : stBtn, activeTarget > 0))
+                    CyclePermTarget();
+
+                if (activeTarget > 0)
+                {
+                    if (hasOverride && FlatButton(new Rect(Pad + inner - 104f, y, 50f, 22f), "Reset", stBtnSmall))
+                        ResetPeerPerms(activeTarget);
+                    if (FlatButton(new Rect(Pad + inner - 50f, y, 50f, 22f), "Global", stBtnSmall))
+                        permTargetPeerId = 0;
+                }
+                y += 22f + Gap;
+
                 if (FlatButton(new Rect(Pad, y, half, 22f), "Allow All", stBtn))
-                    ApplyPreset(true);
+                {
+                    if (activeTarget > 0)
+                        ApplyPeerPreset(activeTarget, true);
+                    else
+                        ApplyPreset(true);
+                }
                 if (FlatButton(new Rect(Pad + half + Gap, y, half, 22f), "Lock Down", stBtnDanger))
-                    ApplyPreset(false);
+                {
+                    if (activeTarget > 0)
+                        ApplyPeerPreset(activeTarget, false);
+                    else
+                        ApplyPreset(false);
+                }
                 y += 22f + Gap;
             }
             else
@@ -766,8 +1137,8 @@ namespace PlayLink
                 y += 16f;
             }
 
-            var rows = GetPermRows();
-            float rowH = 22f;
+            var rows = GetPermRowsFor(activeTarget);
+            float rowH = 21f;
             float frameH = rows.Length * rowH + 2f;
             var frame = new Rect(Pad, y, inner, frameH);
             DrawFrame(frame, texPanel);
@@ -784,13 +1155,18 @@ namespace PlayLink
                 GUI.Label(new Rect(frame.x + 8f, ry, frame.width - 66f, rowH), row.Label,
                           row.Enabled ? stLabel : stLabelMuted);
 
-                var toggleRect = new Rect(frame.xMax - 52f, ry + 2f, 46f, 18f);
+                var toggleRect = new Rect(frame.xMax - 52f, ry + 2f, 46f, 17f);
                 var toggleStyle = row.Enabled ? stBtnToggleOn : stBtnToggleOff;
                 string toggleText = row.Enabled ? "ON" : "OFF";
                 if (Host)
                 {
                     if (FlatButton(toggleRect, toggleText, toggleStyle))
-                        TogglePerm(row.Flag);
+                    {
+                        if (activeTarget > 0)
+                            TogglePeerPerm(activeTarget, row.Flag);
+                        else
+                            TogglePerm(row.Flag);
+                    }
                 }
                 else
                 {
@@ -867,7 +1243,7 @@ namespace PlayLink
             GUI.DrawTexture(new Rect(1f, 1f, MenuWidth - 2f, HeaderHeight - 1f), texPanel);
             GUI.DrawTexture(new Rect(1f, HeaderHeight, MenuWidth - 2f, 1f), texBorder);
 
-            GUI.Label(new Rect(10f, 0f, 180f, HeaderHeight), "PLAYLINK 3.0.1", stHeaderTitle);
+            GUI.Label(new Rect(10f, 0f, 180f, HeaderHeight), "PLAYLINK 3.1", stHeaderTitle);
             GUI.Label(new Rect(MenuWidth - 58f, 0f, 24f, HeaderHeight), "F4", stHint);
             if (FlatButton(new Rect(MenuWidth - 26f, 5f, 20f, 20f), "x", stCloseBtn))
                 show = false;

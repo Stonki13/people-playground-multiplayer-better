@@ -31,6 +31,23 @@ namespace PlayLink
         const byte ItemFxAcceleratorBall = 48;
         const byte ItemFxBeamFlash = 49;
         const byte ItemFxJavelinTakeOff = 50;
+        // Special weapons & misc visuals (51..66)
+        const byte ItemFxArchelixShot = 51;
+        const byte ItemFxArchelixHit = 52;
+        const byte ItemFxIonBoltSpawn = 53;
+        const byte ItemFxIonBoltHit = 54;
+        const byte ItemFxNeedlerShot = 55;
+        const byte ItemFxNeedleHit = 56;
+        const byte ItemFxPhysicsGunState = 57;
+        const byte ItemFxWormStaffState = 58;
+        const byte ItemFxTempRayState = 59;
+        const byte ItemFxStunnerImpact = 60;
+        const byte ItemFxAdhesiveCoupler = 61;
+        const byte ItemFxDulcamarus = 62;
+        const byte ItemFxReactorArc = 63;
+        const byte ItemFxNukeShockwave = 64;
+        const byte ItemFxExhaust = 65;
+        const byte ItemFxDeviceVisual = 66;
 
         // Sub-types for ItemFxMisc (kind 44)
         const byte MiscTankShot = 0;
@@ -365,6 +382,8 @@ namespace PlayLink
                          prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
             PatchIfFound(patch, AccessTools.Method(typeof(ScherbewerferBehaviour), "Launch"),
                          prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+
+            PatchSpecialWeapons(patch);
         }
 
         static bool BlockReplicaOnly() => !IsReplica;
@@ -1516,6 +1535,13 @@ namespace PlayLink
             if (ps.GetComponent<BleedingParticleBehaviour>() ||
                 ps.GetComponent<DrippingBloodParticleController>())
                 return true;
+            if (ps.GetComponentInParent<TemperatureRayGunBehaviour>() ||
+                ps.GetComponentInParent<PhysicsGunBehaviour>() ||
+                ps.GetComponentInParent<ExhaustEffectsBehaviour>() ||
+                ps.GetComponentInParent<ChainsawBehaviour>() ||
+                ps.GetComponentInParent<TelevisionBehaviour>() ||
+                ps.GetComponentInParent<ArchelixCasterBehaviour>())
+                return true;
             return false;
         }
 
@@ -1534,6 +1560,13 @@ namespace PlayLink
                 lr.GetComponent<LineRendererTargetsBehaviour>() ||
                 lr.GetComponent<WinchBehaviour>() ||
                 lr.GetComponent<DetectorBehaviour>())
+                return true;
+            if (lr.GetComponentInParent<PhysicsGunBehaviour>() ||
+                lr.GetComponentInParent<WormStaffBehaviour>() ||
+                lr.GetComponentInParent<TemperatureRayGunBehaviour>() ||
+                lr.GetComponentInParent<AdhesiveCouplerBehaviour>() ||
+                lr.GetComponentInParent<DulcamarusBehaviour>() ||
+                lr.GetComponentInParent<ReactorA5ArcBehaviour>())
                 return true;
             return false;
         }
@@ -1690,6 +1723,7 @@ namespace PlayLink
                 // Only actively emitting/burning/lit components trigger an initial sync packet.
                 bool first = !cache.initialized;
                 cache.initialized = true;
+                WatchSpecialWeaponItem(id, item, now, first);
 
                 if (changedPs != null) changedPs.Clear();
                 if (changedTr != null) changedTr.Clear();
@@ -1956,6 +1990,7 @@ namespace PlayLink
             activeRocketObj = null;
             activeRayCannon = null;
             activeRayCannonHit = false;
+            ClearSpecialWeapons();
         }
 
         void RegisterBeamFlash(LineRenderer lr, SpriteRenderer glow, float duration)
@@ -2044,6 +2079,7 @@ namespace PlayLink
                         l.SmokeParticles.transform.position = end;
                 }
             }
+            TickSpecialWeaponVisuals();
         }
 
         static T FindChildComponent<T>(Item x, int index) where T : Component
@@ -2542,6 +2578,10 @@ namespace PlayLink
             {
                 ReadMiscItemFx(time, id, index, r);
             }
+            else if (kind >= ItemFxArchelixShot && kind <= ItemFxDeviceVisual)
+            {
+                ReadSpecialWeaponFx(time, kind, id, index, r);
+            }
             else if (kind == ItemFxGenericState)
             {
                 byte psCount = r.ReadByte();
@@ -2932,6 +2972,3313 @@ namespace PlayLink
                                       shape.radius = size;
                                   }
                               });
+            }
+        }
+
+        // =========================================================================
+        // Special Weapons & Misc Visuals (DebrisFx sub-kinds 51..66)
+        // =========================================================================
+
+        [DefaultExecutionOrder(1000)]
+        sealed class SpecialFxLateDriver : MonoBehaviour
+        {
+            void LateUpdate()
+            {
+                if (Main && Main.Guest && Main.InMap)
+                    Main.TickSpecialLateUpdate();
+            }
+        }
+
+        SpecialFxLateDriver specialLateDriver;
+        int lastSpecialLateFrame = -1;
+
+        // Reflection metadata (cached once)
+        static readonly System.Reflection.FieldInfo
+            archelixDespawningField = AccessTools.Field(typeof(ArchelixCasterBoltBehaviour), "isDespawning"),
+            archelixPrefabField = AccessTools.Field(typeof(ArchelixCasterBehaviour), "projectilePrefab"),
+            archelixCoroThisField = AccessTools.Field(
+                AccessTools.EnumeratorMoveNext(AccessTools.Method(typeof(ArchelixCasterBehaviour), "BurstShot"))
+                    ?.DeclaringType,
+                "<>4__this"),
+            archelixCoroStateField = AccessTools.Field(
+                AccessTools.EnumeratorMoveNext(AccessTools.Method(typeof(ArchelixCasterBehaviour), "BurstShot"))
+                    ?.DeclaringType,
+                "<>1__state"),
+            archelixPoolField = AccessTools.Field(typeof(ArchelixCasterBoltBehaviour), "pool"),
+            needleHitField = AccessTools.Field(typeof(NeedleBehaviour), "hit"),
+            physGunRotVelField = AccessTools.Field(typeof(PhysicsGunBehaviour), "animatedRotationVelocity"),
+            wormStaffWormsField = AccessTools.Field(typeof(WormStaffBehaviour), "worms"),
+            tempRayUseHeatField = AccessTools.Field(typeof(TemperatureRayGunBehaviour), "useHeat"),
+            stunnerTField = AccessTools.Field(typeof(StunnerBehaviour), "t"),
+            couplerStuckField = AccessTools.Field(typeof(AdhesiveCouplerBehaviour), "stuck"),
+            couplerConnsField = AccessTools.Field(typeof(AdhesiveCouplerBehaviour), "connections"),
+            dulcHeadField = AccessTools.Field(typeof(DulcamarusBehaviour), "head"),
+            dulcSiphonsField = AccessTools.Field(typeof(DulcamarusBehaviour), "siphonSources"),
+            dulcContainerField = AccessTools.Field(typeof(DulcamarusBehaviour), "lineRendererContainer"),
+            dulcMatField = AccessTools.Field(typeof(DulcamarusBehaviour), "divineLightMat"),
+            chainsawSpeedField = AccessTools.Field(typeof(ChainsawBehaviour), "rotationSpeed"),
+            chainsawBlockField = AccessTools.Field(typeof(ChainsawBehaviour), "propertyBlock"),
+            chainsawChainPosField = AccessTools.Field(typeof(ChainsawBehaviour), "chainPos"),
+            chainsawSeedField = AccessTools.Field(typeof(ChainsawBehaviour), "seed"),
+            tvOrigSpriteField = AccessTools.Field(typeof(TelevisionBehaviour), "originalSprite"),
+            tvAltField = AccessTools.Field(typeof(TelevisionBehaviour), "alt"),
+            tvSeedField = AccessTools.Field(typeof(TelevisionBehaviour), "seed"),
+            tvVideoField = AccessTools.Field(typeof(TelevisionBehaviour), "Video"),
+            jukeboxTrackIdxField = AccessTools.Field(typeof(JukeboxBehaviour), "trackIndex"),
+            jukeboxChaosField = AccessTools.Field(typeof(JukeboxBehaviour), "chaos"),
+            radioAudioField = AccessTools.Field(typeof(RadioBehaviour), "audioSource"),
+            nukeStartSizeField = AccessTools.Field(typeof(NukeShockwaveBehaviour), "startSize"),
+            nukeStartColorField = AccessTools.Field(typeof(NukeShockwaveBehaviour), "startColor");
+
+        static readonly System.Reflection.MethodInfo
+            reactorGenerateBoltMethod = AccessTools.Method(typeof(ReactorA5ArcBehaviour), "GenerateBolt"),
+            jukeboxCalcVisMethod = AccessTools.Method(typeof(JukeboxBehaviour), "CalculateVisualiser"),
+            jukeboxSetRenderMethod = AccessTools.Method(typeof(JukeboxBehaviour), "SetRenderParams");
+
+        // Dynamic nested-type & VideoPlayer reflection cache (avoids referencing UnityEngine.VideoModule)
+        static System.Reflection.FieldInfo wormEndPosField, wormSeedField;
+        static System.Reflection.FieldInfo connOtherField, connLocalPtField, connTimeVarField;
+        static System.Reflection.FieldInfo siphonLimbField, siphonStrengthField, siphonSeedField;
+        static System.Reflection.PropertyInfo vpTimeProp, vpLengthProp, vpSpeedProp, vpPlayingProp;
+        static System.Reflection.MethodInfo vpPlayMethod, vpStopMethod;
+
+        static void EnsureVideoReflection(object vp)
+        {
+            if (vpTimeProp != null || vp == null)
+                return;
+            var t = vp.GetType();
+            vpTimeProp = AccessTools.Property(t, "time");
+            vpLengthProp = AccessTools.Property(t, "length");
+            vpSpeedProp = AccessTools.Property(t, "playbackSpeed");
+            vpPlayingProp = AccessTools.Property(t, "isPlaying");
+            vpPlayMethod = AccessTools.Method(t, "Play", Type.EmptyTypes);
+            vpStopMethod = AccessTools.Method(t, "Stop", Type.EmptyTypes);
+        }
+
+        static object GetTvVideo(TelevisionBehaviour tv)
+        {
+            if (!tv || tvVideoField == null)
+                return null;
+            var vp = tvVideoField.GetValue(tv);
+            if (vp != null)
+                EnsureVideoReflection(vp);
+            return vp;
+        }
+
+        static bool applyingSpecialIon;
+        static int pendingNeedleProjId;
+        static int pendingStaticNeedleId;
+        static UnityEngine.Object activeArchelixCaster;
+        static GameObject cachedIonBoltPrefab;
+        static GameObject cachedStunnerPrefab;
+        static GameObject cachedNeedlerSuperPrefab;
+        static Material cachedDivineLightMat;
+
+        // Tracked projectiles (Host)
+        sealed class HostBoltInfo
+        {
+            public int id;
+            public bool spawned;
+            public bool hitSent;
+        }
+        readonly Dictionary<ArchelixCasterBoltBehaviour, HostBoltInfo> hostArchelixBolts =
+            new Dictionary<ArchelixCasterBoltBehaviour, HostBoltInfo>();
+        readonly Dictionary<IonBoltBehaviour, HostBoltInfo> hostIonBolts =
+            new Dictionary<IonBoltBehaviour, HostBoltInfo>();
+        readonly Dictionary<StunnerBehaviour, HostBoltInfo> hostStunners =
+            new Dictionary<StunnerBehaviour, HostBoltInfo>();
+        readonly Dictionary<NeedleBehaviour, int> hostNeedleIds = new Dictionary<NeedleBehaviour, int>();
+        readonly Dictionary<StaticNeedleBehaviour, int> hostStaticNeedleIds =
+            new Dictionary<StaticNeedleBehaviour, int>();
+
+        // Tracked replica projectiles (Guest)
+        sealed class ReplicaArchelixBolt
+        {
+            public int id;
+            public ArchelixCasterBoltBehaviour comp;
+            public Vector2 dir;
+            public float phase;
+            public float freq;
+            public float amp;
+            public float speed;
+            public float timeAlive;
+            public float maxTime;
+            public bool despawning;
+        }
+        readonly Dictionary<int, ReplicaArchelixBolt> replicaArchelixBolts =
+            new Dictionary<int, ReplicaArchelixBolt>();
+
+        sealed class ReplicaIonBolt
+        {
+            public int id;
+            public IonBoltBehaviour comp;
+            public Vector2 dir;
+            public float speed;
+            public float life;
+            public bool dead;
+        }
+        readonly Dictionary<int, ReplicaIonBolt> replicaIonBolts = new Dictionary<int, ReplicaIonBolt>();
+
+        sealed class ReplicaStunner
+        {
+            public int id;
+            public StunnerBehaviour comp;
+            public float speed;
+            public float gravity;
+            public float t;
+        }
+        readonly Dictionary<int, ReplicaStunner> replicaStunners = new Dictionary<int, ReplicaStunner>();
+
+        readonly Dictionary<int, GameObject> replicaFlyingNeedles = new Dictionary<int, GameObject>();
+        readonly Dictionary<int, GameObject> replicaStaticNeedles = new Dictionary<int, GameObject>();
+        readonly Dictionary<int, GameObject> replicaStaticNeedlePrefabs = new Dictionary<int, GameObject>();
+
+        // Host delta caches (zero idle traffic)
+        sealed class PhysGunWatch
+        {
+            public bool active;
+            public int targetId = -1;
+            public int targetPart = -1;
+            public Vector2 fallbackEnd;
+            public float lastSent;
+        }
+        readonly Dictionary<PhysicsGunBehaviour, PhysGunWatch> hostPhysGuns =
+            new Dictionary<PhysicsGunBehaviour, PhysGunWatch>();
+
+        sealed class WormWatch
+        {
+            public int[] hashes;
+            public float lastSent;
+        }
+        readonly Dictionary<WormStaffBehaviour, WormWatch> hostWormStaffs =
+            new Dictionary<WormStaffBehaviour, WormWatch>();
+
+        sealed class TempRayWatch
+        {
+            public bool active;
+            public bool hasHit;
+            public float hitDist;
+            public float lastSent;
+        }
+        readonly Dictionary<TemperatureRayGunBehaviour, TempRayWatch> hostTempRays =
+            new Dictionary<TemperatureRayGunBehaviour, TempRayWatch>();
+
+        sealed class CouplerWatch
+        {
+            public bool stuck;
+            public int count;
+        }
+        readonly Dictionary<AdhesiveCouplerBehaviour, CouplerWatch> hostCouplers =
+            new Dictionary<AdhesiveCouplerBehaviour, CouplerWatch>();
+
+        sealed class DulcWatch
+        {
+            public int count;
+            public float lastSent;
+        }
+        readonly Dictionary<DulcamarusBehaviour, DulcWatch> hostDulcs =
+            new Dictionary<DulcamarusBehaviour, DulcWatch>();
+
+        sealed class ExhaustWatch
+        {
+            public bool ignited;
+            public float rpmRatio;
+            public float lastSent;
+        }
+        readonly Dictionary<ExhaustEffectsBehaviour, ExhaustWatch> hostExhausts =
+            new Dictionary<ExhaustEffectsBehaviour, ExhaustWatch>();
+
+        sealed class ChainsawWatch
+        {
+            public float speed;
+            public bool overcharge;
+            public bool destroyed;
+            public float lastSent;
+        }
+        readonly Dictionary<ChainsawBehaviour, ChainsawWatch> hostChainsaws =
+            new Dictionary<ChainsawBehaviour, ChainsawWatch>();
+
+        sealed class TvWatch
+        {
+            public bool activated;
+            public bool broken;
+            public float lastSent;
+        }
+        readonly Dictionary<TelevisionBehaviour, TvWatch> hostTvs =
+            new Dictionary<TelevisionBehaviour, TvWatch>();
+
+        sealed class JukeboxWatch
+        {
+            public bool playing;
+            public int trackIndex;
+            public float chaos;
+            public float lastSent;
+        }
+        readonly Dictionary<JukeboxBehaviour, JukeboxWatch> hostJukeboxes =
+            new Dictionary<JukeboxBehaviour, JukeboxWatch>();
+
+        sealed class RadioWatch
+        {
+            public bool playing;
+            public int clipIndex;
+            public float pitch;
+        }
+        readonly Dictionary<RadioBehaviour, RadioWatch> hostRadios =
+            new Dictionary<RadioBehaviour, RadioWatch>();
+
+        // Guest replica visual states (driven per-frame in LateUpdate)
+        sealed class ReplicaPhysGun
+        {
+            public bool active;
+            public int targetId = -1;
+            public int targetPart = -1;
+            public Vector2 fallbackEnd;
+            public float rotVel;
+        }
+        readonly Dictionary<PhysicsGunBehaviour, ReplicaPhysGun> replicaPhysGuns =
+            new Dictionary<PhysicsGunBehaviour, ReplicaPhysGun>();
+
+        sealed class ReplicaWormStaff
+        {
+            public Vector2[] targetEnds;
+            public Vector2[] currentEnds;
+            public float[] seeds;
+            public Vector3[][] buffers;
+        }
+        readonly Dictionary<WormStaffBehaviour, ReplicaWormStaff> replicaWormStaffs =
+            new Dictionary<WormStaffBehaviour, ReplicaWormStaff>();
+
+        sealed class ReplicaTempRay
+        {
+            public bool active;
+            public bool hasHit;
+            public float hitDist;
+        }
+        readonly Dictionary<TemperatureRayGunBehaviour, ReplicaTempRay> replicaTempRays =
+            new Dictionary<TemperatureRayGunBehaviour, ReplicaTempRay>();
+
+        sealed class ReplicaCouplerConn
+        {
+            public Transform other;
+            public Vector2 otherLocal;
+            public LineRenderer line;
+            public float time;
+            public float timeVar;
+        }
+        sealed class ReplicaCoupler
+        {
+            public bool stuck;
+            public float fakeLiquid = 1f;
+            public readonly List<ReplicaCouplerConn> conns = new List<ReplicaCouplerConn>();
+        }
+        readonly Dictionary<AdhesiveCouplerBehaviour, ReplicaCoupler> replicaCouplers =
+            new Dictionary<AdhesiveCouplerBehaviour, ReplicaCoupler>();
+
+        sealed class ReplicaDulcTendril
+        {
+            public Transform target;
+            public Vector3 sourcePos;
+            public Vector3 targetPos;
+            public float time;
+            public float strength;
+            public float seed;
+            public LineRenderer line;
+        }
+        sealed class ReplicaDulc
+        {
+            public readonly List<ReplicaDulcTendril> tendrils = new List<ReplicaDulcTendril>();
+        }
+        readonly Dictionary<DulcamarusBehaviour, ReplicaDulc> replicaDulcs =
+            new Dictionary<DulcamarusBehaviour, ReplicaDulc>();
+
+        sealed class ReplicaChainsaw
+        {
+            public float speed;
+            public bool overcharge;
+            public bool destroyed;
+            public float chainPos;
+            public float seed;
+            public MaterialPropertyBlock block;
+        }
+        readonly Dictionary<ChainsawBehaviour, ReplicaChainsaw> replicaChainsaws =
+            new Dictionary<ChainsawBehaviour, ReplicaChainsaw>();
+
+        readonly Dictionary<JukeboxBehaviour, float> replicaJukeboxChaos =
+            new Dictionary<JukeboxBehaviour, float>();
+
+        // Deterministic map-object ReactorA5ArcBehaviour list
+        ReactorA5ArcBehaviour[] cachedReactorArcs;
+        int cachedReactorArcCount = -1;
+
+        void PatchSpecialWeapons(Harmony patch)
+        {
+            if (!specialLateDriver && gameObject)
+            {
+                specialLateDriver = gameObject.GetComponent<SpecialFxLateDriver>();
+                if (!specialLateDriver)
+                    specialLateDriver = gameObject.AddComponent<SpecialFxLateDriver>();
+            }
+
+            // 1. ArchelixCasterBehaviour & ArchelixCasterBoltBehaviour
+            PatchIfFound(patch, AccessTools.Method(typeof(ArchelixCasterBehaviour), "Use",
+                                                   new[] { typeof(ActivationPropagation) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ArchelixCasterBehaviour), "Shoot"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch,
+                         AccessTools.EnumeratorMoveNext(
+                             AccessTools.Method(typeof(ArchelixCasterBehaviour), "BurstShot")),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeArchelixBurstStep)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ArchelixCasterBoltBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeArchelixBoltUpdate)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ArchelixCasterBoltBehaviour), "FixedUpdate"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ArchelixCasterBoltBehaviour), "OnHit",
+                                                   new[] { typeof(RaycastHit2D) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeArchelixBoltHit)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ArchelixCasterBoltBehaviour), "DespawnRoutine"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeArchelixBoltDespawn)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ArchelixCasterBoltBehaviour), "OnPoolableInitialised",
+                                                   new[] { typeof(ObjectPoolBehaviour) }),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterArchelixBoltInit)));
+
+            // 2. IonBoltBehaviour
+            PatchIfFound(patch, AccessTools.Method(typeof(IonBoltBehaviour), "Awake"),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterIonBoltAwake)));
+            PatchIfFound(patch, AccessTools.Method(typeof(IonBoltBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeIonBoltUpdate)));
+            PatchIfFound(patch, AccessTools.Method(typeof(IonBoltBehaviour), "DoHitCheck",
+                                                   new[] { typeof(float) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeIonBoltHitCheck)),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterIonBoltHitCheck)));
+
+            // 3. NeedlerBehaviour, NeedleBehaviour, StaticNeedleBehaviour
+#pragma warning disable 612
+            PatchIfFound(patch, AccessTools.Method(typeof(NeedlerBehaviour), "Use", Type.EmptyTypes),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeNeedlerUse)),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterNeedlerUse)));
+#pragma warning restore 612
+            PatchIfFound(patch, AccessTools.Method(typeof(NeedleBehaviour), "Start"),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterNeedleStart)));
+            PatchIfFound(patch, AccessTools.Method(typeof(NeedleBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(NeedleBehaviour), "FixedUpdate"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(NeedleBehaviour), "OnTriggerEnter2D",
+                                                   new[] { typeof(Collider2D) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeNeedleTrigger)),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterNeedleTrigger)));
+            PatchIfFound(patch, AccessTools.Method(typeof(StaticNeedleBehaviour), "Start"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeStaticNeedleStart)),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterStaticNeedleStart)));
+            PatchIfFound(patch,
+                         AccessTools.EnumeratorMoveNext(
+                             AccessTools.Method(typeof(StaticNeedleBehaviour), "WaitAndExplode")),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeStaticNeedleExplodeStep)));
+
+            // 4. PhysicsGunBehaviour
+            PatchIfFound(patch, AccessTools.Method(typeof(PhysicsGunBehaviour), "Start"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(PhysicsGunBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(PhysicsGunBehaviour), "OnDisable"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+
+            // 5. WormStaffBehaviour
+            PatchIfFound(patch, AccessTools.Method(typeof(WormStaffBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+
+            // 6. TemperatureRayGunBehaviour
+            PatchIfFound(patch, AccessTools.Method(typeof(TemperatureRayGunBehaviour), "UseContinuous",
+                                                   new[] { typeof(ActivationPropagation) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(TemperatureRayGunBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(TemperatureRayGunBehaviour), "FixedUpdate"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+
+            // 7. StunnerBehaviour, AdhesiveCouplerBehaviour, DulcamarusBehaviour
+            PatchIfFound(patch, AccessTools.Method(typeof(StunnerBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeStunnerUpdate)));
+            PatchIfFound(patch, AccessTools.Method(typeof(AdhesiveCouplerBehaviour), "Use",
+                                                   new[] { typeof(ActivationPropagation) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(AdhesiveCouplerBehaviour), "Stick"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterCouplerStick)));
+            PatchIfFound(patch, AccessTools.Method(typeof(AdhesiveCouplerBehaviour), "Unstick"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeCouplerUnstick)));
+            PatchIfFound(patch, AccessTools.Method(typeof(AdhesiveCouplerBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(AdhesiveCouplerBehaviour), "OnAfterDeserialise",
+                                                   new[] { typeof(List<GameObject>) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(DulcamarusBehaviour), "Start"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeDulcamarusStart)));
+            PatchIfFound(patch, AccessTools.Method(typeof(DulcamarusBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+
+            // 8. Misc Visuals: ReactorA5Arc, NukeShockwave, ExhaustEffects, Chainsaw, Television, Jukebox, Radio
+            PatchIfFound(patch, AccessTools.Method(typeof(ReactorA5ArcBehaviour), "Flash"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeReactorArcFlash)),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterReactorArcFlash)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ReactorA5ArcBehaviour), "FlashRoutine"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeReactorArcRoutine)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ReactorA5ArcBehaviour), "OnSmallArcHit",
+                                                   new[] { typeof(PhysicalBehaviour), typeof(Vector2) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(NukeShockwaveBehaviour), "Start"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeNukeShockwaveStart)),
+                         postfix: new HarmonyMethod(typeof(Session), nameof(AfterNukeShockwaveStart)));
+            PatchIfFound(patch, AccessTools.Method(typeof(NukeShockwaveBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeNukeShockwaveUpdate)));
+            PatchIfFound(patch, AccessTools.Method(typeof(NukeShockwaveBehaviour), "FixedUpdate"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BeforeNukeShockwaveFixed)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ExhaustEffectsBehaviour), "OnIgnite",
+                                                   new[] { typeof(bool) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ExhaustEffectsBehaviour), "FixedUpdate"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ChainsawBehaviour), "FixedUpdate"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ChainsawBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ChainsawBehaviour), "Use",
+                                                   new[] { typeof(ActivationPropagation) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ChainsawBehaviour), "ProcessSoftConnections",
+                                                   new[] { typeof(bool), typeof(float) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(ChainsawBehaviour), "OnAfterDeserialise",
+                                                   new[] { typeof(List<GameObject>) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(TelevisionBehaviour), "Update"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(TelevisionBehaviour), "Use",
+                                                   new[] { typeof(ActivationPropagation) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaUnlessApplying)));
+            PatchIfFound(patch, AccessTools.Method(typeof(TelevisionBehaviour), "OnCollisionEnter2D",
+                                                   new[] { typeof(Collision2D) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(TelevisionBehaviour), "Break",
+                                                   new[] { typeof(Vector2) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaUnlessApplying)));
+            PatchIfFound(patch, AccessTools.Method(typeof(TelevisionBehaviour), "OnEMPHit"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaUnlessApplying)));
+            PatchIfFound(patch, AccessTools.Method(typeof(TelevisionBehaviour), "Shot",
+                                                   new[] { typeof(Shot) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaUnlessApplying)));
+            PatchIfFound(patch, AccessTools.Method(typeof(TelevisionBehaviour), "Repair"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaUnlessApplying)));
+            PatchIfFound(patch, AccessTools.Method(typeof(JukeboxBehaviour), "FixedUpdate"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(JukeboxBehaviour), "Use",
+                                                   new[] { typeof(ActivationPropagation) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaUnlessApplying)));
+            PatchIfFound(patch, AccessTools.Method(typeof(JukeboxBehaviour), "NextSong"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaUnlessApplying)));
+            PatchIfFound(patch, AccessTools.Method(typeof(JukeboxBehaviour), "PreviousSong"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaUnlessApplying)));
+            PatchIfFound(patch, AccessTools.Method(typeof(JukeboxBehaviour), "PlayIndex",
+                                                   new[] { typeof(int) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaUnlessApplying)));
+            PatchIfFound(patch, AccessTools.Method(typeof(JukeboxBehaviour), "StopMusic"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaUnlessApplying)));
+            PatchIfFound(patch, AccessTools.Method(typeof(RadioBehaviour), "FixedUpdate"),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+            PatchIfFound(patch, AccessTools.Method(typeof(RadioBehaviour), "Shocked",
+                                                   new[] { typeof(Zap) }),
+                         prefix: new HarmonyMethod(typeof(Session), nameof(BlockReplicaOnly)));
+        }
+
+        // ---- 1. ArchelixCaster & ArchelixCasterBolt ----
+
+        static void BeforeArchelixBurstStep(object __instance)
+        {
+            if (!Online || !Main.Host || __instance == null || archelixCoroThisField == null ||
+                archelixCoroStateField == null)
+                return;
+            var caster = archelixCoroThisField.GetValue(__instance) as ArchelixCasterBehaviour;
+            int st = (int)archelixCoroStateField.GetValue(__instance);
+            if (caster)
+            {
+                activeArchelixCaster = caster;
+                if (st == 0 && Main.TryLocateChildComponent(caster, out int cid, out int cidx))
+                {
+                    Vector2 pos = caster.transform.position;
+                    Main.Send(DebrisFx, w =>
+                                        {
+                                            w.Write(Finite(Time.unscaledTime, 1e9f));
+                                            w.Write(ItemFxArchelixShot);
+                                            w.Write(cid);
+                                            w.Write(cidx);
+                                            w.Write((byte)0); // muzzle/burst sound pulse
+                                            Point(w, pos);
+                                        });
+                }
+            }
+        }
+
+        static void AfterArchelixBoltInit(ArchelixCasterBoltBehaviour __instance)
+        {
+            if (!Online || !__instance)
+                return;
+            if (Main.Host)
+            {
+                Main.hostArchelixBolts[__instance] = new HostBoltInfo { id = ++Main.itemProjSerial };
+            }
+        }
+
+        static bool BeforeArchelixBoltUpdate(ArchelixCasterBoltBehaviour __instance)
+        {
+            if (!Online || !__instance)
+                return true;
+            if (IsReplica)
+                return false;
+            if (!Main.Host)
+                return true;
+            if (archelixDespawningField != null && (bool)archelixDespawningField.GetValue(__instance))
+                return true;
+            if (!Main.hostArchelixBolts.TryGetValue(__instance, out var info))
+            {
+                info = new HostBoltInfo { id = ++Main.itemProjSerial };
+                if (Main.hostArchelixBolts.Count > 256)
+                    Main.hostArchelixBolts.Clear();
+                Main.hostArchelixBolts[__instance] = info;
+            }
+            if (!info.spawned)
+            {
+                info.spawned = true;
+                int srcId = 0, srcIdx = 0;
+                var caster = activeArchelixCaster as ArchelixCasterBehaviour;
+                if (caster && Main.TryLocateChildComponent(caster, out int id, out int idx))
+                {
+                    srcId = id;
+                    srcIdx = idx;
+                }
+                else
+                {
+                    var any = UnityEngine.Object.FindObjectOfType<ArchelixCasterBehaviour>();
+                    if (any && Main.TryLocateChildComponent(any, out int id2, out int idx2))
+                    {
+                        srcId = id2;
+                        srcIdx = idx2;
+                    }
+                }
+                Vector2 pos = __instance.transform.position;
+                Vector2 dir = __instance.Direction.sqrMagnitude > 1e-6f
+                                  ? __instance.Direction.normalized
+                                  : (Vector2)__instance.transform.right;
+                float phase = Finite(__instance.Phase, 100f);
+                float freq = Finite(__instance.Frequency, 100f);
+                float amp = Finite(__instance.Amplitude, 50f);
+                float speed = Finite(__instance.Speed, 500f);
+                float maxTime = Finite(__instance.MaxTimeUntilDeath, 60f);
+                int pid = info.id;
+                Main.Send(DebrisFx, w =>
+                                    {
+                                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                                        w.Write(ItemFxArchelixShot);
+                                        w.Write(srcId);
+                                        w.Write(srcIdx);
+                                        w.Write((byte)1); // spawn bolt
+                                        w.Write(pid);
+                                        Point(w, pos);
+                                        Point(w, dir);
+                                        w.Write(phase);
+                                        w.Write(freq);
+                                        w.Write(amp);
+                                        w.Write(speed);
+                                        w.Write(maxTime);
+                                    });
+            }
+            return true;
+        }
+
+        static bool BeforeArchelixBoltHit(ArchelixCasterBoltBehaviour __instance, RaycastHit2D __0)
+        {
+            if (!Online || !__instance)
+                return true;
+            if (IsReplica)
+                return false;
+            if (Main.Host && __0.collider && Main.hostArchelixBolts.TryGetValue(__instance, out var info) &&
+                !info.hitSent)
+            {
+                info.hitSent = true;
+                int pid = info.id;
+                Vector2 pt = __0.point;
+                Main.Send(DebrisFx, w =>
+                                    {
+                                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                                        w.Write(ItemFxArchelixHit);
+                                        w.Write(pid);
+                                        w.Write(0);
+                                        w.Write(true);
+                                        Point(w, pt);
+                                    });
+            }
+            return true;
+        }
+
+        static bool BeforeArchelixBoltDespawn(ArchelixCasterBoltBehaviour __instance, ref IEnumerator __result)
+        {
+            if (!Online || !__instance)
+                return true;
+            if (IsReplica)
+            {
+                __result = EmptyRoutine();
+                return false;
+            }
+            if (Main.Host && Main.hostArchelixBolts.TryGetValue(__instance, out var info) && !info.hitSent)
+            {
+                info.hitSent = true;
+                int pid = info.id;
+                Vector2 pt = __instance.transform.position;
+                Main.Send(DebrisFx, w =>
+                                    {
+                                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                                        w.Write(ItemFxArchelixHit);
+                                        w.Write(pid);
+                                        w.Write(0);
+                                        w.Write(false);
+                                        Point(w, pt);
+                                    });
+            }
+            return true;
+        }
+
+        // ---- 2. IonBoltBehaviour ----
+
+        static void AfterIonBoltAwake(IonBoltBehaviour __instance)
+        {
+            if (!Online || !__instance)
+                return;
+            if (IsReplica)
+            {
+                if (!applyingSpecialIon)
+                {
+                    // Suppress rogue IonBoltBehaviour instantiated by Weapons.cs SpawnClientBolt
+                    if (__instance.DeleteAfterTime && __instance.DeleteAfterTime.OnEndOfLife != null)
+                        __instance.DeleteAfterTime.OnEndOfLife.RemoveAllListeners();
+                    __instance.enabled = false;
+                    Destroy(__instance.gameObject);
+                }
+                return;
+            }
+            if (Main.Host)
+            {
+                var info = new HostBoltInfo { id = ++Main.itemProjSerial };
+                if (Main.hostIonBolts.Count > 256)
+                    Main.hostIonBolts.Clear();
+                Main.hostIonBolts[__instance] = info;
+                if (__instance.DeleteAfterTime && __instance.DeleteAfterTime.OnEndOfLife != null)
+                {
+                    var captured = __instance;
+                    var capturedInfo = info;
+                    __instance.DeleteAfterTime.OnEndOfLife.AddListener(() =>
+                    {
+                        if (!Online || !Main.Host || !captured || capturedInfo.hitSent)
+                            return;
+                        capturedInfo.hitSent = true;
+                        int pid = capturedInfo.id;
+                        Vector2 pos = captured.transform.position;
+                        Main.Send(DebrisFx, w =>
+                                            {
+                                                w.Write(Finite(Time.unscaledTime, 1e9f));
+                                                w.Write(ItemFxIonBoltHit);
+                                                w.Write(pid);
+                                                w.Write(0);
+                                                w.Write((byte)1); // EndOfLife
+                                                Point(w, pos);
+                                            });
+                        Main.hostIonBolts.Remove(captured);
+                    });
+                }
+            }
+        }
+
+        static bool BeforeIonBoltUpdate(IonBoltBehaviour __instance)
+        {
+            if (!Online || !__instance)
+                return true;
+            if (IsReplica)
+                return false;
+            if (!Main.Host)
+                return true;
+            if (!Main.hostIonBolts.TryGetValue(__instance, out var info))
+            {
+                info = new HostBoltInfo { id = ++Main.itemProjSerial };
+                Main.hostIonBolts[__instance] = info;
+            }
+            if (!info.spawned)
+            {
+                info.spawned = true;
+                int srcId = 0, srcIdx = 0;
+                byte srcKind = 0; // 0=BlasterBehaviour, 1=ProjectileLauncherBehaviour, 2=fallback
+                bool found = false;
+                foreach (var pair in Main.items)
+                {
+                    var x = pair.Value;
+                    if (!x.root)
+                        continue;
+                    var blasters = x.root.GetComponentsInChildren<BlasterBehaviour>(true);
+                    for (int i = 0; i < blasters.Length; i++)
+                    {
+                        if (blasters[i] && blasters[i].Bolt &&
+                            blasters[i].Bolt.GetComponent<IonBoltBehaviour>())
+                        {
+                            cachedIonBoltPrefab = blasters[i].Bolt;
+                            srcId = pair.Key;
+                            srcIdx = i;
+                            srcKind = 0;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found)
+                        break;
+                    var launchers = x.root.GetComponentsInChildren<ProjectileLauncherBehaviour>(true);
+                    for (int i = 0; i < launchers.Length; i++)
+                    {
+                        if (launchers[i] && launchers[i].projectilePrefab &&
+                            launchers[i].projectilePrefab.GetComponent<IonBoltBehaviour>())
+                        {
+                            cachedIonBoltPrefab = launchers[i].projectilePrefab;
+                            srcId = pair.Key;
+                            srcIdx = i;
+                            srcKind = 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found)
+                        break;
+                }
+                if (!found)
+                    srcKind = 2;
+                Vector2 pos = __instance.transform.position;
+                Vector2 dir = __instance.transform.right;
+                float speed = Finite(__instance.Speed, 1000f);
+                float life = __instance.DeleteAfterTime ? Finite(__instance.DeleteAfterTime.Life, 60f) : 5f;
+                int pid = info.id;
+                Main.Send(DebrisFx, w =>
+                                    {
+                                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                                        w.Write(ItemFxIonBoltSpawn);
+                                        w.Write(srcId);
+                                        w.Write(srcIdx);
+                                        w.Write(srcKind);
+                                        w.Write(pid);
+                                        Point(w, pos);
+                                        Point(w, dir);
+                                        w.Write(speed);
+                                        w.Write(life);
+                                    });
+            }
+            return true;
+        }
+
+        static void BeforeIonBoltHitCheck(IonBoltBehaviour __instance, out Vector2 __state)
+        {
+            __state = __instance ? (Vector2)__instance.transform.right : Vector2.right;
+        }
+
+        static void AfterIonBoltHitCheck(IonBoltBehaviour __instance, bool __result, Vector2 __state)
+        {
+            if (!Online || !Main.Host || !__result || !__instance)
+                return;
+            if (!Main.hostIonBolts.TryGetValue(__instance, out var info))
+                return;
+            Vector2 hitPos = __instance.transform.position;
+            Vector2 newDir = __instance.transform.right;
+            Vector2 normal = (newDir - __state);
+            if (normal.sqrMagnitude < 1e-6f)
+                normal = -__state;
+            else
+                normal.Normalize();
+            float life = __instance.DeleteAfterTime ? Finite(__instance.DeleteAfterTime.Life, 60f) : 5f;
+            float strength = Finite(__instance.ImpactStrength, 500f);
+            int pid = info.id;
+            Main.Send(DebrisFx, w =>
+                                {
+                                    w.Write(Finite(Time.unscaledTime, 1e9f));
+                                    w.Write(ItemFxIonBoltHit);
+                                    w.Write(pid);
+                                    w.Write(0);
+                                    w.Write((byte)0); // bounce impact
+                                    Point(w, hitPos);
+                                    Point(w, newDir);
+                                    Point(w, normal);
+                                    w.Write(life);
+                                    w.Write(strength);
+                                });
+        }
+
+        // ---- 3. Needler, Needle, StaticNeedle ----
+
+#pragma warning disable 612
+        static bool BeforeNeedlerUse(NeedlerBehaviour __instance)
+        {
+            if (!Online)
+                return true;
+            if (IsReplica)
+                return false;
+            if (Main.Host && __instance && __instance.needle &&
+                Main.TryLocateChildComponent(__instance, out int id, out int idx))
+            {
+                pendingNeedleProjId = ++Main.itemProjSerial;
+                Vector2 pos = __instance.GetBarrelPosition();
+                Vector2 dir = __instance.GetBarrelDirection();
+                Vector2 right = __instance.transform.right * __instance.transform.localScale.x;
+                var nb = __instance.needle.GetComponent<NeedleBehaviour>();
+                float speed = nb ? Finite(nb.Speed, 500f) : 10f;
+                int pid = pendingNeedleProjId;
+                Main.Send(DebrisFx, w =>
+                                    {
+                                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                                        w.Write(ItemFxNeedlerShot);
+                                        w.Write(id);
+                                        w.Write(idx);
+                                        w.Write(pid);
+                                        Point(w, pos);
+                                        Point(w, dir);
+                                        Point(w, right);
+                                        w.Write(speed);
+                                    });
+            }
+            return true;
+        }
+
+        static void AfterNeedlerUse()
+        {
+            pendingNeedleProjId = 0;
+        }
+#pragma warning restore 612
+
+        static void AfterNeedleStart(NeedleBehaviour __instance)
+        {
+            if (!Online || IsReplica || !Main.Host || !__instance || pendingNeedleProjId == 0)
+                return;
+            if (Main.hostNeedleIds.Count > 256)
+                Main.hostNeedleIds.Clear();
+            Main.hostNeedleIds[__instance] = pendingNeedleProjId;
+            pendingNeedleProjId = 0;
+        }
+
+        static void BeforeNeedleTrigger(NeedleBehaviour __instance, Collider2D __0, out bool __state)
+        {
+            __state = false;
+            if (!Online || IsReplica || !Main.Host || !__instance || !__0 || __0.isTrigger)
+                return;
+            bool alreadyHit = needleHitField != null && (bool)needleHitField.GetValue(__instance);
+            if (!alreadyHit)
+            {
+                __state = true;
+                int pid = Main.hostNeedleIds.TryGetValue(__instance, out int existing) ? existing : 0;
+                int sid = ++Main.itemProjSerial;
+                pendingStaticNeedleId = sid;
+                int tItemId = -1, tPartIdx = -1;
+                var phys = __0.GetComponent<PhysicalBehaviour>();
+                if (phys && Main.TryLocatePart(phys, out int fi, out int fp))
+                {
+                    tItemId = fi;
+                    tPartIdx = fp;
+                }
+                Vector2 hitPos = __0.ClosestPoint(__instance.transform.position);
+                Vector2 localPos = __0.transform.InverseTransformPoint(hitPos);
+                float worldZ = Mathf.Atan2(__instance.transform.right.y, __instance.transform.right.x) *
+                               Mathf.Rad2Deg;
+                float localZ = worldZ - __0.transform.eulerAngles.z;
+                Main.hostNeedleIds.Remove(__instance);
+                Main.Send(DebrisFx, w =>
+                                    {
+                                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                                        w.Write(ItemFxNeedleHit);
+                                        w.Write(pid);
+                                        w.Write(sid);
+                                        w.Write((byte)0); // stick
+                                        w.Write(tItemId);
+                                        w.Write(tPartIdx);
+                                        Point(w, hitPos);
+                                        Point(w, localPos);
+                                        w.Write(Finite(worldZ, 3600f));
+                                        w.Write(Finite(localZ, 3600f));
+                                    });
+            }
+        }
+
+        static void AfterNeedleTrigger(bool __state)
+        {
+            if (__state)
+                pendingStaticNeedleId = 0;
+        }
+
+        static bool BeforeStaticNeedleStart(StaticNeedleBehaviour __instance)
+        {
+            if (!Online)
+                return true;
+            if (IsReplica)
+                return false;
+            if (Main.Host && __instance && pendingStaticNeedleId != 0)
+            {
+                Main.hostStaticNeedleIds[__instance] = pendingStaticNeedleId;
+                pendingStaticNeedleId = 0;
+            }
+            return true;
+        }
+
+        static void AfterStaticNeedleStart(StaticNeedleBehaviour __instance)
+        {
+            if (!Online || !Main.Host || !__instance || !__instance.limb)
+                return;
+            if (__instance.limb.GetComponentsInChildren<StaticNeedleBehaviour>().Length > 6 &&
+                Main.hostStaticNeedleIds.TryGetValue(__instance, out int sid))
+            {
+                Main.hostStaticNeedleIds.Remove(__instance);
+                Vector2 pos = __instance.transform.position;
+                Main.Send(DebrisFx, w =>
+                                    {
+                                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                                        w.Write(ItemFxNeedleHit);
+                                        w.Write(0);
+                                        w.Write(sid);
+                                        w.Write((byte)1); // explode
+                                        w.Write(true);    // super explosion
+                                        Point(w, pos);
+                                    });
+            }
+        }
+
+        static System.Reflection.FieldInfo staticNeedleCoroThisField;
+        static System.Reflection.FieldInfo staticNeedleCoroStateField;
+        static void BeforeStaticNeedleExplodeStep(object __instance)
+        {
+            if (!Online || !Main.Host || __instance == null)
+                return;
+            if (staticNeedleCoroThisField == null)
+            {
+                staticNeedleCoroThisField = AccessTools.Field(__instance.GetType(), "<>4__this");
+                staticNeedleCoroStateField = AccessTools.Field(__instance.GetType(), "<>1__state");
+            }
+            int st = staticNeedleCoroStateField != null ? (int)staticNeedleCoroStateField.GetValue(__instance) : 0;
+            if (st != 1)
+                return;
+            var sn = staticNeedleCoroThisField?.GetValue(__instance) as StaticNeedleBehaviour;
+            if (sn && Main.hostStaticNeedleIds.TryGetValue(sn, out int sid))
+            {
+                Main.hostStaticNeedleIds.Remove(sn);
+                Vector2 pos = sn.transform.position;
+                Main.Send(DebrisFx, w =>
+                                    {
+                                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                                        w.Write(ItemFxNeedleHit);
+                                        w.Write(0);
+                                        w.Write(sid);
+                                        w.Write((byte)1); // explode
+                                        w.Write(false);   // normal explosion
+                                        Point(w, pos);
+                                    });
+            }
+        }
+
+        // ---- 7. Stunner, AdhesiveCoupler, Dulcamarus ----
+
+        static bool BeforeStunnerUpdate(StunnerBehaviour __instance)
+        {
+            if (!Online || !__instance)
+                return true;
+            if (IsReplica)
+                return false;
+            if (!Main.Host)
+                return true;
+            if (!Main.hostStunners.TryGetValue(__instance, out var info))
+            {
+                info = new HostBoltInfo { id = ++Main.itemProjSerial };
+                if (Main.hostStunners.Count > 128)
+                    Main.hostStunners.Clear();
+                Main.hostStunners[__instance] = info;
+            }
+            if (!info.spawned)
+            {
+                info.spawned = true;
+                int srcId = 0, srcIdx = 0;
+                foreach (var pair in Main.items)
+                {
+                    var x = pair.Value;
+                    if (!x.root)
+                        continue;
+                    var launchers = x.root.GetComponentsInChildren<ProjectileLauncherBehaviour>(true);
+                    bool hitL = false;
+                    for (int i = 0; i < launchers.Length; i++)
+                    {
+                        if (launchers[i] && launchers[i].projectilePrefab &&
+                            launchers[i].projectilePrefab.GetComponent<StunnerBehaviour>())
+                        {
+                            cachedStunnerPrefab = launchers[i].projectilePrefab;
+                            srcId = pair.Key;
+                            srcIdx = i;
+                            hitL = true;
+                            break;
+                        }
+                    }
+                    if (hitL)
+                        break;
+                }
+                Vector2 pos = __instance.transform.position;
+                Vector2 dir = __instance.transform.right;
+                float speed = Finite(__instance.Speed, 500f);
+                float grav = Finite(__instance.Gravity, 100f);
+                int pid = info.id;
+                Main.Send(DebrisFx, w =>
+                                    {
+                                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                                        w.Write(ItemFxStunnerImpact);
+                                        w.Write(srcId);
+                                        w.Write(srcIdx);
+                                        w.Write((byte)0); // spawn visual stunner
+                                        w.Write(pid);
+                                        Point(w, pos);
+                                        Point(w, dir);
+                                        w.Write(speed);
+                                        w.Write(grav);
+                                    });
+            }
+            // Predict hit right before vanilla destroys it so we emit exact impact position.
+            float t = stunnerTField != null ? (float)stunnerTField.GetValue(__instance) : 0f;
+            Vector3 right = __instance.transform.right;
+            right.y -= t;
+            right.Normalize();
+            float dist = __instance.Speed * Time.deltaTime;
+            var hit = Physics2D.Raycast(__instance.transform.position, right, dist, __instance.mask);
+            if (hit && !info.hitSent)
+            {
+                info.hitSent = true;
+                int pid = info.id;
+                Vector2 pos = __instance.transform.position;
+                Main.Send(DebrisFx, w =>
+                                    {
+                                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                                        w.Write(ItemFxStunnerImpact);
+                                        w.Write(pid);
+                                        w.Write(0);
+                                        w.Write((byte)1); // impact
+                                        Point(w, pos);
+                                    });
+                Main.hostStunners.Remove(__instance);
+            }
+            return true;
+        }
+
+        static void EnsureCouplerFields(IList list)
+        {
+            if (connOtherField != null || list == null || list.Count == 0 || list[0] == null)
+                return;
+            var t = list[0].GetType();
+            connOtherField = AccessTools.Field(t, "Other");
+            connLocalPtField = AccessTools.Field(t, "OtherLocalPoint");
+            connTimeVarField = AccessTools.Field(t, "TimeVariation");
+        }
+
+        static void AfterCouplerStick(AdhesiveCouplerBehaviour __instance)
+        {
+            if (!Online || !Main.Host || !__instance)
+                return;
+            bool stuck = couplerStuckField != null && (bool)couplerStuckField.GetValue(__instance);
+            if (!stuck)
+                return;
+            if (Main.TryLocateChildComponent(__instance, out int id, out int idx))
+                Main.SendCouplerStick(__instance, id, idx);
+        }
+
+        void SendCouplerStick(AdhesiveCouplerBehaviour c, int id, int idx)
+        {
+            var conns = couplerConnsField?.GetValue(c) as IList;
+            if (conns == null || conns.Count == 0)
+                return;
+            EnsureCouplerFields(conns);
+            int n = Math.Min(32, conns.Count);
+            var ids = new int[n];
+            var parts = new int[n];
+            var locals = new Vector2[n];
+            var vars = new float[n];
+            for (int i = 0; i < n; i++)
+            {
+                var conn = conns[i];
+                var other = connOtherField?.GetValue(conn) as GameObject;
+                ids[i] = -1;
+                parts[i] = -1;
+                if (other)
+                {
+                    var phys = other.GetComponent<PhysicalBehaviour>();
+                    if (phys && TryLocatePart(phys, out int oi, out int op))
+                    {
+                        ids[i] = oi;
+                        parts[i] = op;
+                    }
+                }
+                locals[i] = connLocalPtField != null ? (Vector2)connLocalPtField.GetValue(conn) : Vector2.zero;
+                vars[i] = connTimeVarField != null ? Finite((float)connTimeVarField.GetValue(conn), 10f) : 1f;
+            }
+            Vector2 pos = c.transform.position;
+            Send(DebrisFx, w =>
+                           {
+                               w.Write(Finite(Time.unscaledTime, 1e9f));
+                               w.Write(ItemFxAdhesiveCoupler);
+                               w.Write(id);
+                               w.Write(idx);
+                               w.Write((byte)0); // stick
+                               Point(w, pos);
+                               w.Write((byte)n);
+                               for (int i = 0; i < n; i++)
+                               {
+                                   w.Write(ids[i]);
+                                   w.Write(parts[i]);
+                                   Point(w, locals[i]);
+                                   w.Write(vars[i]);
+                               }
+                           });
+            hostCouplers[c] = new CouplerWatch { stuck = true, count = conns.Count };
+        }
+
+        static bool BeforeCouplerUnstick(AdhesiveCouplerBehaviour __instance)
+        {
+            if (!Online)
+                return true;
+            if (IsReplica)
+                return false;
+            if (Main.Host && __instance)
+            {
+                bool stuck = couplerStuckField != null && (bool)couplerStuckField.GetValue(__instance);
+                if (stuck && Main.TryLocateChildComponent(__instance, out int id, out int idx))
+                {
+                    Main.Send(DebrisFx, w =>
+                                        {
+                                            w.Write(Finite(Time.unscaledTime, 1e9f));
+                                            w.Write(ItemFxAdhesiveCoupler);
+                                            w.Write(id);
+                                            w.Write(idx);
+                                            w.Write((byte)1); // unstick
+                                        });
+                    Main.hostCouplers[__instance] = new CouplerWatch { stuck = false, count = 0 };
+                }
+            }
+            return true;
+        }
+
+        static bool BeforeDulcamarusStart(DulcamarusBehaviour __instance)
+        {
+            if (!Online)
+                return true;
+            if (IsReplica)
+                return false;
+            if (Main.Host && __instance && __instance.isNew && __instance.Person &&
+                Main.TryLocateChildComponent(__instance, out int id, out int idx))
+            {
+                Main.Send(DebrisFx, w =>
+                                    {
+                                        w.Write(Finite(Time.unscaledTime, 1e9f));
+                                        w.Write(ItemFxDulcamarus);
+                                        w.Write(id);
+                                        w.Write(idx);
+                                        w.Write((byte)0); // spawn DivineGlow
+                                    });
+            }
+            return true;
+        }
+
+        // ---- 8. ReactorA5Arc & NukeShockwave ----
+
+        ReactorA5ArcBehaviour[] GetSortedReactorArcs()
+        {
+            var found = UnityEngine.Object.FindObjectsOfType<ReactorA5ArcBehaviour>();
+            if (cachedReactorArcs != null && found.Length == cachedReactorArcCount)
+                return cachedReactorArcs;
+            cachedReactorArcCount = found.Length;
+            Array.Sort(found, (a, b) =>
+            {
+                int ax = Mathf.RoundToInt((a ? a.transform.position.x : 0f) * 10f);
+                int bx = Mathf.RoundToInt((b ? b.transform.position.x : 0f) * 10f);
+                if (ax != bx)
+                    return ax.CompareTo(bx);
+                int ay = Mathf.RoundToInt((a ? a.transform.position.y : 0f) * 10f);
+                int by = Mathf.RoundToInt((b ? b.transform.position.y : 0f) * 10f);
+                return ay.CompareTo(by);
+            });
+            cachedReactorArcs = found;
+            return cachedReactorArcs;
+        }
+
+        struct ArcSeedState
+        {
+            public bool seeded;
+            public UnityEngine.Random.State prev;
+            public int seed;
+        }
+
+        static void BeforeReactorArcFlash(ReactorA5ArcBehaviour __instance, out ArcSeedState __state)
+        {
+            __state = default;
+            if (!Online || !Main.Host || !__instance)
+                return;
+            __state.prev = UnityEngine.Random.state;
+            __state.seed = Main.NextFxSeed();
+            __state.seeded = true;
+            UnityEngine.Random.InitState(__state.seed);
+        }
+
+        static void AfterReactorArcFlash(ReactorA5ArcBehaviour __instance, ArcSeedState __state)
+        {
+            if (__state.seeded)
+                UnityEngine.Random.state = __state.prev;
+            if (!Online || !Main.Host || !__instance || !__state.seeded)
+                return;
+            var arcs = Main.GetSortedReactorArcs();
+            int arcIdx = Array.IndexOf(arcs, __instance);
+            if (arcIdx < 0)
+                return;
+            int seed = __state.seed;
+            Main.Send(DebrisFx, w =>
+                                {
+                                    w.Write(Finite(Time.unscaledTime, 1e9f));
+                                    w.Write(ItemFxReactorArc);
+                                    w.Write(arcIdx);
+                                    w.Write(0);
+                                    w.Write((byte)0);
+                                    w.Write(seed);
+                                });
+        }
+
+        static bool BeforeReactorArcRoutine(ref IEnumerator __result)
+        {
+            if (!IsReplica)
+                return true;
+            __result = EmptyRoutine();
+            return false;
+        }
+
+        IEnumerator PlayReplicaReactorArc(ReactorA5ArcBehaviour arc)
+        {
+            if (!arc || !arc.LineRenderer)
+                yield break;
+            arc.LineRenderer.positionCount = arc.Points.Length;
+            arc.LineRenderer.enabled = true;
+            float t = 0f;
+            float dur = Mathf.Max(0.02f, arc.FlashDuration);
+            while (t < dur && arc && arc.LineRenderer)
+            {
+                t += Time.deltaTime;
+                Color c = arc.Color * Mathf.Clamp01(1f - t / dur);
+                arc.LineRenderer.startColor = c;
+                arc.LineRenderer.endColor = c;
+                yield return null;
+            }
+            if (arc && arc.LineRenderer)
+                arc.LineRenderer.enabled = false;
+        }
+
+        static bool BeforeNukeShockwaveStart(NukeShockwaveBehaviour __instance)
+        {
+            if (!__instance)
+                return false;
+            return __instance.Renderer != null;
+        }
+
+        static void AfterNukeShockwaveStart(NukeShockwaveBehaviour __instance)
+        {
+            if (!Online || !Main.Host || !__instance || !__instance.Renderer)
+                return;
+            // Skip shockwaves that are children of already-synced nuke/explosion prefabs.
+            if (__instance.GetComponentInParent<NewAtomBombExplosionBehaviour>() != null)
+                return;
+#pragma warning disable 612
+            if (__instance.GetComponentInParent<AtomBombExplosionBehaviour>() != null)
+                return;
+#pragma warning restore 612
+            Vector2 pos = __instance.transform.position;
+            float dur = Finite(__instance.Duration, 10f);
+            float mul = Finite(__instance.SizeMultiplier, 5000f);
+            float startScale = nukeStartSizeField != null
+                                   ? Finite((float)nukeStartSizeField.GetValue(__instance), 1000f)
+                                   : Finite(__instance.transform.localScale.x, 1000f);
+            Color sc = nukeStartColorField != null
+                           ? (Color)nukeStartColorField.GetValue(__instance)
+                           : __instance.Renderer.color;
+            Main.Send(DebrisFx, w =>
+                                {
+                                    w.Write(Finite(Time.unscaledTime, 1e9f));
+                                    w.Write(ItemFxNukeShockwave);
+                                    w.Write(0);
+                                    w.Write(0);
+                                    Point(w, pos);
+                                    w.Write(dur);
+                                    w.Write(mul);
+                                    w.Write(startScale);
+                                    w.Write(Finite(sc.r, 5f));
+                                    w.Write(Finite(sc.g, 5f));
+                                    w.Write(Finite(sc.b, 5f));
+                                    w.Write(Finite(sc.a, 2f));
+                                });
+        }
+
+        static bool BeforeNukeShockwaveUpdate(NukeShockwaveBehaviour __instance)
+        {
+            return __instance && __instance.Renderer;
+        }
+
+        static bool BeforeNukeShockwaveFixed(NukeShockwaveBehaviour __instance)
+        {
+            return __instance && __instance.Renderer && (!__instance.DoShockwaveSmoke || __instance.ParticleSystem);
+        }
+
+        IEnumerator PlayReplicaShockwaveRing(Vector2 pos, float dur, float mul, float startScale, Color col)
+        {
+            var go = new GameObject("ReplicaShockwaveRing");
+            go.transform.position = pos;
+            var sr = go.AddComponent<SpriteRenderer>();
+            var existing = UnityEngine.Object.FindObjectOfType<NukeShockwaveBehaviour>();
+            if (existing && existing.Renderer && existing.Renderer.sprite)
+            {
+                sr.sprite = existing.Renderer.sprite;
+                sr.sharedMaterial = existing.Renderer.sharedMaterial;
+                sr.sortingOrder = existing.Renderer.sortingOrder;
+            }
+            sr.color = col;
+            float t = 0f;
+            float d = Mathf.Max(0.02f, dur);
+            while (t < d && go)
+            {
+                t += Time.deltaTime;
+                float u = Mathf.Clamp01(t / d);
+                float s = u * mul + startScale;
+                go.transform.localScale = new Vector3(s, s, 1f);
+                sr.color = Color.Lerp(col, new Color(0f, 0f, 0f, 0f), u);
+                yield return null;
+            }
+            if (go)
+                Destroy(go);
+        }
+
+        // ---- Host per-item watcher (zero idle traffic, late-joiner friendly) ----
+
+        void WatchSpecialWeaponItem(int id, Item item, float now, bool forceFirst)
+        {
+            var root = item.root;
+            if (!root)
+                return;
+
+            // 4. PhysicsGunBehaviour
+            var physGuns = root.GetComponentsInChildren<PhysicsGunBehaviour>(true);
+            for (int i = 0; i < physGuns.Length; i++)
+            {
+                var pg = physGuns[i];
+                if (!pg)
+                    continue;
+                if (!hostPhysGuns.TryGetValue(pg, out var st))
+                {
+                    st = new PhysGunWatch();
+                    hostPhysGuns[pg] = st;
+                }
+                bool active = pg.LineRenderer && pg.LineRenderer.gameObject.activeInHierarchy;
+                int tId = -1, tPart = -1;
+                if (active && pg.Target && TryLocatePart(pg.Target, out int fi, out int fp))
+                {
+                    tId = fi;
+                    tPart = fp;
+                }
+                Vector2 endPos = pg.LineTarget ? (Vector2)pg.LineTarget.position : Vector2.zero;
+                bool changed = active != st.active || tId != st.targetId || tPart != st.targetPart ||
+                               (active && tId < 0 && (endPos - st.fallbackEnd).sqrMagnitude > 0.04f) ||
+                               (active && now - st.lastSent >= 0.1f) ||
+                               (forceFirst && active);
+                if (!changed)
+                    continue;
+                st.active = active;
+                st.targetId = tId;
+                st.targetPart = tPart;
+                st.fallbackEnd = endPos;
+                st.lastSent = now;
+                float rotVel = physGunRotVelField != null
+                                   ? Finite((float)physGunRotVelField.GetValue(pg), 200f)
+                                   : 0f;
+                int idx = i;
+                Send(DebrisFx, w =>
+                               {
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(ItemFxPhysicsGunState);
+                                   w.Write(id);
+                                   w.Write(idx);
+                                   w.Write(active);
+                                   w.Write(tId);
+                                   w.Write(tPart);
+                                   Point(w, endPos);
+                                   w.Write(rotVel);
+                               });
+            }
+
+            // 5. WormStaffBehaviour
+            var staffs = root.GetComponentsInChildren<WormStaffBehaviour>(true);
+            for (int i = 0; i < staffs.Length; i++)
+            {
+                var ws = staffs[i];
+                if (!ws || wormStaffWormsField == null)
+                    continue;
+                var worms = wormStaffWormsField.GetValue(ws) as Array;
+                if (worms == null || worms.Length == 0)
+                    continue;
+                if (wormEndPosField == null)
+                {
+                    var wt = worms.GetValue(0)?.GetType();
+                    if (wt != null)
+                    {
+                        wormEndPosField = AccessTools.Field(wt, "endPosition");
+                        wormSeedField = AccessTools.Field(wt, "seed");
+                    }
+                }
+                if (wormEndPosField == null)
+                    continue;
+                int n = Math.Min(32, worms.Length);
+                if (!hostWormStaffs.TryGetValue(ws, out var st) || st.hashes == null || st.hashes.Length != n)
+                {
+                    st = new WormWatch { hashes = new int[n] };
+                    hostWormStaffs[ws] = st;
+                }
+                if (!forceFirst && now - st.lastSent < 0.08f)
+                    continue;
+                bool anyChanged = forceFirst;
+                var ends = new Vector2[n];
+                var seeds = new float[n];
+                for (int k = 0; k < n; k++)
+                {
+                    var wObj = worms.GetValue(k);
+                    Vector2 ep = wObj != null ? (Vector2)wormEndPosField.GetValue(wObj) : Vector2.zero;
+                    float sd = (wObj != null && wormSeedField != null)
+                                   ? (float)wormSeedField.GetValue(wObj)
+                                   : 0f;
+                    ends[k] = ep;
+                    seeds[k] = sd;
+                    int h = (Mathf.RoundToInt(ep.x * 20f) * 397) ^ Mathf.RoundToInt(ep.y * 20f);
+                    if (h != st.hashes[k])
+                    {
+                        st.hashes[k] = h;
+                        anyChanged = true;
+                    }
+                }
+                if (!anyChanged || !GenericFxBudget())
+                    continue;
+                st.lastSent = now;
+                int idx = i;
+                Send(DebrisFx, w =>
+                               {
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(ItemFxWormStaffState);
+                                   w.Write(id);
+                                   w.Write(idx);
+                                   w.Write((byte)n);
+                                   for (int k = 0; k < n; k++)
+                                   {
+                                       Point(w, ends[k]);
+                                       w.Write(Finite(seeds[k], 10000f));
+                                   }
+                               });
+            }
+
+            // 6. TemperatureRayGunBehaviour
+            var tempRays = root.GetComponentsInChildren<TemperatureRayGunBehaviour>(true);
+            for (int i = 0; i < tempRays.Length; i++)
+            {
+                var tr = tempRays[i];
+                if (!tr)
+                    continue;
+                if (!hostTempRays.TryGetValue(tr, out var st))
+                {
+                    st = new TempRayWatch();
+                    hostTempRays[tr] = st;
+                }
+                float heat = tempRayUseHeatField != null ? (float)tempRayUseHeatField.GetValue(tr) : 0f;
+                bool active = tr.enabled && (heat > 0f || (tr.LineRenderer && tr.LineRenderer.enabled));
+                bool hasHit = false;
+                float hitDist = 1000f;
+                if (active && tr.LineRenderer)
+                {
+                    Vector3 p0 = tr.LineRenderer.transform.position;
+                    Vector3 p1 = tr.LineRenderer.GetPosition(1);
+                    float d = Vector2.Distance(p0, p1);
+                    if (d < 50000f)
+                    {
+                        hasHit = true;
+                        hitDist = Mathf.Clamp(d, 0.05f, 5000f);
+                    }
+                }
+                bool changed = active != st.active ||
+                               (active && (hasHit != st.hasHit || Mathf.Abs(hitDist - st.hitDist) > 0.25f ||
+                                           now - st.lastSent >= 0.2f)) ||
+                               (forceFirst && active);
+                if (!changed)
+                    continue;
+                st.active = active;
+                st.hasHit = hasHit;
+                st.hitDist = hitDist;
+                st.lastSent = now;
+                int idx = i;
+                Send(DebrisFx, w =>
+                               {
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(ItemFxTempRayState);
+                                   w.Write(id);
+                                   w.Write(idx);
+                                   w.Write(active);
+                                   w.Write(hasHit);
+                                   w.Write(hitDist);
+                               });
+            }
+
+            // 7b. AdhesiveCouplerBehaviour (broken connections & late-join sync)
+            var couplers = root.GetComponentsInChildren<AdhesiveCouplerBehaviour>(true);
+            for (int i = 0; i < couplers.Length; i++)
+            {
+                var c = couplers[i];
+                if (!c)
+                    continue;
+                bool stuck = couplerStuckField != null && (bool)couplerStuckField.GetValue(c);
+                var conns = couplerConnsField?.GetValue(c) as IList;
+                int count = conns != null ? conns.Count : 0;
+                if (!hostCouplers.TryGetValue(c, out var st))
+                {
+                    st = new CouplerWatch { stuck = stuck, count = count };
+                    hostCouplers[c] = st;
+                    if (stuck && count > 0)
+                        SendCouplerStick(c, id, i);
+                    continue;
+                }
+                if (forceFirst && stuck && count > 0)
+                {
+                    SendCouplerStick(c, id, i);
+                    continue;
+                }
+                if (stuck != st.stuck || count != st.count)
+                {
+                    st.stuck = stuck;
+                    st.count = count;
+                    if (!stuck || count == 0)
+                    {
+                        int idx = i;
+                        Send(DebrisFx, w =>
+                                       {
+                                           w.Write(Finite(now, 1e9f));
+                                           w.Write(ItemFxAdhesiveCoupler);
+                                           w.Write(id);
+                                           w.Write(idx);
+                                           w.Write((byte)1);
+                                       });
+                    }
+                    else
+                    {
+                        SendCouplerStick(c, id, i);
+                    }
+                }
+            }
+
+            // 7c. DulcamarusBehaviour (active siphon tendrils only)
+            var dulcs = root.GetComponentsInChildren<DulcamarusBehaviour>(true);
+            for (int i = 0; i < dulcs.Length; i++)
+            {
+                var d = dulcs[i];
+                if (!d || dulcSiphonsField == null)
+                    continue;
+                var arr = dulcSiphonsField.GetValue(d) as Array;
+                if (arr == null)
+                    continue;
+                int activeCount = 0;
+                for (int k = 0; k < arr.Length; k++)
+                {
+                    var s = arr.GetValue(k);
+                    if (s == null)
+                        continue;
+                    if (siphonLimbField == null)
+                    {
+                        var stt = s.GetType();
+                        siphonLimbField = AccessTools.Field(stt, "Limb");
+                        siphonStrengthField = AccessTools.Field(stt, "Strength");
+                        siphonSeedField = AccessTools.Field(stt, "Seed");
+                    }
+                    if (siphonLimbField?.GetValue(s) is LimbBehaviour lb && lb)
+                        activeCount++;
+                }
+                if (!hostDulcs.TryGetValue(d, out var st))
+                {
+                    st = new DulcWatch();
+                    hostDulcs[d] = st;
+                }
+                bool changed = activeCount != st.count || (activeCount > 0 && now - st.lastSent >= 0.25f) ||
+                               (forceFirst && activeCount > 0);
+                if (!changed)
+                    continue;
+                st.count = activeCount;
+                st.lastSent = now;
+                var tIds = new List<int>(activeCount);
+                var tParts = new List<int>(activeCount);
+                var tStr = new List<float>(activeCount);
+                var tSeeds = new List<float>(activeCount);
+                for (int k = 0; k < arr.Length && tIds.Count < 16; k++)
+                {
+                    var s = arr.GetValue(k);
+                    if (s == null)
+                        continue;
+                    var lb = siphonLimbField?.GetValue(s) as LimbBehaviour;
+                    if (!lb || !TryLocateLimb(lb, out int li, out int lp))
+                        continue;
+                    tIds.Add(li);
+                    tParts.Add(lp);
+                    tStr.Add(siphonStrengthField != null ? Finite((float)siphonStrengthField.GetValue(s), 2f) : 1f);
+                    tSeeds.Add(siphonSeedField != null ? Finite((float)siphonSeedField.GetValue(s), 10000f) : 0f);
+                }
+                int idx = i;
+                byte cnt = (byte)tIds.Count;
+                Send(DebrisFx, w =>
+                               {
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(ItemFxDulcamarus);
+                                   w.Write(id);
+                                   w.Write(idx);
+                                   w.Write((byte)1);
+                                   w.Write(cnt);
+                                   for (int k = 0; k < cnt; k++)
+                                   {
+                                       w.Write(tIds[k]);
+                                       w.Write(tParts[k]);
+                                       w.Write(tStr[k]);
+                                       w.Write(tSeeds[k]);
+                                   }
+                               });
+            }
+
+            // 8c. ExhaustEffectsBehaviour
+            var exhausts = root.GetComponentsInChildren<ExhaustEffectsBehaviour>(true);
+            for (int i = 0; i < exhausts.Length; i++)
+            {
+                var ex = exhausts[i];
+                if (!ex || !ex.Vehicle)
+                    continue;
+                bool jointsOk = true;
+                if (ex.NecessaryJoints != null)
+                {
+                    for (int j = 0; j < ex.NecessaryJoints.Length; j++)
+                    {
+                        if (!ex.NecessaryJoints[j])
+                        {
+                            jointsOk = false;
+                            break;
+                        }
+                    }
+                }
+                bool ignited = ex.Vehicle.IsIgnited && jointsOk;
+                float ratio = (ignited && ex.Vehicle.MaxRPM > 1f)
+                                  ? Mathf.Clamp01(ex.Vehicle.EngineRPM / ex.Vehicle.MaxRPM)
+                                  : 0f;
+                if (!hostExhausts.TryGetValue(ex, out var st))
+                {
+                    st = new ExhaustWatch();
+                    hostExhausts[ex] = st;
+                    if (!ignited)
+                        continue;
+                }
+                bool changed = ignited != st.ignited ||
+                               (ignited && (Mathf.Abs(ratio - st.rpmRatio) >= 0.05f ||
+                                            now - st.lastSent >= 0.35f)) ||
+                               (forceFirst && ignited);
+                if (!changed)
+                    continue;
+                st.ignited = ignited;
+                st.rpmRatio = ratio;
+                st.lastSent = now;
+                int idx = i;
+                Send(DebrisFx, w =>
+                               {
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(ItemFxExhaust);
+                                   w.Write(id);
+                                   w.Write(idx);
+                                   w.Write(ignited);
+                                   w.Write(ratio);
+                               });
+            }
+
+            // 8d. ChainsawBehaviour
+            var saws = root.GetComponentsInChildren<ChainsawBehaviour>(true);
+            for (int i = 0; i < saws.Length; i++)
+            {
+                var cs = saws[i];
+                if (!cs)
+                    continue;
+                float spd = chainsawSpeedField != null ? Finite((float)chainsawSpeedField.GetValue(cs), 200f) : 0f;
+                bool over = cs.OverchargeSystem && cs.OverchargeSystem.isPlaying;
+                bool dead = cs.DamagableMachinery && cs.DamagableMachinery.Destroyed;
+                if (!hostChainsaws.TryGetValue(cs, out var st))
+                {
+                    st = new ChainsawWatch { speed = spd, overcharge = over, destroyed = dead };
+                    hostChainsaws[cs] = st;
+                    if (spd < 0.05f && !over && !dead)
+                        continue;
+                }
+                bool changed = over != st.overcharge || dead != st.destroyed ||
+                               Mathf.Abs(spd - st.speed) >= 0.15f ||
+                               (spd == 0f && st.speed != 0f) ||
+                               (forceFirst && (spd >= 0.05f || over || dead));
+                if (!changed || (!forceFirst && now - st.lastSent < 0.08f && dead == st.destroyed &&
+                                 over == st.overcharge))
+                    continue;
+                st.speed = spd;
+                st.overcharge = over;
+                st.destroyed = dead;
+                st.lastSent = now;
+                int idx = i;
+                Send(DebrisFx, w =>
+                               {
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(ItemFxDeviceVisual);
+                                   w.Write(id);
+                                   w.Write(idx);
+                                   w.Write((byte)0); // chainsaw
+                                   w.Write(spd);
+                                   w.Write(over);
+                                   w.Write(dead);
+                               });
+            }
+
+            // 8e. TelevisionBehaviour
+            var tvs = root.GetComponentsInChildren<TelevisionBehaviour>(true);
+            for (int i = 0; i < tvs.Length; i++)
+            {
+                var tv = tvs[i];
+                if (!tv)
+                    continue;
+                bool act = tv.Activated;
+                bool brk = tv.Broken;
+                var vp = GetTvVideo(tv);
+                float vt = vp != null && vpTimeProp != null
+                               ? Finite((float)(double)vpTimeProp.GetValue(vp, null), 36000f)
+                               : Finite((float)tv.videoTime, 36000f);
+                if (!hostTvs.TryGetValue(tv, out var st))
+                {
+                    st = new TvWatch { activated = act, broken = brk };
+                    hostTvs[tv] = st;
+                    if (!act && !brk)
+                        continue;
+                }
+                bool changed = act != st.activated || brk != st.broken ||
+                               (act && !brk && now - st.lastSent >= 2f) ||
+                               (forceFirst && (act || brk));
+                if (!changed)
+                    continue;
+                st.activated = act;
+                st.broken = brk;
+                st.lastSent = now;
+                int idx = i;
+                Send(DebrisFx, w =>
+                               {
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(ItemFxDeviceVisual);
+                                   w.Write(id);
+                                   w.Write(idx);
+                                   w.Write((byte)1); // tv
+                                   w.Write(act);
+                                   w.Write(brk);
+                                   w.Write(vt);
+                               });
+            }
+
+            // 8f. JukeboxBehaviour
+            var jukes = root.GetComponentsInChildren<JukeboxBehaviour>(true);
+            for (int i = 0; i < jukes.Length; i++)
+            {
+                var jb = jukes[i];
+                if (!jb || !jb.audioSource)
+                    continue;
+                bool playing = jb.audioSource.isPlaying && jb.audioSource.clip;
+                int tidx = jukeboxTrackIdxField != null ? (int)jukeboxTrackIdxField.GetValue(jb) : 0;
+                float chaos = jukeboxChaosField != null ? Finite((float)jukeboxChaosField.GetValue(jb), 2f) : 0f;
+                float at = playing ? Finite(jb.audioSource.time, 36000f) : 0f;
+                if (!hostJukeboxes.TryGetValue(jb, out var st))
+                {
+                    st = new JukeboxWatch { playing = playing, trackIndex = tidx, chaos = chaos };
+                    hostJukeboxes[jb] = st;
+                    if (!playing)
+                        continue;
+                }
+                bool changed = playing != st.playing || tidx != st.trackIndex ||
+                               Mathf.Abs(chaos - st.chaos) >= 0.08f ||
+                               (playing && now - st.lastSent >= 3f) ||
+                               (forceFirst && playing);
+                if (!changed)
+                    continue;
+                st.playing = playing;
+                st.trackIndex = tidx;
+                st.chaos = chaos;
+                st.lastSent = now;
+                int idx = i;
+                Send(DebrisFx, w =>
+                               {
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(ItemFxDeviceVisual);
+                                   w.Write(id);
+                                   w.Write(idx);
+                                   w.Write((byte)2); // jukebox
+                                   w.Write(playing);
+                                   w.Write(tidx);
+                                   w.Write(chaos);
+                                   w.Write(at);
+                               });
+            }
+
+            // 8g. RadioBehaviour
+            var radios = root.GetComponentsInChildren<RadioBehaviour>(true);
+            for (int i = 0; i < radios.Length; i++)
+            {
+                var rd = radios[i];
+                if (!rd)
+                    continue;
+                var src = radioAudioField?.GetValue(rd) as AudioSource;
+                if (!src)
+                    continue;
+                bool playing = src.isPlaying && src.clip;
+                int cidx = (rd.clips != null && src.clip) ? Array.IndexOf(rd.clips, src.clip) : -1;
+                float pitch = Finite(src.pitch, 5f);
+                if (!hostRadios.TryGetValue(rd, out var st))
+                {
+                    st = new RadioWatch { playing = playing, clipIndex = cidx, pitch = pitch };
+                    hostRadios[rd] = st;
+                    if (!playing)
+                        continue;
+                }
+                bool changed = playing != st.playing || cidx != st.clipIndex ||
+                               Mathf.Abs(pitch - st.pitch) >= 0.05f ||
+                               (forceFirst && playing);
+                if (!changed)
+                    continue;
+                st.playing = playing;
+                st.clipIndex = cidx;
+                st.pitch = pitch;
+                int idx = i;
+                Send(DebrisFx, w =>
+                               {
+                                   w.Write(Finite(now, 1e9f));
+                                   w.Write(ItemFxDeviceVisual);
+                                   w.Write(id);
+                                   w.Write(idx);
+                                   w.Write((byte)3); // radio
+                                   w.Write(playing);
+                                   w.Write(cidx);
+                                   w.Write(pitch);
+                               });
+            }
+        }
+
+        // ---- Guest per-frame visual update (bolts) ----
+
+        void TickSpecialWeaponVisuals()
+        {
+            float dt = Time.deltaTime;
+            float time = Time.time;
+
+            // Archelix wave bolts
+            if (replicaArchelixBolts.Count > 0)
+            {
+                List<int> done = null;
+                foreach (var kv in replicaArchelixBolts)
+                {
+                    var b = kv.Value;
+                    if (!b.comp || b.despawning)
+                    {
+                        if (!b.comp)
+                        {
+                            if (done == null) done = new List<int>();
+                            done.Add(kv.Key);
+                        }
+                        continue;
+                    }
+                    b.timeAlive += dt;
+                    float wave = Mathf.Sin(time * b.freq + b.phase) * b.amp;
+                    b.comp.transform.right = b.dir + Vector2.Perpendicular(b.dir) * wave;
+                    b.comp.transform.position += b.comp.transform.right * (b.speed * dt);
+                    if (b.timeAlive > b.maxTime + 1.5f)
+                    {
+                        DespawnReplicaArchelix(b);
+                        if (done == null) done = new List<int>();
+                        done.Add(kv.Key);
+                    }
+                }
+                if (done != null)
+                    for (int i = 0; i < done.Count; i++)
+                        replicaArchelixBolts.Remove(done[i]);
+            }
+
+            // Ion bolts (visual-only movement)
+            if (replicaIonBolts.Count > 0)
+            {
+                List<int> done = null;
+                foreach (var kv in replicaIonBolts)
+                {
+                    var b = kv.Value;
+                    if (!b.comp || b.dead)
+                    {
+                        if (done == null) done = new List<int>();
+                        done.Add(kv.Key);
+                        continue;
+                    }
+                    b.comp.transform.right = b.dir;
+                    b.comp.transform.position += b.comp.transform.right * (b.speed * dt);
+                }
+                if (done != null)
+                    for (int i = 0; i < done.Count; i++)
+                        replicaIonBolts.Remove(done[i]);
+            }
+
+            // Stunner bolts (visual-only gravity arc)
+            if (replicaStunners.Count > 0)
+            {
+                List<int> done = null;
+                foreach (var kv in replicaStunners)
+                {
+                    var b = kv.Value;
+                    if (!b.comp)
+                    {
+                        if (done == null) done = new List<int>();
+                        done.Add(kv.Key);
+                        continue;
+                    }
+                    Vector3 right = b.comp.transform.right;
+                    right.y -= b.t;
+                    right.Normalize();
+                    b.comp.transform.position += right * (b.speed * dt);
+                    b.t += dt * 0.1f * b.gravity;
+                }
+                if (done != null)
+                    for (int i = 0; i < done.Count; i++)
+                        replicaStunners.Remove(done[i]);
+            }
+        }
+
+        // ---- Guest per-frame LateUpdate (order 1000: zero frame lag) ----
+
+        void TickSpecialLateUpdate()
+        {
+            if (Time.frameCount == lastSpecialLateFrame)
+                return;
+            lastSpecialLateFrame = Time.frameCount;
+            float dt = Time.deltaTime;
+            float time = Time.time;
+
+            // PhysicsGunBehaviour: lock LineTarget + SmoothLineControllerBehaviour + UV spin
+            foreach (var kv in replicaPhysGuns)
+            {
+                var pg = kv.Key;
+                var st = kv.Value;
+                if (!pg || !pg.LineRenderer)
+                    continue;
+                if (st.active)
+                {
+                    Vector3 targetPos = st.fallbackEnd;
+                    if (st.targetId >= 0 && items.TryGetValue(st.targetId, out var tx) &&
+                        st.targetPart >= 0 && st.targetPart < tx.parts.Length && tx.parts[st.targetPart])
+                    {
+                        targetPos = tx.parts[st.targetPart].transform.position;
+                    }
+                    else if (pg.LineStart)
+                    {
+                        Vector3 dir = (pg.transform.right * pg.transform.localScale.x).normalized;
+                        var hit = Physics2D.Raycast(pg.LineStart.position, dir, pg.MaxRange, pg.LayersToHit);
+                        targetPos = hit.transform ? (Vector3)hit.point : pg.LineStart.position + dir * pg.MaxRange;
+                    }
+                    if (pg.LineTarget)
+                        pg.LineTarget.position = targetPos;
+                    if (!pg.LineRenderer.gameObject.activeSelf)
+                        pg.LineRenderer.gameObject.SetActive(true);
+                    pg.LineRenderer.UpdateLine();
+                }
+                if (st.rotVel > 0.001f && pg.AnimatedUvSprites != null)
+                {
+                    for (int i = 0; i < pg.AnimatedUvSprites.Length; i++)
+                        if (pg.AnimatedUvSprites[i])
+                            pg.AnimatedUvSprites[i].Offset.y += st.rotVel * dt;
+                    if (!st.active)
+                        st.rotVel = Utils.ExpDecay(st.rotVel, 0f, 5f, dt);
+                }
+            }
+
+            // WormStaffBehaviour: smooth multi-LineRenderer tendrils
+            foreach (var kv in replicaWormStaffs)
+            {
+                var ws = kv.Key;
+                var st = kv.Value;
+                if (!ws || ws.LineRenderers == null || st.targetEnds == null)
+                    continue;
+                float num = time * 1.2f;
+                int vCount = Math.Max(2, ws.VertexCount);
+                for (int i = 0; i < st.targetEnds.Length && i < ws.LineRenderers.Length; i++)
+                {
+                    var lr = ws.LineRenderers[i];
+                    if (!lr)
+                        continue;
+                    st.currentEnds[i] = Vector2.Lerp(st.currentEnds[i], st.targetEnds[i],
+                                                     Mathf.Clamp01(dt * 14f));
+                    if (st.buffers[i] == null || st.buffers[i].Length != vCount)
+                        st.buffers[i] = new Vector3[vCount];
+                    if (lr.positionCount != vCount)
+                        lr.positionCount = vCount;
+                    for (int j = 0; j < vCount; j++)
+                    {
+                        float f = (float)j / vCount;
+                        st.buffers[i][j] = Vector3.Lerp(Vector2.zero, st.currentEnds[i], f) +
+                                           0.2f * f * Utils.GetPerlin2Mapped(num - j * 0.1f, st.seeds[i]);
+                    }
+                    lr.SetPositions(st.buffers[i]);
+                }
+            }
+
+            // TemperatureRayGunBehaviour: barrel-locked zero-lag LateUpdate beam
+            foreach (var kv in replicaTempRays)
+            {
+                var tr = kv.Key;
+                var st = kv.Value;
+                if (!tr || !tr.LineRenderer)
+                    continue;
+                if (st.active && tr.enabled)
+                {
+                    Vector3 origin = tr.LineRenderer.transform.position;
+                    Vector3 dir = (tr.LineRenderer.transform.right * tr.transform.localScale.x).normalized;
+                    var hit = Physics2D.Raycast(origin, dir, 10000f, tr.Layers);
+                    Vector3 end;
+                    if (hit.transform)
+                        end = hit.point;
+                    else if (st.hasHit)
+                        end = origin + dir * st.hitDist;
+                    else
+                        end = origin + dir * 1000f;
+                    tr.LineRenderer.positionCount = 2;
+                    tr.LineRenderer.SetPosition(0, origin);
+                    tr.LineRenderer.SetPosition(1, end);
+                    tr.LineRenderer.enabled = true;
+                    if (tr.Impact)
+                    {
+                        tr.Impact.transform.position = end;
+                        if (!tr.Impact.isEmitting)
+                            tr.Impact.Play();
+                    }
+                    if (tr.Muzzle && !tr.Muzzle.isEmitting)
+                        tr.Muzzle.Play();
+                }
+                else
+                {
+                    tr.LineRenderer.enabled = false;
+                    if (tr.Impact && tr.Impact.isEmitting)
+                        tr.Impact.Stop();
+                    if (tr.Muzzle && tr.Muzzle.isEmitting)
+                        tr.Muzzle.Stop();
+                }
+            }
+
+            // AdhesiveCouplerBehaviour: visual goo lines & fake liquid level
+            foreach (var kv in replicaCouplers)
+            {
+                var c = kv.Key;
+                var st = kv.Value;
+                if (!c)
+                    continue;
+                Vector3 pos = c.transform.position;
+                for (int i = st.conns.Count - 1; i >= 0; i--)
+                {
+                    var cn = st.conns[i];
+                    if (!cn.other || !cn.line)
+                    {
+                        if (cn.line)
+                            Destroy(cn.line.gameObject);
+                        st.conns.RemoveAt(i);
+                        continue;
+                    }
+                    Vector3 dst = cn.other.TransformPoint(cn.otherLocal);
+                    Vector3 src = pos + (dst - pos).normalized * 0.2f;
+                    cn.line.SetPosition(0, src);
+                    cn.line.SetPosition(1, Vector3.Lerp(src, dst, Mathf.Clamp01(cn.time / 0.1f)));
+                    if (c.WidthAnimationCurve != null && c.WidthAnimationDuration > 0.001f)
+                        cn.line.widthMultiplier = c.WidthAnimationCurve.Evaluate(
+                            Mathf.Clamp01(cn.time / c.WidthAnimationDuration));
+                    cn.time += dt * cn.timeVar;
+                }
+                if (c.LiquidContainer)
+                {
+                    st.fakeLiquid = Mathf.Clamp01(st.fakeLiquid + dt * (st.stuck ? -1f : 1f) * 4f);
+                    c.LiquidContainer.FillPercentage = 0.5f * st.fakeLiquid;
+                }
+            }
+
+            // DulcamarusBehaviour: divine light siphon tendrils
+            foreach (var kv in replicaDulcs)
+            {
+                var d = kv.Key;
+                var st = kv.Value;
+                if (!d)
+                    continue;
+                var head = dulcHeadField?.GetValue(d) as LimbBehaviour;
+                if (!head)
+                    continue;
+                Vector3 headPos = head.transform.position;
+                for (int i = st.tendrils.Count - 1; i >= 0; i--)
+                {
+                    var td = st.tendrils[i];
+                    if (!td.line || !td.target)
+                    {
+                        if (td.line)
+                            Destroy(td.line.gameObject);
+                        st.tendrils.RemoveAt(i);
+                        continue;
+                    }
+                    float fade = Mathf.Clamp01(td.strength) *
+                                 Mathf.Clamp01(td.time * Mathf.Lerp(1f, 0.5f, td.seed - Mathf.Floor(td.seed)));
+                    float fade2 = fade * fade;
+                    td.line.startColor = new Color(fade, fade, fade);
+                    td.line.endColor = new Color(fade2, fade2, fade2);
+                    float approach = Utils.MapRange(0f, 1f, 1f, 4f, Mathf.Floor(td.seed / 2f));
+                    td.sourcePos = Utils.SmoothApproach(td.sourcePos, headPos, approach * 2f, dt);
+                    td.targetPos = Utils.SmoothApproach(td.targetPos, td.target.position, approach, dt);
+                    int cnt = td.line.positionCount;
+                    for (int j = 0; j < cnt; j++)
+                    {
+                        float u = cnt > 1 ? (float)j / (cnt - 1f) : 0f;
+                        Vector3 p = Vector3.Lerp(td.sourcePos, td.targetPos, u);
+                        p += Mathf.Clamp01(Mathf.Sin(u * Mathf.PI)) * 0.5f *
+                             Utils.GetPerlin2Mapped(p.x + td.seed, p.y + time * 0.3f);
+                        td.line.SetPosition(j, p);
+                    }
+                    td.line.enabled = true;
+                    td.time += dt;
+                }
+            }
+
+            // ChainsawBehaviour: blade scroll, jitter, rev audio & overcharge sparks
+            foreach (var kv in replicaChainsaws)
+            {
+                var cs = kv.Key;
+                var st = kv.Value;
+                if (!cs)
+                    continue;
+                if (st.destroyed)
+                {
+                    if (cs.IdleLoop && cs.IdleLoop.isPlaying) cs.IdleLoop.Stop();
+                    if (cs.RevLoop && cs.RevLoop.isPlaying) cs.RevLoop.Stop();
+                    if (cs.OverchargeSystem && cs.OverchargeSystem.isPlaying) cs.OverchargeSystem.Stop();
+                    continue;
+                }
+                if (cs.IdleLoop && !cs.IdleLoop.isPlaying)
+                    cs.IdleLoop.Play();
+                if (cs.RevLoop)
+                {
+                    if (st.speed > 0.1f)
+                    {
+                        if (!cs.RevLoop.isPlaying) cs.RevLoop.Play();
+                        cs.RevLoop.volume = Mathf.Clamp01(st.speed);
+                    }
+                    else if (cs.RevLoop.isPlaying)
+                    {
+                        cs.RevLoop.Stop();
+                    }
+                }
+                if (cs.OverchargeSystem)
+                {
+                    if (st.overcharge && !cs.OverchargeSystem.isPlaying) cs.OverchargeSystem.Play();
+                    else if (!st.overcharge && cs.OverchargeSystem.isPlaying) cs.OverchargeSystem.Stop();
+                }
+                if (cs.Saw)
+                {
+                    float j = time * cs.JitterSpeed;
+                    cs.Saw.transform.localPosition =
+                        cs.JitterIntensity * Mathf.Max(st.speed, 0.5f) *
+                        Utils.GetPerlin2Mapped(j, -j + st.seed);
+                    st.chainPos += st.speed * dt;
+                    if (st.block == null)
+                    {
+                        st.block = chainsawBlockField?.GetValue(cs) as MaterialPropertyBlock ??
+                                   new MaterialPropertyBlock();
+                        cs.Saw.GetPropertyBlock(st.block);
+                    }
+                    st.block.SetFloat(ShaderProperties.Get("_Position"), st.chainPos);
+                    cs.Saw.SetPropertyBlock(st.block);
+                }
+            }
+
+            // TelevisionBehaviour: screen glow pulse & playbackSpeed lock
+            foreach (var pair in items)
+            {
+                var x = pair.Value;
+                if (!x.root)
+                    continue;
+                var tvs = x.root.GetComponentsInChildren<TelevisionBehaviour>(true);
+                for (int i = 0; i < tvs.Length; i++)
+                {
+                    var tv = tvs[i];
+                    if (!tv)
+                        continue;
+                    var vp = GetTvVideo(tv);
+                    if (vp != null && vpSpeedProp != null)
+                        vpSpeedProp.SetValue(vp, Time.timeScale, null);
+                    if (tv.ScreenRenderer && tv.ScreenRenderer.enabled && tv.Glow && tv.GlowColours != null)
+                    {
+                        float sd = tvSeedField != null ? (float)tvSeedField.GetValue(tv) : 0f;
+                        float vt = vp != null && vpTimeProp != null
+                                       ? (float)(double)vpTimeProp.GetValue(vp, null)
+                                       : (float)tv.videoTime;
+                        float n = Mathf.Clamp01(Mathf.PerlinNoise(vt * 8f, sd));
+                        tv.Glow.color = tv.GlowColours.Evaluate(n % 1f);
+                    }
+                }
+            }
+
+            // JukeboxBehaviour: spectrum visualizer & glow
+            foreach (var kv in replicaJukeboxChaos)
+            {
+                var jb = kv.Key;
+                if (!jb || !jb.audioSource)
+                    continue;
+                if (jukeboxChaosField != null)
+                    jukeboxChaosField.SetValue(jb, kv.Value);
+                if (jb.audioSource.isPlaying && jb.audioSource.clip)
+                {
+                    jukeboxCalcVisMethod?.Invoke(jb, null);
+                    if (jb.Distortion)
+                    {
+                        jb.Distortion.distortionLevel = Mathf.Sqrt(Mathf.Clamp01(kv.Value));
+                        jb.Distortion.enabled = true;
+                    }
+                }
+                else if (jb.Distortion)
+                {
+                    jb.Distortion.enabled = false;
+                }
+                jukeboxSetRenderMethod?.Invoke(jb, null);
+            }
+        }
+
+        void DespawnReplicaArchelix(ReplicaArchelixBolt b)
+        {
+            if (b == null || b.despawning)
+                return;
+            b.despawning = true;
+            if (!b.comp)
+                return;
+            if (b.comp.ParticleSystem)
+                b.comp.ParticleSystem.Stop();
+            StartCoroutine(WaitTrailAndReturnArchelix(b.comp));
+        }
+
+        IEnumerator WaitTrailAndReturnArchelix(ArchelixCasterBoltBehaviour bolt)
+        {
+            if (!bolt)
+                yield break;
+            float timeout = Time.unscaledTime + 3f;
+            while (bolt && bolt.TrailRendererToDetach && bolt.TrailRendererToDetach.positionCount > 0 &&
+                   Time.unscaledTime < timeout)
+                yield return null;
+            if (!bolt)
+                yield break;
+            var pool = archelixPoolField?.GetValue(bolt) as ObjectPoolBehaviour;
+            if (pool)
+                pool.Return(bolt.gameObject);
+            else
+                Destroy(bolt.gameObject);
+        }
+
+        void ClearSpecialWeapons()
+        {
+            hostArchelixBolts.Clear();
+            hostIonBolts.Clear();
+            hostStunners.Clear();
+            hostNeedleIds.Clear();
+            hostStaticNeedleIds.Clear();
+            foreach (var b in replicaArchelixBolts.Values)
+            {
+                if (b.comp)
+                {
+                    var pool = archelixPoolField?.GetValue(b.comp) as ObjectPoolBehaviour;
+                    if (pool)
+                        pool.Return(b.comp.gameObject);
+                    else
+                        Destroy(b.comp.gameObject);
+                }
+            }
+            replicaArchelixBolts.Clear();
+            foreach (var b in replicaIonBolts.Values)
+                if (b.comp)
+                    Destroy(b.comp.gameObject);
+            replicaIonBolts.Clear();
+            foreach (var b in replicaStunners.Values)
+                if (b.comp)
+                    Destroy(b.comp.gameObject);
+            replicaStunners.Clear();
+            foreach (var go in replicaFlyingNeedles.Values)
+                if (go)
+                    Destroy(go);
+            replicaFlyingNeedles.Clear();
+            foreach (var go in replicaStaticNeedles.Values)
+                if (go)
+                    Destroy(go);
+            replicaStaticNeedles.Clear();
+            replicaStaticNeedlePrefabs.Clear();
+            foreach (var rc in replicaCouplers.Values)
+                for (int i = 0; i < rc.conns.Count; i++)
+                    if (rc.conns[i].line)
+                        Destroy(rc.conns[i].line.gameObject);
+            replicaCouplers.Clear();
+            foreach (var rd in replicaDulcs.Values)
+                for (int i = 0; i < rd.tendrils.Count; i++)
+                    if (rd.tendrils[i].line)
+                        Destroy(rd.tendrils[i].line.gameObject);
+            replicaDulcs.Clear();
+            hostPhysGuns.Clear();
+            hostWormStaffs.Clear();
+            hostTempRays.Clear();
+            hostCouplers.Clear();
+            hostDulcs.Clear();
+            hostExhausts.Clear();
+            hostChainsaws.Clear();
+            hostTvs.Clear();
+            hostJukeboxes.Clear();
+            hostRadios.Clear();
+            replicaPhysGuns.Clear();
+            replicaWormStaffs.Clear();
+            replicaTempRays.Clear();
+            replicaChainsaws.Clear();
+            replicaJukeboxChaos.Clear();
+            cachedReactorArcs = null;
+            cachedReactorArcCount = -1;
+            activeArchelixCaster = null;
+            pendingNeedleProjId = pendingStaticNeedleId = 0;
+            applyingSpecialIon = false;
+            lastSpecialLateFrame = -1;
+        }
+
+        // ---- Guest packet decoder for DebrisFx sub-kinds 51..66 ----
+
+        void ReadSpecialWeaponFx(float time, byte kind, int id, int index, BinaryReader r)
+        {
+            if (kind == ItemFxArchelixShot)
+            {
+                byte sub = r.ReadByte();
+                if (sub == 0)
+                {
+                    var pos = Point(r);
+                    QueueFx(time, () =>
+                    {
+                        if (!items.TryGetValue(id, out var x))
+                            return;
+                        var caster = FindChildComponent<ArchelixCasterBehaviour>(x, index);
+                        if (!caster)
+                            return;
+                        if (caster.PhysicalBehaviour && caster.ShootSounds != null && caster.ShootSounds.Length > 0)
+                            caster.PhysicalBehaviour.PlayClipOnce(caster.ShootSounds.PickRandom());
+                        if (caster.MuzzleFlash)
+                            caster.MuzzleFlash.Play();
+                        if (CameraShakeBehaviour.main)
+                            CameraShakeBehaviour.main.Shake(caster.ScreenShakeIntensity, pos);
+                    });
+                }
+                else
+                {
+                    int pid = r.ReadInt32();
+                    var pos = Point(r);
+                    var dir = Point(r);
+                    float phase = Number(r, 100f);
+                    float freq = Number(r, 100f);
+                    float amp = Number(r, 50f);
+                    float speed = Number(r, 500f);
+                    float maxTime = Number(r, 60f);
+                    QueueFx(time, () =>
+                    {
+                        ArchelixCasterBehaviour caster = null;
+                        if (items.TryGetValue(id, out var x))
+                            caster = FindChildComponent<ArchelixCasterBehaviour>(x, index);
+                        if (!caster)
+                            caster = UnityEngine.Object.FindObjectOfType<ArchelixCasterBehaviour>();
+                        var prefab = caster ? archelixPrefabField?.GetValue(caster) as GameObject : null;
+                        if (!prefab || !PoolGenerator.Instance)
+                            return;
+                        if (caster && caster.MuzzleFlash)
+                            caster.MuzzleFlash.Play();
+                        GameObject go = PoolGenerator.Instance.RequestPrefab(prefab, pos);
+                        if (!go)
+                            return;
+                        go.transform.right = dir;
+                        var bolt = go.GetComponent<ArchelixCasterBoltBehaviour>();
+                        if (!bolt)
+                            return;
+                        bolt.Direction = dir;
+                        bolt.Phase = phase;
+                        bolt.Frequency = freq;
+                        bolt.Amplitude = amp;
+                        bolt.Speed = speed;
+                        bolt.MaxTimeUntilDeath = maxTime;
+                        replicaArchelixBolts[pid] = new ReplicaArchelixBolt
+                        {
+                            id = pid,
+                            comp = bolt,
+                            dir = dir.sqrMagnitude > 1e-6f ? dir.normalized : Vector2.right,
+                            phase = phase,
+                            freq = freq,
+                            amp = amp,
+                            speed = speed,
+                            maxTime = maxTime
+                        };
+                    });
+                }
+            }
+            else if (kind == ItemFxArchelixHit)
+            {
+                int pid = id;
+                bool isHit = r.ReadBoolean();
+                var pt = Point(r);
+                QueueFx(time, () =>
+                {
+                    if (!replicaArchelixBolts.TryGetValue(pid, out var b))
+                        return;
+                    replicaArchelixBolts.Remove(pid);
+                    if (!b.comp)
+                        return;
+                    b.comp.transform.position = pt;
+                    if (isHit)
+                    {
+                        if (b.comp.ImpactPoolable && PoolGenerator.Instance)
+                            PoolGenerator.Instance.RequestPrefab(b.comp.ImpactPoolable, pt);
+                        if (CameraShakeBehaviour.main)
+                            CameraShakeBehaviour.main.Shake(2f, pt);
+                    }
+                    DespawnReplicaArchelix(b);
+                });
+            }
+            else if (kind == ItemFxIonBoltSpawn)
+            {
+                byte srcKind = r.ReadByte();
+                int pid = r.ReadInt32();
+                var pos = Point(r);
+                var dir = Point(r);
+                float speed = Number(r, 1000f);
+                float life = Number(r, 60f);
+                QueueFx(time, () =>
+                {
+                    GameObject prefab = null;
+                    if (srcKind == 0 && items.TryGetValue(id, out var x0))
+                        prefab = FindChildComponent<BlasterBehaviour>(x0, index)?.Bolt;
+                    else if (srcKind == 1 && items.TryGetValue(id, out var x1))
+                        prefab = FindChildComponent<ProjectileLauncherBehaviour>(x1, index)?.projectilePrefab;
+                    if (!prefab)
+                        prefab = cachedIonBoltPrefab;
+                    if (!prefab)
+                        return;
+                    cachedIonBoltPrefab = prefab;
+                    applyingSpecialIon = true;
+                    GameObject go;
+                    try
+                    {
+                        go = Instantiate(prefab, (Vector3)pos, Quaternion.identity);
+                    }
+                    finally
+                    {
+                        applyingSpecialIon = false;
+                    }
+                    if (!go)
+                        return;
+                    go.transform.right = dir;
+                    var ion = go.GetComponent<IonBoltBehaviour>();
+                    if (!ion)
+                    {
+                        Destroy(go);
+                        return;
+                    }
+                    if (ion.DeleteAfterTime)
+                    {
+                        if (ion.DeleteAfterTime.OnEndOfLife != null)
+                            ion.DeleteAfterTime.OnEndOfLife.RemoveAllListeners();
+                        ion.DeleteAfterTime.enabled = false;
+                    }
+                    replicaIonBolts[pid] = new ReplicaIonBolt
+                    {
+                        id = pid,
+                        comp = ion,
+                        dir = dir.sqrMagnitude > 1e-6f ? dir.normalized : Vector2.right,
+                        speed = speed,
+                        life = life
+                    };
+                    Destroy(go, 15f);
+                });
+            }
+            else if (kind == ItemFxIonBoltHit)
+            {
+                int pid = id;
+                byte sub = r.ReadByte();
+                if (sub == 0)
+                {
+                    var hitPos = Point(r);
+                    var newDir = Point(r);
+                    var normal = Point(r);
+                    float life = Number(r, 60f);
+                    float strength = Number(r, 500f);
+                    QueueFx(time, () =>
+                    {
+                        if (!replicaIonBolts.TryGetValue(pid, out var b) || !b.comp)
+                            return;
+                        b.comp.transform.position = hitPos;
+                        b.dir = newDir.sqrMagnitude > 1e-6f ? newDir.normalized : Vector2.right;
+                        b.comp.transform.right = b.dir;
+                        b.life = life;
+                        if (b.comp.ImpactEffect)
+                        {
+                            float z = Mathf.Atan2(normal.y, normal.x);
+                            var fx = Instantiate(b.comp.ImpactEffect, (Vector3)hitPos, Quaternion.Euler(0f, 0f, z));
+                            if (fx)
+                                fx.transform.up = normal;
+                        }
+                        if (CameraShakeBehaviour.main)
+                            CameraShakeBehaviour.main.Shake(strength * 2f, hitPos);
+                    });
+                }
+                else
+                {
+                    var pos = Point(r);
+                    QueueFx(time, () =>
+                    {
+                        if (!replicaIonBolts.TryGetValue(pid, out var b))
+                            return;
+                        replicaIonBolts.Remove(pid);
+                        if (!b.comp)
+                            return;
+                        b.dead = true;
+                        if (b.comp.EndOfLifeEffect)
+                            Instantiate(b.comp.EndOfLifeEffect, (Vector3)pos, Quaternion.identity);
+                        if (b.comp.Particles)
+                        {
+                            b.comp.Particles.transform.SetParent(null, true);
+                            b.comp.Particles.AddComponent<DeleteAfterTime>().Life = 1f;
+                        }
+                        Destroy(b.comp.gameObject);
+                    });
+                }
+            }
+            else if (kind == ItemFxNeedlerShot)
+            {
+                int pid = r.ReadInt32();
+                var pos = Point(r);
+                var dir = Point(r);
+                var right = Point(r);
+                float speed = Number(r, 500f);
+                QueueFx(time, () =>
+                {
+#pragma warning disable 612
+                    if (!items.TryGetValue(id, out var x))
+                        return;
+                    var nd = FindChildComponent<NeedlerBehaviour>(x, index);
+                    if (!nd)
+                        return;
+                    if (nd.flash)
+                    {
+                        nd.flash.transform.position = pos;
+                        nd.flash.transform.right = dir;
+                        nd.flash.Play();
+                    }
+                    if (nd.Audio && nd.FireSounds != null && nd.FireSounds.Length > 0)
+                        nd.Audio.PlayOneShot(nd.FireSounds.PickRandom(), nd.FireVolume);
+                    if (!nd.needle)
+                        return;
+                    var go = Instantiate(nd.needle, (Vector3)pos, nd.transform.rotation);
+                    if (!go)
+                        return;
+                    go.transform.right = right;
+                    var nb = go.GetComponent<NeedleBehaviour>();
+                    if (nb)
+                    {
+                        nb.Speed = speed;
+                        if (nb.staticNeedle)
+                            replicaStaticNeedlePrefabs[pid] = nb.staticNeedle;
+                    }
+                    replicaFlyingNeedles[pid] = go;
+                    StartCoroutine(AnimateReplicaNeedle(pid, go, right.normalized, speed));
+                    Destroy(go, 8f);
+#pragma warning restore 612
+                });
+            }
+            else if (kind == ItemFxNeedleHit)
+            {
+                int pid = id;
+                int sid = index;
+                byte sub = r.ReadByte();
+                if (sub == 0)
+                {
+                    int tItemId = r.ReadInt32();
+                    int tPartIdx = r.ReadInt32();
+                    var hitPos = Point(r);
+                    var localPos = Point(r);
+                    float worldZ = Number(r, 3600f);
+                    float localZ = Number(r, 3600f);
+                    QueueFx(time, () =>
+                    {
+                        GameObject staticPrefab = null;
+                        if (replicaFlyingNeedles.TryGetValue(pid, out var flying))
+                        {
+                            replicaFlyingNeedles.Remove(pid);
+                            if (flying)
+                            {
+                                var nb = flying.GetComponent<NeedleBehaviour>();
+                                if (nb)
+                                    staticPrefab = nb.staticNeedle;
+                                Destroy(flying);
+                            }
+                        }
+                        if (!staticPrefab && replicaStaticNeedlePrefabs.TryGetValue(pid, out var cached))
+                        {
+                            staticPrefab = cached;
+                            replicaStaticNeedlePrefabs.Remove(pid);
+                        }
+                        if (!staticPrefab)
+                            return;
+                        Transform parent = null;
+                        if (tItemId >= 0 && items.TryGetValue(tItemId, out var tx) &&
+                            tPartIdx >= 0 && tPartIdx < tx.parts.Length && tx.parts[tPartIdx])
+                            parent = tx.parts[tPartIdx].transform;
+                        Vector3 spawnPos = parent ? parent.TransformPoint(localPos) : (Vector3)hitPos;
+                        float spawnZ = parent ? parent.eulerAngles.z + localZ : worldZ;
+                        GameObject stuck = Instantiate(staticPrefab, spawnPos, Quaternion.Euler(0f, 0f, spawnZ));
+                        if (!stuck)
+                            return;
+                        MarkReplicaExplosionVisuals(stuck);
+                        if (parent)
+                            stuck.transform.SetParent(parent, true);
+                        replicaStaticNeedles[sid] = stuck;
+                        Destroy(stuck, 10f);
+                    });
+                }
+                else
+                {
+                    bool isSuper = r.ReadBoolean();
+                    var pos = Point(r);
+                    QueueFx(time, () =>
+                    {
+                        GameObject expPrefab = null;
+                        if (replicaStaticNeedles.TryGetValue(sid, out var stuck))
+                        {
+                            replicaStaticNeedles.Remove(sid);
+                            if (stuck)
+                            {
+                                var sn = stuck.GetComponent<StaticNeedleBehaviour>();
+                                if (sn)
+                                    expPrefab = sn.explosion;
+                                Destroy(stuck);
+                            }
+                        }
+                        if (isSuper)
+                        {
+                            if (!cachedNeedlerSuperPrefab)
+                                cachedNeedlerSuperPrefab = Resources.Load<GameObject>("Prefabs/NeedlerSuperExplosion");
+                            expPrefab = cachedNeedlerSuperPrefab;
+                        }
+                        if (expPrefab)
+                        {
+                            var go = Instantiate(expPrefab, (Vector3)pos, Quaternion.identity);
+                            MarkReplicaExplosionVisuals(go);
+                        }
+                    });
+                }
+            }
+            else if (kind == ItemFxPhysicsGunState)
+            {
+                bool active = r.ReadBoolean();
+                int tId = r.ReadInt32();
+                int tPart = r.ReadInt32();
+                var endPos = Point(r);
+                float rotVel = Number(r, 200f);
+                QueueFx(time, () =>
+                {
+                    if (!items.TryGetValue(id, out var x))
+                        return;
+                    var pg = FindChildComponent<PhysicsGunBehaviour>(x, index);
+                    if (!pg)
+                        return;
+                    if (!replicaPhysGuns.TryGetValue(pg, out var st))
+                    {
+                        st = new ReplicaPhysGun();
+                        replicaPhysGuns[pg] = st;
+                    }
+                    bool wasActive = st.active;
+                    st.active = active;
+                    st.targetId = tId;
+                    st.targetPart = tPart;
+                    st.fallbackEnd = endPos;
+                    st.rotVel = rotVel;
+                    if (active && !wasActive)
+                    {
+                        if (pg.LineRenderer)
+                            pg.LineRenderer.gameObject.SetActive(true);
+                        if (pg.Muzzleflash)
+                            pg.Muzzleflash.Play();
+                        if (pg.AudioSource)
+                        {
+                            pg.AudioSource.Play();
+                            if (pg.StartSound)
+                                pg.AudioSource.PlayOneShot(pg.StartSound);
+                        }
+                    }
+                    else if (!active && wasActive)
+                    {
+                        if (pg.LineRenderer)
+                            pg.LineRenderer.gameObject.SetActive(false);
+                        if (pg.Muzzleflash)
+                            pg.Muzzleflash.Stop();
+                        if (pg.AudioSource)
+                        {
+                            pg.AudioSource.Stop();
+                            if (pg.EndSound)
+                                pg.AudioSource.PlayOneShot(pg.EndSound);
+                        }
+                    }
+                });
+            }
+            else if (kind == ItemFxWormStaffState)
+            {
+                byte n = r.ReadByte();
+                if (n > 32)
+                    return;
+                var ends = new Vector2[n];
+                var seeds = new float[n];
+                for (int k = 0; k < n; k++)
+                {
+                    ends[k] = Point(r);
+                    seeds[k] = Number(r, 10000f);
+                }
+                QueueFx(time, () =>
+                {
+                    if (!items.TryGetValue(id, out var x))
+                        return;
+                    var ws = FindChildComponent<WormStaffBehaviour>(x, index);
+                    if (!ws)
+                        return;
+                    if (!replicaWormStaffs.TryGetValue(ws, out var st) || st.targetEnds == null ||
+                        st.targetEnds.Length != n)
+                    {
+                        st = new ReplicaWormStaff
+                        {
+                            targetEnds = new Vector2[n],
+                            currentEnds = new Vector2[n],
+                            seeds = new float[n],
+                            buffers = new Vector3[n][]
+                        };
+                        Array.Copy(ends, st.currentEnds, n);
+                        replicaWormStaffs[ws] = st;
+                    }
+                    Array.Copy(ends, st.targetEnds, n);
+                    Array.Copy(seeds, st.seeds, n);
+                });
+            }
+            else if (kind == ItemFxTempRayState)
+            {
+                bool active = r.ReadBoolean();
+                bool hasHit = r.ReadBoolean();
+                float hitDist = Number(r, 5000f);
+                QueueFx(time, () =>
+                {
+                    if (!items.TryGetValue(id, out var x))
+                        return;
+                    var tr = FindChildComponent<TemperatureRayGunBehaviour>(x, index);
+                    if (!tr)
+                        return;
+                    if (!replicaTempRays.TryGetValue(tr, out var st))
+                    {
+                        st = new ReplicaTempRay();
+                        replicaTempRays[tr] = st;
+                    }
+                    bool wasActive = st.active;
+                    st.active = active;
+                    st.hasHit = hasHit;
+                    st.hitDist = hitDist;
+                    if (active && !wasActive)
+                    {
+                        if (tr.PhysicalBehaviour && tr.InitialiseClip)
+                            tr.PhysicalBehaviour.PlayClipOnce(tr.InitialiseClip, 1.5f);
+                        if (tr.AudioSource && !tr.AudioSource.isPlaying)
+                            tr.AudioSource.Play();
+                    }
+                    else if (!active && wasActive)
+                    {
+                        if (tr.AudioSource && tr.AudioSource.isPlaying)
+                            tr.AudioSource.Stop();
+                    }
+                });
+            }
+            else if (kind == ItemFxStunnerImpact)
+            {
+                byte sub = r.ReadByte();
+                if (sub == 0)
+                {
+                    int pid = r.ReadInt32();
+                    var pos = Point(r);
+                    var dir = Point(r);
+                    float speed = Number(r, 500f);
+                    float grav = Number(r, 100f);
+                    QueueFx(time, () =>
+                    {
+                        GameObject prefab = null;
+                        if (items.TryGetValue(id, out var x))
+                            prefab = FindChildComponent<ProjectileLauncherBehaviour>(x, index)?.projectilePrefab;
+                        if (!prefab)
+                            prefab = cachedStunnerPrefab;
+                        if (!prefab)
+                            return;
+                        cachedStunnerPrefab = prefab;
+                        var go = Instantiate(prefab, (Vector3)pos, Quaternion.identity);
+                        if (!go)
+                            return;
+                        go.transform.right = dir;
+                        var sb = go.GetComponent<StunnerBehaviour>();
+                        if (!sb)
+                        {
+                            Destroy(go);
+                            return;
+                        }
+                        replicaStunners[pid] = new ReplicaStunner
+                        {
+                            id = pid,
+                            comp = sb,
+                            speed = speed,
+                            gravity = grav
+                        };
+                        Destroy(go, 10f);
+                    });
+                }
+                else
+                {
+                    int pid = id;
+                    var pos = Point(r);
+                    QueueFx(time, () =>
+                    {
+                        if (!replicaStunners.TryGetValue(pid, out var b))
+                            return;
+                        replicaStunners.Remove(pid);
+                        if (!b.comp)
+                            return;
+                        if (b.comp.ImpactEffect)
+                            Instantiate(b.comp.ImpactEffect, (Vector3)pos, Quaternion.identity);
+                        Destroy(b.comp.gameObject);
+                    });
+                }
+            }
+            else if (kind == ItemFxAdhesiveCoupler)
+            {
+                byte sub = r.ReadByte();
+                if (sub == 0)
+                {
+                    var stickPos = Point(r);
+                    byte n = r.ReadByte();
+                    if (n > 32)
+                        return;
+                    var oIds = new int[n];
+                    var oParts = new int[n];
+                    var oLocals = new Vector2[n];
+                    var oVars = new float[n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        oIds[i] = r.ReadInt32();
+                        oParts[i] = r.ReadInt32();
+                        oLocals[i] = Point(r);
+                        oVars[i] = Number(r, 10f);
+                    }
+                    QueueFx(time, () =>
+                    {
+                        if (!items.TryGetValue(id, out var x))
+                            return;
+                        var c = FindChildComponent<AdhesiveCouplerBehaviour>(x, index);
+                        if (!c)
+                            return;
+                        if (!replicaCouplers.TryGetValue(c, out var rc))
+                        {
+                            rc = new ReplicaCoupler();
+                            replicaCouplers[c] = rc;
+                        }
+                        for (int i = 0; i < rc.conns.Count; i++)
+                            if (rc.conns[i].line)
+                                Destroy(rc.conns[i].line.gameObject);
+                        rc.conns.Clear();
+                        if (c.SlimeSplatPrefab)
+                            Instantiate(c.SlimeSplatPrefab, (Vector3)stickPos, Quaternion.identity);
+                        var phys = c.GetComponent<PhysicalBehaviour>();
+                        if (phys && c.OnStick)
+                            phys.PlayClipOnce(c.OnStick, 0.75f);
+                        for (int i = 0; i < n; i++)
+                        {
+                            if (oIds[i] < 0 || !items.TryGetValue(oIds[i], out var ox) ||
+                                oParts[i] < 0 || oParts[i] >= ox.parts.Length || !ox.parts[oParts[i]])
+                                continue;
+                            var tr = ox.parts[oParts[i]].transform;
+                            if (c.SlimeSplatPrefab)
+                                Instantiate(c.SlimeSplatPrefab, tr.TransformPoint(oLocals[i]), Quaternion.identity);
+                            if (!c.GooLineRendererPrefab)
+                                continue;
+                            var lineGo = Instantiate(c.GooLineRendererPrefab, tr, false);
+                            var lr = lineGo ? lineGo.GetComponent<LineRenderer>() : null;
+                            if (!lr)
+                                continue;
+                            lr.positionCount = 2;
+                            lr.useWorldSpace = true;
+                            rc.conns.Add(new ReplicaCouplerConn
+                            {
+                                other = tr,
+                                otherLocal = oLocals[i],
+                                line = lr,
+                                timeVar = oVars[i]
+                            });
+                        }
+                        rc.stuck = rc.conns.Count > 0;
+                    });
+                }
+                else
+                {
+                    QueueFx(time, () =>
+                    {
+                        if (!items.TryGetValue(id, out var x))
+                            return;
+                        var c = FindChildComponent<AdhesiveCouplerBehaviour>(x, index);
+                        if (!c || !replicaCouplers.TryGetValue(c, out var rc))
+                            return;
+                        for (int i = 0; i < rc.conns.Count; i++)
+                            if (rc.conns[i].line)
+                                Destroy(rc.conns[i].line.gameObject);
+                        rc.conns.Clear();
+                        rc.stuck = false;
+                        var phys = c.GetComponent<PhysicalBehaviour>();
+                        if (phys && c.OnUnstick)
+                            phys.PlayClipOnce(c.OnUnstick, 0.75f);
+                    });
+                }
+            }
+            else if (kind == ItemFxDulcamarus)
+            {
+                byte sub = r.ReadByte();
+                if (sub == 0)
+                {
+                    QueueFx(time, () =>
+                    {
+                        if (!items.TryGetValue(id, out var x))
+                            return;
+                        var d = FindChildComponent<DulcamarusBehaviour>(x, index);
+                        if (!d || !d.Person)
+                            return;
+                        var glow = Resources.Load<GameObject>("Prefabs/DivineGlow");
+                        if (!glow)
+                            return;
+                        for (int i = 0; i < d.Person.Limbs.Length; i++)
+                        {
+                            var l = d.Person.Limbs[i];
+                            if (l && l.NodeBehaviour && l.NodeBehaviour.IsConnectedToRoot &&
+                                UnityEngine.Random.value > 0.5f)
+                                Instantiate(glow, l.transform.position, Quaternion.identity);
+                        }
+                    });
+                }
+                else
+                {
+                    byte cnt = r.ReadByte();
+                    if (cnt > 16)
+                        return;
+                    var tIds = new int[cnt];
+                    var tParts = new int[cnt];
+                    var tStr = new float[cnt];
+                    var tSeeds = new float[cnt];
+                    for (int i = 0; i < cnt; i++)
+                    {
+                        tIds[i] = r.ReadInt32();
+                        tParts[i] = r.ReadInt32();
+                        tStr[i] = Number(r, 2f);
+                        tSeeds[i] = Number(r, 10000f);
+                    }
+                    QueueFx(time, () =>
+                    {
+                        if (!items.TryGetValue(id, out var x))
+                            return;
+                        var d = FindChildComponent<DulcamarusBehaviour>(x, index);
+                        if (!d)
+                            return;
+                        if (!replicaDulcs.TryGetValue(d, out var rd))
+                        {
+                            rd = new ReplicaDulc();
+                            replicaDulcs[d] = rd;
+                        }
+                        for (int i = 0; i < rd.tendrils.Count; i++)
+                            if (rd.tendrils[i].line)
+                                Destroy(rd.tendrils[i].line.gameObject);
+                        rd.tendrils.Clear();
+                        if (cnt == 0)
+                            return;
+                        var container = dulcContainerField?.GetValue(d) as GameObject;
+                        var mat = dulcMatField?.GetValue(d) as Material ?? cachedDivineLightMat;
+                        if (!mat)
+                        {
+                            mat = Resources.Load<Material>("Materials/DivineLight");
+                            cachedDivineLightMat = mat;
+                        }
+                        var head = dulcHeadField?.GetValue(d) as LimbBehaviour;
+                        Vector3 headPos = head ? head.transform.position : d.transform.position;
+                        for (int i = 0; i < cnt; i++)
+                        {
+                            if (!items.TryGetValue(tIds[i], out var tx) ||
+                                tParts[i] < 0 || tParts[i] >= tx.limbs.Length || !tx.limbs[tParts[i]])
+                                continue;
+                            var targetTr = tx.limbs[tParts[i]].transform;
+                            var go = new GameObject("replica_tendril");
+                            if (container)
+                                go.transform.SetParent(container.transform, false);
+                            var lr = go.AddComponent<LineRenderer>();
+                            lr.useWorldSpace = true;
+                            lr.enabled = false;
+                            if (mat)
+                                lr.material = mat;
+                            lr.widthMultiplier = Mathf.Lerp(0.05f, 0.4f, Mathf.Abs(tSeeds[i] % 1f));
+                            lr.positionCount = 12;
+                            rd.tendrils.Add(new ReplicaDulcTendril
+                            {
+                                target = targetTr,
+                                sourcePos = headPos,
+                                targetPos = targetTr.position,
+                                strength = tStr[i],
+                                seed = tSeeds[i],
+                                line = lr
+                            });
+                        }
+                    });
+                }
+            }
+            else if (kind == ItemFxReactorArc)
+            {
+                r.ReadByte(); // sub = 0
+                int seed = r.ReadInt32();
+                int arcIdx = id;
+                QueueFx(time, () =>
+                {
+                    var arcs = GetSortedReactorArcs();
+                    if (arcIdx < 0 || arcIdx >= arcs.Length || !arcs[arcIdx])
+                        return;
+                    var arc = arcs[arcIdx];
+                    var prev = UnityEngine.Random.state;
+                    UnityEngine.Random.InitState(seed);
+                    try
+                    {
+                        reactorGenerateBoltMethod?.Invoke(arc, null);
+                    }
+                    finally
+                    {
+                        UnityEngine.Random.state = prev;
+                    }
+                    StartCoroutine(PlayReplicaReactorArc(arc));
+                });
+            }
+            else if (kind == ItemFxNukeShockwave)
+            {
+                var pos = Point(r);
+                float dur = Number(r, 10f);
+                float mul = Number(r, 5000f);
+                float startScale = Number(r, 1000f);
+                var col = new Color(Number(r, 5f), Number(r, 5f), Number(r, 5f), Number(r, 2f));
+                QueueFx(time, () => StartCoroutine(PlayReplicaShockwaveRing(pos, dur, mul, startScale, col)));
+            }
+            else if (kind == ItemFxExhaust)
+            {
+                bool ignited = r.ReadBoolean();
+                float ratio = Number(r, 2f);
+                QueueFx(time, () =>
+                {
+                    if (!items.TryGetValue(id, out var x))
+                        return;
+                    var ex = FindChildComponent<ExhaustEffectsBehaviour>(x, index);
+                    if (!ex || !ex.ParticleSystem)
+                        return;
+                    if (ignited)
+                    {
+                        var main = ex.ParticleSystem.main;
+                        var spd = main.startSpeed;
+                        spd.mode = ParticleSystemCurveMode.TwoConstants;
+                        spd.constantMin = ex.MinEjectionSpeed + ratio * ex.EjectionSpeed;
+                        spd.constantMax = ex.MinEjectionSpeed + ratio * (ex.EjectionSpeed * 2f);
+                        main.startSpeed = spd;
+                        if (!ex.ParticleSystem.isPlaying)
+                            ex.ParticleSystem.Play();
+                    }
+                    else if (ex.ParticleSystem.isPlaying)
+                    {
+                        ex.ParticleSystem.Stop();
+                    }
+                });
+            }
+            else if (kind == ItemFxDeviceVisual)
+            {
+                byte sub = r.ReadByte();
+                if (sub == 0) // ChainsawBehaviour
+                {
+                    float spd = Number(r, 200f);
+                    bool over = r.ReadBoolean();
+                    bool dead = r.ReadBoolean();
+                    QueueFx(time, () =>
+                    {
+                        if (!items.TryGetValue(id, out var x))
+                            return;
+                        var cs = FindChildComponent<ChainsawBehaviour>(x, index);
+                        if (!cs)
+                            return;
+                        if (!replicaChainsaws.TryGetValue(cs, out var st))
+                        {
+                            st = new ReplicaChainsaw
+                            {
+                                seed = chainsawSeedField != null ? (float)chainsawSeedField.GetValue(cs) : 0f,
+                                chainPos = chainsawChainPosField != null
+                                               ? (float)chainsawChainPosField.GetValue(cs)
+                                               : 0f
+                            };
+                            replicaChainsaws[cs] = st;
+                        }
+                        st.speed = spd;
+                        st.overcharge = over;
+                        st.destroyed = dead;
+                    });
+                }
+                else if (sub == 1) // TelevisionBehaviour
+                {
+                    bool act = r.ReadBoolean();
+                    bool brk = r.ReadBoolean();
+                    float vt = Number(r, 36000f);
+                    QueueFx(time, () =>
+                    {
+                        if (!items.TryGetValue(id, out var x))
+                            return;
+                        var tv = FindChildComponent<TelevisionBehaviour>(x, index);
+                        if (!tv)
+                            return;
+                        bool justBroke = brk && !tv.Broken;
+                        tv.Activated = act;
+                        tv.Broken = brk;
+                        bool on = act && !brk;
+                        if (tv.ScreenRenderer)
+                            tv.ScreenRenderer.enabled = on;
+                        if (tv.Glow)
+                            tv.Glow.enabled = on;
+                        if (tv.MyRenderer)
+                        {
+                            bool alt = tvAltField != null && (bool)tvAltField.GetValue(tv);
+                            var orig = tvOrigSpriteField?.GetValue(tv) as Sprite;
+                            if (brk)
+                                tv.MyRenderer.sprite = alt ? tv.AltBrokenTelly : tv.BrokenTelly;
+                            else if (orig)
+                                tv.MyRenderer.sprite = orig;
+                        }
+                        if (justBroke)
+                        {
+                            if (tv.BrokenParticles)
+                                tv.BrokenParticles.Play(true);
+                            var phys = tv.GetComponent<PhysicalBehaviour>();
+                            if (phys && tv.BreakSounds != null && tv.BreakSounds.Length > 0)
+                                phys.PlayClipOnce(tv.BreakSounds.PickRandom());
+                        }
+                        var vp = GetTvVideo(tv);
+                        if (on)
+                        {
+                            if (vp != null)
+                            {
+                                bool vpPlaying = vpPlayingProp != null && (bool)vpPlayingProp.GetValue(vp, null);
+                                if (!vpPlaying)
+                                    vpPlayMethod?.Invoke(vp, null);
+                                double curTime = vpTimeProp != null ? (double)vpTimeProp.GetValue(vp, null) : 0.0;
+                                if (Math.Abs(curTime - vt) > 0.75 && vpTimeProp != null)
+                                {
+                                    double len = vpLengthProp != null ? (double)vpLengthProp.GetValue(vp, null) : vt;
+                                    vpTimeProp.SetValue(vp, Math.Min(len > 0.0 ? len : vt, (double)vt), null);
+                                }
+                            }
+                            if (tv.Audio && !tv.Audio.isPlaying)
+                            {
+                                tv.Audio.Play();
+                                tv.Audio.time = vt;
+                            }
+                        }
+                        else
+                        {
+                            if (vp != null && vpPlayingProp != null && (bool)vpPlayingProp.GetValue(vp, null))
+                                vpStopMethod?.Invoke(vp, null);
+                            if (tv.Audio && tv.Audio.isPlaying)
+                                tv.Audio.Stop();
+                        }
+                        tv.GetComponent<PhysicalBehaviour>()?.RefreshOutline();
+                    });
+                }
+                else if (sub == 2) // JukeboxBehaviour
+                {
+                    bool playing = r.ReadBoolean();
+                    int tidx = r.ReadInt32();
+                    float chaos = Number(r, 2f);
+                    float at = Number(r, 36000f);
+                    QueueFx(time, () =>
+                    {
+                        if (!items.TryGetValue(id, out var x))
+                            return;
+                        var jb = FindChildComponent<JukeboxBehaviour>(x, index);
+                        if (!jb || !jb.audioSource)
+                            return;
+                        replicaJukeboxChaos[jb] = chaos;
+                        if (playing && jb.tracks != null && jb.tracks.Length > 0)
+                        {
+                            int clamped = ((tidx % jb.tracks.Length) + jb.tracks.Length) % jb.tracks.Length;
+                            if (jukeboxTrackIdxField != null)
+                                jukeboxTrackIdxField.SetValue(jb, clamped);
+                            if (jb.audioSource.clip != jb.tracks[clamped] || !jb.audioSource.isPlaying)
+                            {
+                                jb.audioSource.clip = jb.tracks[clamped];
+                                jb.audioSource.Play();
+                            }
+                            if (jb.audioSource.clip && Math.Abs(jb.audioSource.time - at) > 0.8f)
+                                jb.audioSource.time = Mathf.Clamp(at, 0f, jb.audioSource.clip.length);
+                        }
+                        else if (!playing && jb.audioSource.isPlaying)
+                        {
+                            jb.audioSource.Stop();
+                        }
+                    });
+                }
+                else if (sub == 3) // RadioBehaviour
+                {
+                    bool playing = r.ReadBoolean();
+                    int cidx = r.ReadInt32();
+                    float pitch = Number(r, 5f);
+                    QueueFx(time, () =>
+                    {
+                        if (!items.TryGetValue(id, out var x))
+                            return;
+                        var rd = FindChildComponent<RadioBehaviour>(x, index);
+                        var src = rd ? radioAudioField?.GetValue(rd) as AudioSource : null;
+                        if (!rd || !src)
+                            return;
+                        src.pitch = pitch;
+                        if (playing && rd.clips != null && cidx >= 0 && cidx < rd.clips.Length && rd.clips[cidx])
+                        {
+                            if (src.clip != rd.clips[cidx] || !src.isPlaying)
+                            {
+                                src.clip = rd.clips[cidx];
+                                src.Play();
+                            }
+                        }
+                        else if (!playing && src.isPlaying)
+                        {
+                            src.Stop();
+                        }
+                    });
+                }
+            }
+        }
+
+        IEnumerator AnimateReplicaNeedle(int pid, GameObject go, Vector2 dir, float speed)
+        {
+            while (go && replicaFlyingNeedles.ContainsKey(pid))
+            {
+                go.transform.position += (Vector3)(dir * (speed * Time.smoothDeltaTime));
+                yield return null;
             }
         }
     }

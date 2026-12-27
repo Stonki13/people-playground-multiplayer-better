@@ -219,14 +219,15 @@ namespace PlayLink
             slot.draggerObj.transform.position = new Vector3(worldAnchor.x, worldAnchor.y, 0f);
             slot.draggerObj.transform.rotation = Quaternion.identity;
 
+            bool gentle = (slot.buttons & GentleDrag) != 0;
             var rb = slot.draggerObj.AddComponent<Rigidbody2D>();
             rb.bodyType = RigidbodyType2D.Dynamic;
             rb.gravityScale = 0f;
-            rb.drag = 150f;
-            rb.angularDrag = 150f;
+            rb.drag = gentle ? 15f : 150f;
+            rb.angularDrag = gentle ? 15f : 150f;
             rb.freezeRotation = true;
             rb.interpolation = RigidbodyInterpolation2D.None;
-            rb.mass = Mathf.Max(0.01f, b.mass * 10f);
+            rb.mass = gentle ? 0.01f : Mathf.Max(0.01f, b.mass * 10f);
             rb.position = worldAnchor;
             rb.velocity = Vector2.zero;
             rb.angularVelocity = 0f;
@@ -247,24 +248,43 @@ namespace PlayLink
                 b.BroadcastMessage("OnPlayerDragStart", SendMessageOptions.DontRequireReceiver);
         }
 
-        // Matches PPG DragTool.MoveToMouse() time-integrated pull strength 1:1 in FixedUpdate
-        // (sum(Time.deltaTime) == Time.fixedDeltaTime, including in Slow Motion since Unity scales
-        // FixedUpdate step count by Time.timeScale), while avoiding Update()-stacking force spikes
-        // and interpolation phase lag.
+        // Matches PPG DragTool.MoveToMouse() and GentleDragTool.MoveToMouse() time-integrated pull
+        // strength 1:1 in FixedUpdate (sum(Time.deltaTime) == Time.fixedDeltaTime, including in Slow
+        // Motion since Unity scales FixedUpdate step count by Time.timeScale), while avoiding
+        // Update()-stacking force spikes and interpolation phase lag.
         void ApplyDraggerForce(DragSlot slot, Rigidbody2D b)
         {
             if (!slot.draggerBody || !slot.dragJoint)
                 return;
-            slot.draggerBody.mass = Mathf.Max(0.01f, b.mass * 10f);
+            bool gentle = (slot.buttons & GentleDrag) != 0;
+            float targetDrag = gentle ? 15f : 150f;
+            if (slot.draggerBody.drag != targetDrag)
+            {
+                slot.draggerBody.drag = targetDrag;
+                slot.draggerBody.angularDrag = targetDrag;
+            }
+            slot.draggerBody.mass = gentle ? 0.01f : Mathf.Max(0.01f, b.mass * 10f);
             b.WakeUp();
-            Vector2 delta = Vector2.ClampMagnitude(slot.cursor - slot.draggerBody.position, 80f);
+            Vector2 rawDelta = slot.cursor - slot.draggerBody.position;
             float stepScale = Time.fixedDeltaTime * 60f;
-            Vector2 force = 1950f * stepScale * slot.draggerBody.mass * delta;
+            Vector2 force;
+            if (gentle)
+            {
+                // GentleDragTool: maxForce = 0.5f, DragStrengthFunction() = 0.008f,
+                // coeff = 0.0001f * 19500000f * 0.008f = 1950f * 0.008f.
+                Vector2 clamped = Vector2.ClampMagnitude(rawDelta, 0.5f);
+                force = stepScale * (1950f * 0.008f) * clamped;
+            }
+            else
+            {
+                Vector2 clamped = Vector2.ClampMagnitude(rawDelta, 80f);
+                force = 1950f * stepScale * slot.draggerBody.mass * clamped;
+            }
             if (!float.IsNaN(force.x) && !float.IsInfinity(force.x) &&
                 !float.IsNaN(force.y) && !float.IsInfinity(force.y))
                 slot.draggerBody.AddForce(force);
-            if (delta.sqrMagnitude < 1f)
-                slot.draggerBody.velocity *= 0.9f;
+            if (rawDelta.sqrMagnitude < 1f)
+                slot.draggerBody.velocity *= gentle ? 0.2f : 0.9f;
         }
 
         internal void UpdateDragger()
