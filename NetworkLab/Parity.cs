@@ -258,7 +258,23 @@ public partial class Lab
         }
         if (!host)
             Global.main.TogglePaused();
+        yield return Wait(baseT + 1.8);
+        // Simulate a prior multi-select of [idA, idB] so Host's peer.dragGroup is populated,
+        // then clear & drag ONLY idA in pause mode to verify connected idB does NOT move with it!
+        if (!host)
+        {
+            var pA = Root(idA).GetComponent<PhysicalBehaviour>();
+            var pB = Root(idB).GetComponent<PhysicalBehaviour>();
+            SelectionController.Main.Select(new[] { pA, pB }, false);
+            Call("GroupGrab");
+        }
         yield return Wait(baseT + 2.1);
+        Vector2 idBStart = Root(idB).transform.position;
+        if (!host)
+        {
+            SelectionController.Main.ClearSelection();
+            SelectionController.Main.Select(Root(idA).GetComponent<PhysicalBehaviour>(), false);
+        }
         hotfixDragTarget = new Vector2(0, 9);
         hotfixDragReleased = false;
         hotfixDragStart = baseT + 2.1;
@@ -277,6 +293,8 @@ public partial class Lab
         yield return Wait(baseT + 7.7);
         float stretchDist = Vector2.Distance(Root(idA).transform.position, new Vector2(0, 9));
         bool stretchStay = stretchDist < 0.35f;
+        float idBMoveDist = Vector2.Distance(Root(idB).transform.position, idBStart);
+        bool pauseSingleOK = idBMoveDist < 0.15f;
         float wallMovedDist = Vector2.Distance(Root(idWall).transform.position, new Vector2(-6, 9));
         float wallEndErr = 999f;
         if (host)
@@ -641,10 +659,40 @@ public partial class Lab
             yield return null;
         }
         bool metronomeOK = testMetro && testMetro.Activated && metroMaxAngle > 1.0f;
+        // Client selection/deselection regression check
+        bool selectionOK = host;
+        if (!host)
+        {
+            var sel3 = Items.Values.Cast<object>()
+                .SelectMany(it => Get<PhysicalBehaviour[]>(it, "parts"))
+                .Where(p => p && p.Selectable && !p.isDisintegrated && p.gameObject.activeInHierarchy)
+                .Take(3)
+                .ToArray();
+            var tools = Global.main.ToolControllerBehaviour;
+            var isSelFi = AccessTools.Field(typeof(ToolControllerBehaviour), "isSelecting");
+            var dragStartFi = AccessTools.Field(typeof(ToolControllerBehaviour), "selectionDragStart");
+            var stopDragMi = AccessTools.Method(typeof(ToolControllerBehaviour), "StopSelectionDrag");
+            SelectionController.Main.Select(sel3, false);
+            bool pickedMulti = SelectionController.Main.SelectedObjects.Count == sel3.Length && sel3.Length >= 2;
+            isSelFi.SetValue(tools, true);
+            var inputMouseProp = AccessTools.PropertyGetter(AccessTools.TypeByName("UnityEngine.Input"), "mousePosition");
+            Vector2 curMouse = inputMouseProp != null ? (Vector2)(Vector3)inputMouseProp.Invoke(null, null) : Vector2.zero;
+            dragStartFi.SetValue(tools, curMouse);
+            Global.main.MousePosition = new Vector3(-40, 25, 0);
+            stopDragMi.Invoke(tools, null);
+            bool emptyCleared = SelectionController.Main.SelectedObjects.Count == 0 && !(bool)isSelFi.GetValue(tools);
+            SelectionController.Main.Select(sel3, false);
+            isSelFi.SetValue(tools, true);
+            tools.SetTool(1);
+            bool switchCleared = SelectionController.Main.SelectedObjects.Count == 0 && !(bool)isSelFi.GetValue(tools);
+            tools.SetTool(0);
+            selectionOK = pickedMulti && emptyCleared && switchCleared;
+        }
         Log.Log(string.Format(
             System.Globalization.CultureInfo.InvariantCulture,
             "LAB hotfix wallStay={0} stretchStay={1} slowSmooth={2} wallPinOK={17} goreOK={18} " +
-                "laserOK={25} motorOK={26} debrisOK={29} debrisDragOK={30} shatterOK={31} metronomeOK={35} " +
+                "laserOK={25} motorOK={26} debrisOK={29} debrisDragOK={30} shatterOK={31} " +
+                "metronomeOK={35} pauseSingleOK={37} selectionOK={38} idBMove={39:0.000} " +
                 "debrisId={32} debrisBodies={33} debrisY={34:0.000} metroMaxAngle={36:0.000} " +
                 "laserDx={27:0.000} motorSpeed={28:0.000} " +
                 "wallDist={3:0.000} wallShift={11:0.000} wallMovedDist={19:0.000} wallEndErr={20:0.000} " +
@@ -655,7 +703,8 @@ public partial class Lab
             slowMaxJump, slowXs.Count, Time.timeScale, wallShift, wallStart.x, wallStart.y, wallNow.x,
             wallNow.y, fjDiag, wallPinOK, goreOK, wallMovedDist, wallEndErr, goreIdx, goreLinesCount,
             goreCreated, goreDestroyed, laserOK, motorOK, laserDx, motorSpeed, debrisOK, debrisDragOK,
-            shatterOK, debrisId, debrisBodies, debrisY, metronomeOK, metroMaxAngle));
+            shatterOK, debrisId, debrisBodies, debrisY, metronomeOK, metroMaxAngle, pauseSingleOK,
+            selectionOK, idBMoveDist));
         yield return Wait(baseT + 25.4);
     }
 }

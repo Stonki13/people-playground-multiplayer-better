@@ -389,6 +389,9 @@ namespace PlayLink
                 }
                 if (slot.waitingForGroup && !HasGroupForPeer(slot.peerId, slot.activeGesture))
                     continue;
+                if (peers.TryGetValue(slot.peerId, out var checkPeer) &&
+                    checkPeer.groupGesture != slot.activeGesture && checkPeer.dragGroup.Count > 0)
+                    checkPeer.dragGroup.Clear();
                 if (!slot.pauseDragNotified || slot.pauseDragBody != b)
                 {
                     bool alreadyHolding = IsOtherSlotHolding(slot.peerId, b);

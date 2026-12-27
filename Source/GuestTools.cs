@@ -785,10 +785,75 @@ namespace PlayLink
             Utils.Activations.SendOnce(prop, p);
             p.gameObject.BroadcastMessage("Use", prop, SendMessageOptions.DontRequireReceiver);
         }
+        static readonly FieldInfo toolIsSelectingField =
+            AccessTools.Field(typeof(ToolControllerBehaviour), "isSelecting");
+        static readonly FieldInfo toolIsHoldingField =
+            AccessTools.Field(typeof(ToolControllerBehaviour), "isCurrentlyHolding");
+
+        void CancelBoxSelection()
+        {
+            if (SelectionBoxBehaviour.Main)
+                SelectionBoxBehaviour.Main.Hide();
+            var tools = Global.main ? Global.main.ToolControllerBehaviour : null;
+            if (tools)
+            {
+                toolIsSelectingField?.SetValue(tools, false);
+                toolIsHoldingField?.SetValue(tools, false);
+            }
+        }
+
+        static bool SpriteIntersectsRect(SpriteRenderer sr, Vector2 min, Vector2 max)
+        {
+            var worldBounds = sr.bounds;
+            if (worldBounds.max.x < min.x || worldBounds.min.x > max.x ||
+                worldBounds.max.y < min.y || worldBounds.min.y > max.y)
+                return false;
+            var localBounds = sr.drawMode == SpriteDrawMode.Simple
+                                  ? sr.sprite.bounds
+                                  : new Bounds(Vector3.zero, sr.size);
+            float lxMin = localBounds.min.x, lxMax = localBounds.max.x;
+            float lyMin = localBounds.min.y, lyMax = localBounds.max.y;
+            if (sr.flipX)
+            {
+                float t = -lxMin;
+                lxMin = -lxMax;
+                lxMax = t;
+            }
+            if (sr.flipY)
+            {
+                float t = -lyMin;
+                lyMin = -lyMax;
+                lyMax = t;
+            }
+            Transform tr = sr.transform;
+            Vector3 c0 = tr.TransformPoint(new Vector3(lxMin, lyMin, 0f));
+            Vector3 c1 = tr.TransformPoint(new Vector3(lxMax, lyMin, 0f));
+            Vector3 c2 = tr.TransformPoint(new Vector3(lxMax, lyMax, 0f));
+            Vector3 c3 = tr.TransformPoint(new Vector3(lxMin, lyMax, 0f));
+            Vector3 wc = tr.TransformPoint(new Vector3((lxMin + lxMax) * 0.5f, (lyMin + lyMax) * 0.5f, 0f));
+            if (InRect(c0, min, max) || InRect(c1, min, max) ||
+                InRect(c2, min, max) || InRect(c3, min, max) || InRect(wc, min, max))
+                return true;
+            Vector2 rc = (min + max) * 0.5f;
+            return PointInLocal(tr, new Vector2(min.x, min.y), lxMin, lxMax, lyMin, lyMax) ||
+                   PointInLocal(tr, new Vector2(max.x, min.y), lxMin, lxMax, lyMin, lyMax) ||
+                   PointInLocal(tr, new Vector2(max.x, max.y), lxMin, lxMax, lyMin, lyMax) ||
+                   PointInLocal(tr, new Vector2(min.x, max.y), lxMin, lxMax, lyMin, lyMax) ||
+                   PointInLocal(tr, rc, lxMin, lxMax, lyMin, lyMax);
+        }
+        static bool InRect(Vector3 p, Vector2 min, Vector2 max) =>
+            p.x >= min.x && p.x <= max.x && p.y >= min.y && p.y <= max.y;
+        static bool PointInLocal(Transform tr, Vector2 worldPt, float lxMin, float lxMax,
+                                 float lyMin, float lyMax)
+        {
+            Vector3 lp = tr.InverseTransformPoint(worldPt);
+            return lp.x >= lxMin && lp.x <= lxMax && lp.y >= lyMin && lp.y <= lyMax;
+        }
+
         static bool UseNativeSelection(ToolControllerBehaviour __instance) =>
             !IsReplica || (Main.mode < 0 && __instance.CurrentTool is DragTool);
         static bool AllowBox() =>
-            !IsReplica || (Main.intent < 0 &&
+            !IsReplica || (Main.mode < 0 && Main.intent < 0 && !Main.blocked &&
                            (!Global.main.ResizeHandles || !Global.main.ResizeHandles.IsHovering));
         static bool HoverReplica(ref PhysicalBehaviour ___currentlyHovering)
         {
@@ -855,15 +920,25 @@ namespace PlayLink
             ___isSelecting = false;
             SelectionBoxBehaviour.Main.Hide();
             if (((Vector2)Input.mousePosition - ___selectionDragStart).sqrMagnitude < 200)
+            {
+                if (!InputSystem.Held("fast") && !Main.Pick(Global.main.MousePosition))
+                    SelectionController.Main.ClearSelection();
                 return false;
+            }
             Vector2 a = Global.main.camera.ScreenToWorldPoint(___selectionDragStart),
                     b = Global.main.MousePosition;
-            var area = new Bounds((a + b) * .5f, new Vector3(Mathf.Abs(a.x - b.x), Mathf.Abs(a.y - b.y), 2));
-            SelectionController.Main.Select(Main.items.Values.SelectMany(x => x.parts)
-                                                .Where(p => p && p.Selectable && !p.isDisintegrated &&
-                                                            p.spriteRenderer &&
-                                                            area.Intersects(p.spriteRenderer.bounds)),
-                                            InputSystem.Held("fast"));
+            Vector2 min = Vector2.Min(a, b), max = Vector2.Max(a, b);
+            bool additive = InputSystem.Held("fast");
+            var matches = Main.items.Values.SelectMany(x => x.parts)
+                .Where(p => p && p.Selectable && !p.isDisintegrated &&
+                            p.gameObject.activeInHierarchy &&
+                            p.spriteRenderer && p.spriteRenderer.enabled && p.spriteRenderer.sprite &&
+                            SpriteIntersectsRect(p.spriteRenderer, min, max))
+                .ToArray();
+            if (!additive)
+                SelectionController.Main.ClearSelection();
+            if (matches.Length > 0)
+                SelectionController.Main.Select(matches, additive);
             return false;
         }
         bool Identify(PhysicalBehaviour p, out int id, out int index)
@@ -917,11 +992,22 @@ namespace PlayLink
             }
             bool fire = InputSystem.Down("activateDirect"), del = InputSystem.Down("delete");
             bool repeat = InputSystem.Held("activateDirect") && Time.unscaledTime >= repeatAt;
-            if (mode < 0 && !fire && !del && !repeat)
+            bool emptyClearClick = mode < 0 && InputSystem.Down("drag") &&
+                                   SelectionController.Main.SelectedObjects.Count > 0 &&
+                                   !(Global.main.ToolControllerBehaviour.CurrentTool is DragTool);
+            if (mode < 0 && !fire && !del && !repeat && !emptyClearClick)
                 return;
             Vector2 mouse = Global.main.MousePosition;
             var p = Pick(mouse);
             Identify(p, out int id, out int index);
+            if (InputSystem.Down("drag") && id < 0 && !InputSystem.Held("fast") &&
+                SelectionController.Main.SelectedObjects.Count > 0 &&
+                (mode >= 0 || !(Global.main.ToolControllerBehaviour.CurrentTool is DragTool)))
+            {
+                SelectionController.Main.ClearSelection();
+                if (emptyClearClick && !fire && !del && !repeat)
+                    return;
+            }
             if (mode >= 0)
             {
                 WireInput(mouse, id, index);
@@ -1023,7 +1109,16 @@ namespace PlayLink
         static void ClearContextWire()
         {
             if (IsReplica)
+            {
                 Main.contextWire = 0;
+                var es = Global.main ? Global.main.eventSystem : UnityEngine.EventSystems.EventSystem.current;
+                var cm = Global.main && Global.main.ToolControllerBehaviour
+                             ? Global.main.ToolControllerBehaviour.contextMenu
+                             : null;
+                if (es && cm && es.currentSelectedGameObject &&
+                    es.currentSelectedGameObject.transform.IsChildOf(cm.transform))
+                    es.SetSelectedGameObject(null);
+            }
         }
         static void PatchDialogs(Harmony patch)
         {
@@ -1582,14 +1677,22 @@ namespace PlayLink
         {
             ++gesture;
             var selection = SelectionController.Main.SelectedObjects;
-            sendingGroup = selection.Count >= 2 && selection.Count <= 2048;
+            int valid = 0;
+            for (int k = 0; k < selection.Count; k++)
+            {
+                var p = selection[k];
+                if (p && p.gameObject.activeInHierarchy && !p.isDisintegrated && Identify(p, out _, out _))
+                    valid++;
+            }
+            sendingGroup = valid >= 2 && valid <= 2048;
             if (!sendingGroup)
                 return;
             Send(DragSet, w =>
                           {
                               w.Write(gesture);
                               foreach (var p in selection)
-                                  if (Identify(p, out var key, out var i))
+                                  if (p && p.gameObject.activeInHierarchy && !p.isDisintegrated &&
+                                      Identify(p, out var key, out var i))
                                   {
                                       w.Write(key);
                                       w.Write(i);
@@ -1658,7 +1761,8 @@ namespace PlayLink
             peer.dragGroup.Count > 0;
         void MoveGroup(int peerId, Rigidbody2D primary, Vector2 goal, float rotation)
         {
-            if (!peers.TryGetValue(peerId, out var peer) || !peer.dragGroup.Contains(primary))
+            if (!peers.TryGetValue(peerId, out var peer) || peer.groupGesture != activeGesture ||
+                !peer.dragGroup.Contains(primary))
                 return;
             var q = Quaternion.Euler(0, 0, rotation);
             foreach (var b in peer.dragGroup)

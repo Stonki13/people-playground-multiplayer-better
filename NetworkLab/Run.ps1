@@ -94,9 +94,9 @@ if($Scenario -contains 'world'){
         if(!($logs["world/$role"] -like 'LAB parity parts=2 wires=1 blasts=1 env=True')){$problems+="Guest paste, blast or weather mismatch on $role"}
     }
     $hotfixGuest=$results | Where-Object {$_ -like 'LAB hotfix *'}
-    if(!$hotfixGuest -or $hotfixGuest -notmatch 'wallStay=True stretchStay=True slowSmooth=True wallPinOK=True goreOK=True laserOK=True motorOK=True debrisOK=True debrisDragOK=True shatterOK=True metronomeOK=True'){$problems+="Hotfix check failed on guest: $hotfixGuest"}
+    if(!$hotfixGuest -or $hotfixGuest -notmatch 'wallStay=True stretchStay=True slowSmooth=True wallPinOK=True goreOK=True laserOK=True motorOK=True debrisOK=True debrisDragOK=True shatterOK=True metronomeOK=True pauseSingleOK=True selectionOK=True'){$problems+="Hotfix check failed on guest: $hotfixGuest"}
     $hotfixHost=$logs['world/host'] | Where-Object {$_ -like 'LAB hotfix *'}
-    if(!$hotfixHost -or $hotfixHost -notmatch 'wallStay=True stretchStay=True slowSmooth=True wallPinOK=True goreOK=True laserOK=True motorOK=True debrisOK=True debrisDragOK=True shatterOK=True metronomeOK=True'){$problems+="Hotfix check failed on host: $hotfixHost"}
+    if(!$hotfixHost -or $hotfixHost -notmatch 'wallStay=True stretchStay=True slowSmooth=True wallPinOK=True goreOK=True laserOK=True motorOK=True debrisOK=True debrisDragOK=True shatterOK=True metronomeOK=True pauseSingleOK=True selectionOK=True'){$problems+="Hotfix check failed on host: $hotfixHost"}
     $state=$results | Where-Object {$_ -like 'LAB world *'}
     if(!$state -or (Read-Number $state 'differs') -ne 0 -or (Read-Number $state 'wounds') -lt 1){$problems+='Worlds differ'}
     else{foreach($field in 'position','angle','health','wound'){if((Read-Number $state $field) -gt $(if($field -eq 'health'){0.1}else{0.01})){$problems+="Worlds differ in $field"}}}

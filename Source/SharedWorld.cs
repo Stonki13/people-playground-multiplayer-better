@@ -120,8 +120,11 @@ namespace PlayLink
         {
             if (!IsReplica || !__instance.CurrentTool)
                 return;
+            Main.CancelBoxSelection();
             Main.intent = Main.startId = -1;
             Main.mode = Array.IndexOf(Tools, __instance.CurrentTool.GetType());
+            if (Main.mode >= 0 || !(__instance.CurrentTool is DragTool))
+                SelectionController.Main?.ClearSelection();
         }
         static bool MenuStopsClock(Global game) => !Online && game.GetPausedMenu();
         static float GameSpeed(float speed) => IsReplica ? (Main.remotePaused ? 0 : Main.remoteSpeed) : speed;

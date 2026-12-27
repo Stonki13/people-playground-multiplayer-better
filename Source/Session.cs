@@ -8,10 +8,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.1.3.0")]
+[assembly:System.Reflection.AssemblyVersion("3.1.4.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.1.3")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.1.4")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -1513,6 +1513,9 @@ namespace PlayLink
                     {
                         if (i < x.bodies.Length)
                         {
+                            if (i < x.parts.Length && x.parts[i] && SelectionController.Main != null &&
+                                SelectionController.Main.SelectedObjects.Contains(x.parts[i]))
+                                SelectionController.Main.Deselect(x.parts[i]);
                             x.removed[i] = true;
                             if (x.bodies[i])
                                 Destroy(x.bodies[i].gameObject);
@@ -1771,6 +1774,11 @@ namespace PlayLink
                         if (!items.TryGetValue(id, out var removed))
                             return;
                         var root = removed.root;
+                        if (SelectionController.Main != null && removed.parts != null)
+                            for (int i = 0; i < removed.parts.Length; i++)
+                                if (removed.parts[i] &&
+                                    SelectionController.Main.SelectedObjects.Contains(removed.parts[i]))
+                                    SelectionController.Main.Deselect(removed.parts[i]);
                         UnregisterItemParts(removed, id);
                         if (root)
                             ids.Remove(root);
@@ -1973,6 +1981,8 @@ namespace PlayLink
             if (!focused)
             {
                 intent = startId = -1;
+                if (Guest)
+                    CancelBoxSelection();
                 StopGuestDriveInput();
                 if (started && Global.main)
                     SendPointer(Global.main.MousePosition, Away, -1, 0, true);
@@ -2046,6 +2056,8 @@ namespace PlayLink
             {
                 if (over)
                 {
+                    if (Guest)
+                        CancelBoxSelection();
                     Global.main.AddUiBlocker();
                     blockedGlobal = Global.main;
                 }
