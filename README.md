@@ -1,6 +1,6 @@
 # People Playground Multiplayer Better
 
-**PlayLink 3.2.1** is an unofficial up-to-12-player co-op mod for People Playground on Windows x64. One player hosts the physics simulation. Up to 11 friends can join, drag objects, fire weapons, drive vehicles, build connections, use shared Workshop mods, chat, and spawn items in the same scene.
+**PlayLink 3.2.2** is an unofficial up-to-12-player co-op mod for People Playground on Windows x64. One player hosts the physics simulation. Up to 11 friends can join, drag objects, fire weapons, drive vehicles, build connections, use shared Workshop mods, chat, and spawn items in the same scene.
 
 **[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-3.2.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
@@ -31,7 +31,9 @@ If joining fails, verify the game version, PlayLink version and Steam login. For
 
 You play as the cursor. Your local cursor stays unchanged. Every connected player gets a distinct cursor color with their Steam name (LAN uses role labels) in **both the Main Menu and in-game**. Click rings, tool labels and edge arrows show what each player is doing, even when your cameras differ. F4 reopens the lobby panel. All players should use matching versions.
 
-Cursor updates run independently of the world stream (up to 120 Hz on LAN, 65 Hz on Steam, falling back to 30 Hz when congested), up to 133 Hz while actively dragging. On Steam (`SteamNetworkingSockets`), button transitions use reliable no-nagle messages and motion uses unreliable no-delay samples. Every sample includes the current grab target. A release, loss of focus or 450 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
+Cursor updates run independently of the world stream (up to 120 Hz on LAN, 65 Hz on Steam, falling back to 30 Hz when congested), up to 133 Hz while actively dragging. On Steam (`SteamNetworkingSockets`), button transitions use reliable no-nagle messages and motion uses unreliable no-delay samples. Every sample includes the current grab target. A release, loss of focus or 850 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
+
+Physics snapshots use unreliable sequenced ACK-delta frames (`StateU` / `StateAck`) over `SteamNetworkingSockets` (no `NoDelay` drops), automatically upgrading keyframes, wire changes, stalled ACKs, and `> 4 KB` bursts to reliable `State` with backpressure. In Pause mode, dragging previews instantly at 0 ms locally. In heavy scenes (`> 120` physics bodies), PlayLink scales wire resend intervals and filters resting-body micro-jitter (while keeping actively dragged items at full precision and running exact reconciliation every `0.5 s`).
 
 The guest shows the world slightly late, by 12 to 120 ms beyond the network delay, depending on how unevenly packets arrive. When the host's frame rate drops, the buffer grows with it so that motion slows down evenly instead of freezing between frames. That buffer keeps motion continuous on a poor connection. After a stall the guest plays the missed motion back quickly instead of teleporting. Clicks that arrive together are queued and run in order.
 
@@ -55,10 +57,10 @@ Both players use their usual input bindings. The host simulates physics and hold
 ## Scope and testing
 
 - This release targets ordinary unlocked vanilla items. Modded content, custom tools, arbitrary machine state, specialty weapons and exact particles, blood, lighting and audio are outside the verified set. Replicas may differ visually. Save on the host.
-- Limits are 1024 tracked objects, 2048 visible wires, 128 live launcher projectiles and 256 KiB per frame. Complex builds can reach the frame limit first. If a session loses sync, reconnect from an empty map.
-- Tested with two local game processes: spawning, dragging, deletion, gunfire and impacts, ten wire types, cutting and flipped contraption pastes. The Steam login and private lobby were tested live.
+- Limits are 1024 tracked objects, 2048 visible wires, 128 live launcher projectiles and 500 KiB per frame. Complex builds can reach the frame limit first. If a session loses sync, reconnect from an empty map.
+- Tested with two local game processes: spawning, dragging, deletion, gunfire and impacts, ten wire types, cutting and flipped contraption pastes. Live two-account Steam SDR sessions have also been tested and feel responsive on normal scenes.
 - `NetworkLab` repeats those sessions with simulated round trips of about 80, 180 and 300 ms, jitter, 2 to 12% packet loss and 670 ms outages. It then pauses the host and compares every body, limb, wound, flame, wire and shot count on both sides.
-- A two-account internet session remains unverified. The lab and the in-memory transport tests do not exercise Valve's network.
+- Because physics remain host-authoritative inside Unity's Box2D engine, very large scenes with many active physics bodies can still feel delayed for clients (not the host). **Tip:** on huge contraptions, lowering **Physics Iterations** in the host's settings (e.g., `32 -> 16`) noticeably improves host tick rate and client smoothness.
 - Play with trusted friends. Unless restricted by host permissions, guests can remove objects and change your scene. Back up important contraptions. A Steam lobby is private and supports up to 12 members.
 
 ## Installation details
