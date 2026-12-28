@@ -186,7 +186,7 @@ namespace PlayLink
             }
             LocalName = CleanName(displayName ?? steamName, Host ? "Host" : "Guest");
             hostName = Host ? LocalName : "Host";
-            version = "PL11|" + gameVersion;
+            version = "PL12|" + gameVersion;
             deadline = Time.realtimeSinceStartup + 45;
             Status = Host ? "Creating Steam lobby" : "Joining Steam lobby";
             Open(id);
@@ -289,17 +289,25 @@ namespace PlayLink
             }
         }
 
-        bool PacketTo(Connection conn, byte[] body, bool fast = false)
+        Result PacketToResult(Connection conn, byte[] body, SendType flags)
         {
             if (stopped || conn.Id == 0)
-                return false;
+                return Result.NoConnection;
             var data = new byte[body.Length + 8];
             BitConverter.GetBytes((ulong)lobby.Id).CopyTo(data, 0);
             Buffer.BlockCopy(body, 0, data, 8, body.Length);
-            SendType flags = fast ? (SendType.Unreliable | SendType.NoDelay | SendType.NoNagle)
-                                  : (SendType.Reliable | SendType.NoNagle);
-            return conn.SendMessage(data, flags, 0) == Result.OK;
+            return conn.SendMessage(data, flags, 0);
         }
+        bool PacketTo(Connection conn, byte[] body, bool fast = false)
+        {
+            SendType flags = fast ? FastFlags(body[0]) : (SendType.Reliable | SendType.NoNagle);
+            return PacketToResult(conn, body, flags) == Result.OK;
+        }
+        static SendType FastFlags(byte op) => (op == 49 || op == 50)
+                                                  ? (SendType.Unreliable | SendType.NoNagle)
+                                                  : (SendType.Unreliable | SendType.NoDelay | SendType.NoNagle);
+        static bool IsTransientSendError(Result res) =>
+            res == Result.LimitExceeded || res == Result.Busy || res == Result.Ignored;
         bool IsUnreliableOp(byte op, bool transient) => transient && (op == 4 || op == 5 || op == 49 || op == 50);
 
         void SteamSendAll(byte[] bytes, bool transient)
@@ -310,14 +318,17 @@ namespace PlayLink
                     return;
                 if (IsUnreliableOp(bytes[0], transient))
                 {
-                    PacketTo(client.Connection, bytes, true);
+                    PacketToResult(client.Connection, bytes, FastFlags(bytes[0]));
                     return;
                 }
                 if (transient && outstanding >= 8)
                     return;
-                if (!PacketTo(client.Connection, bytes, false))
+                Result res = PacketToResult(client.Connection, bytes, SendType.Reliable | SendType.NoNagle);
+                if (res != Result.OK)
                 {
-                    Fail("Steam send failed");
+                    if (transient && IsTransientSendError(res))
+                        return;
+                    Fail("Steam send failed (" + res + ")");
                     return;
                 }
                 if (bytes[0] == 3)
@@ -379,14 +390,17 @@ namespace PlayLink
                 return;
             if (IsUnreliableOp(bytes[0], transient))
             {
-                PacketTo(p.connection, bytes, true);
+                PacketToResult(p.connection, bytes, FastFlags(bytes[0]));
                 return;
             }
             if (transient && p.outstanding >= 8)
                 return;
-            if (!PacketTo(p.connection, bytes, false))
+            Result res = PacketToResult(p.connection, bytes, SendType.Reliable | SendType.NoNagle);
+            if (res != Result.OK)
             {
-                CloseSteamPeer(p, true, "Steam send failed");
+                if (transient && IsTransientSendError(res))
+                    return;
+                CloseSteamPeer(p, true, "Steam send failed (" + res + ")");
                 return;
             }
             if (bytes[0] == 3)
@@ -455,6 +469,8 @@ namespace PlayLink
             }
             if (op == 3)
                 PacketTo(p.connection, new[] { Ack }, false);
+            if (inbox.Count >= 1024 && (op == 4 || op == 5 || op == 49 || op == 50))
+                return;
             if (inbox.Count >= 2048)
             {
                 CloseSteamPeer(p, true, "Steam queue full");
@@ -504,6 +520,8 @@ namespace PlayLink
             }
             if (op == 3 && client != null)
                 PacketTo(client.Connection, new[] { Ack }, false);
+            if (inbox.Count >= 256 && (op == 4 || op == 5 || op == 49 || op == 50))
+                return;
             if (inbox.Count >= 512)
             {
                 Fail("Steam queue full");
@@ -660,6 +678,8 @@ namespace PlayLink
                     else
                         conn.Close(false, 0, "Disconnected");
                 }
+                if (!SteamClient.IsValid)
+                    return;
                 socket.Receive(256, false);
 
                 // Check per-peer timeouts, lobby membership, and poll ping.
@@ -743,6 +763,8 @@ namespace PlayLink
                         }
                     }
                 }
+                if (!SteamClient.IsValid)
+                    return;
                 client.Receive(256, false);
                 if (stopped)
                     return;

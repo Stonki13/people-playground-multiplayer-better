@@ -930,10 +930,10 @@ namespace PlayLink
             }
         }
 
-        void ReadWires(BinaryReader r)
+        bool ReadWires(BinaryReader r)
         {
             if (!r.ReadBoolean())
-                return;
+                return false;
             // 1. WireBehaviour entries
             var stale = new HashSet<int>(lines.Keys);
             int count = r.ReadInt32();
@@ -974,7 +974,7 @@ namespace PlayLink
             }
 
             if (r.BaseStream.Position >= r.BaseStream.Length)
-                return;
+                return true;
 
             // 2. LinkDeviceBehaviour entries (PhaseLink, ActivationLink)
             var staleDev = new HashSet<int>(deviceLines.Keys);
@@ -1096,7 +1096,7 @@ namespace PlayLink
             }
 
             if (r.BaseStream.Position >= r.BaseStream.Length)
-                return;
+                return true;
 
             // 3. PinBehaviour entries
             var stalePins = new HashSet<int>(pinVisuals.Keys);
@@ -1149,7 +1149,7 @@ namespace PlayLink
             }
 
             if (r.BaseStream.Position >= r.BaseStream.Length)
-                return;
+                return true;
 
             // 4. SerpentineBeltBehaviour entries
             var staleBelts = new HashSet<int>(beltLines.Keys);
@@ -1204,6 +1204,7 @@ namespace PlayLink
                 beltLines.Remove(id);
                 beltPaths.Remove(id);
             }
+            return true;
         }
 
         internal void RequestWire(int type, int a, int ai, Vector2 anchor, int b, int bi, Vector2 other)

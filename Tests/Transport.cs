@@ -84,7 +84,13 @@ namespace Steamworks
     public enum Result
     {
         OK = 1,
-        Fail = 2
+        Fail = 2,
+        NoConnection = 3,
+        InvalidParam = 8,
+        Busy = 10,
+        InvalidState = 11,
+        LimitExceeded = 25,
+        Ignored = 41
     }
     public readonly record struct SteamId(ulong Value)
     {
@@ -186,6 +192,7 @@ namespace Steamworks
         public static readonly List<SendType> SentFlags = new();
         public static readonly List<uint> ClosedIds = new();
         public static readonly List<uint> AcceptedIds = new();
+        public static Result NextSendResult = Result.OK;
 
         public static void Reset()
         {
@@ -196,6 +203,7 @@ namespace Steamworks
             SentFlags.Clear();
             ClosedIds.Clear();
             AcceptedIds.Clear();
+            NextSendResult = Result.OK;
         }
         public static SocketManager CreateRelaySocket(int virtualport, ISocketManager iface)
         {
@@ -271,6 +279,12 @@ namespace Steamworks
         }
         public static Result Send(uint id, byte[] data, SendType flags)
         {
+            if (NextSendResult != Result.OK)
+            {
+                var r = NextSendResult;
+                NextSendResult = Result.OK;
+                return r;
+            }
             if (!channels.TryGetValue(id, out var ch) || ch.Closed)
                 return Result.Fail;
             SentFlags.Add(flags);
@@ -497,7 +511,9 @@ class Check
         host.SendTo(g2.LocalPeerId, new byte[] { 3, 77 }, true);
         Assert(SteamNetworkingSockets.SentFlags.Contains(SendType.Unreliable | SendType.NoDelay |
                                                          SendType.NoNagle),
-               "cursor/pointer/stateu/stateack use unreliable nodelay");
+               "cursor/pointer use unreliable nodelay");
+        Assert(SteamNetworkingSockets.SentFlags.Contains(SendType.Unreliable | SendType.NoNagle),
+               "StateU/StateAck use unreliable without nodelay");
         Assert(SteamNetworkingSockets.SentFlags.Contains(SendType.Reliable | SendType.NoNagle),
                "events and snapshots use reliable nonagle");
         Assert(host.IsPeerCongested(g1.LocalPeerId) && !host.IsPeerCongested(g2.LocalPeerId),
@@ -528,6 +544,31 @@ class Check
         host.SendTo(g1.LocalPeerId, new byte[] { 3, 50 }, true);
         SteamClient.SteamId = 2; g1.Pump();
         Assert(g1.Receive(out var f) && f[1] == 50, "ACK resumes snapshots");
+
+        // Verify transient LimitExceeded skips snapshot without disconnecting peer, while NoConnection closes.
+        int g1Id = g1.LocalPeerId;
+        SteamNetworkingSockets.NextSendResult = Result.LimitExceeded;
+        host.SendTo(g1Id, new byte[] { 3, 51 }, true);
+        Assert(host.Peers().Any(p => p.Id == g1Id), "transient LimitExceeded does not disconnect peer");
+        using (var gDrop = new Link())
+        {
+            Lobby.ActiveMembers.Add(new Friend(6, "DropMe"));
+            SteamClient.SteamId = 6;
+            gDrop.OpenSteam(99, "1.28.81", "DropMe");
+            PumpAll(host, (2, g1), (3, g2), (4, g3), (6, gDrop));
+            PumpAll(host, (2, g1), (3, g2), (4, g3), (6, gDrop));
+            DrainAll(host); DrainAll(gDrop);
+            int dropId = gDrop.LocalPeerId;
+            Assert(host.Peers().Any(p => p.Id == dropId), "drop guest connected");
+            SteamNetworkingSockets.NextSendResult = Result.NoConnection;
+            host.SendTo(dropId, new byte[] { 3, 52 }, true);
+            Assert(!host.Peers().Any(p => p.Id == dropId), "NoConnection disconnects peer");
+            Lobby.ActiveMembers.RemoveAll(fr => fr.Id == 6);
+            SteamClient.SteamId = 1; host.Pump();
+            DrainAll(host);
+            while (host.DequeuePeerJoined(out _)) { }
+            while (host.DequeuePeerLeft(out _)) { }
+        }
 
         // Verify opcodes 35..42 and KeepAlive preventing 20s timeout.
         host.SendTo(g1.LocalPeerId, new byte[] { 35, 1, 0, 0, 0 });

@@ -9,16 +9,16 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.2.0.0")]
+[assembly:System.Reflection.AssemblyVersion("3.2.1.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.2.0")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.2.1")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
         internal const int MaxWorldItems = 1024;
         const byte PasteChunk = 48, StateU = 49, StateAck = 50;
-        const int SnapRingSize = 64;
+        const int SnapRingSize = 128, MaxUnreliableStateBytes = 4096;
         internal Link link;
         struct BodySnap
         {
@@ -85,6 +85,8 @@ namespace PlayLink
             public readonly Queue<byte[]> commands = new Queue<byte[]>();
             public bool warnedBusy;
             public uint ackSeq;
+            public float lastAckAt;
+            public float lastFallbackAt;
             public uint lastKeyframeSeq;
             public int lastKeyframeHash;
             public float lastKeyframeAt;
@@ -131,7 +133,10 @@ namespace PlayLink
                     {
                         uint ack = BitConverter.ToUInt32(frame, 1);
                         if (ack != 0 && (ackPeer.ackSeq == 0 || Link.Newer(ack, ackPeer.ackSeq)))
+                        {
                             ackPeer.ackSeq = ack;
+                            ackPeer.lastAckAt = Time.unscaledTime;
+                        }
                     }
                     return;
                 }
@@ -810,6 +815,8 @@ namespace PlayLink
                 link.SendTo(peerId, kfFrame, false);
                 var joinedPeer = GetPeer(peerId);
                 joinedPeer.ackSeq = 0;
+                joinedPeer.lastAckAt = Time.unscaledTime;
+                joinedPeer.lastFallbackAt = 0f;
                 joinedPeer.lastKeyframeSeq = kfSnap.seq;
                 joinedPeer.lastKeyframeHash = kfSnap.itemSetHash;
                 joinedPeer.lastKeyframeAt = Time.unscaledTime;
@@ -893,7 +900,7 @@ namespace PlayLink
             public int itemSetHash;
             public readonly Dictionary<int, ItemSnap> items = new Dictionary<int, ItemSnap>();
         }
-        uint snapshotSeq, latestGuestSeq;
+        uint snapshotSeq, latestGuestSeq, latestGuestWireSeq;
         readonly WorldSnap[] snapRing = new WorldSnap[SnapRingSize];
         readonly uint[] guestRingSeqs = new uint[SnapRingSize];
         readonly Dictionary<int, Vector3[]>[] guestRingPoses =
@@ -901,6 +908,7 @@ namespace PlayLink
         readonly Dictionary<ulong, byte[]> tickFrameCache = new Dictionary<ulong, byte[]>();
         readonly Dictionary<ulong, int> tickChangedCache = new Dictionary<ulong, int>();
         readonly List<PeerState> readyPeerBuf = new List<PeerState>(12);
+        readonly List<ulong> readyPeerKeys = new List<ulong>(12);
         int lastSnapshotBytes;
         int lastDeltaChangedItems;
         int lastBroadcastMissileSig;
@@ -1032,18 +1040,22 @@ namespace PlayLink
                 p.commands.Clear();
                 p.warnedBusy = false;
                 p.ackSeq = 0;
+                p.lastAckAt = 0f;
+                p.lastFallbackAt = 0f;
                 p.lastKeyframeSeq = 0;
                 p.lastKeyframeHash = 0;
                 p.lastKeyframeAt = 0f;
             }
             snapshotSeq = 0;
             latestGuestSeq = 0;
+            latestGuestWireSeq = 0;
             Array.Clear(snapRing, 0, snapRing.Length);
             Array.Clear(guestRingSeqs, 0, guestRingSeqs.Length);
             Array.Clear(guestRingPoses, 0, guestRingPoses.Length);
             tickFrameCache.Clear();
             tickChangedCache.Clear();
             readyPeerBuf.Clear();
+            readyPeerKeys.Clear();
             ResetGuestDrive();
             ClearTimeline();
             started = false;
@@ -1813,6 +1825,7 @@ namespace PlayLink
                                 (hasAnyWires && now >= nextWireSnapshotAt);
             var allPeers = link.Peers();
             readyPeerBuf.Clear();
+            readyPeerKeys.Clear();
             bool allReady = allPeers.Length > 0;
             for (int i = 0; i < allPeers.Length; i++)
             {
@@ -1832,6 +1845,8 @@ namespace PlayLink
             for (int i = 0; i < readyPeerBuf.Count; i++)
             {
                 var p = readyPeerBuf[i];
+                if (p.lastAckAt <= 0f)
+                    p.lastAckAt = now;
                 WorldSnap baseSnap = null;
                 if (p.ackSeq != 0)
                 {
@@ -1840,15 +1855,20 @@ namespace PlayLink
                         baseSnap = cand;
                 }
                 if (baseSnap == null && p.lastKeyframeSeq != 0 &&
-                    p.lastKeyframeHash == cur.itemSetHash && now - p.lastKeyframeAt < 0.25f)
+                    p.lastKeyframeHash == cur.itemSetHash && now - p.lastKeyframeAt < 1.0f)
                 {
                     var kf = snapRing[p.lastKeyframeSeq % SnapRingSize];
                     if (kf != null && kf.seq == p.lastKeyframeSeq)
                         baseSnap = kf;
                 }
-                byte op = (baseSnap == null || needReliableWires) ? State : StateU;
+                bool ackStalled = baseSnap != null && (now - p.lastAckAt > 0.6f) &&
+                                  (now - p.lastFallbackAt > 0.6f);
+                byte op = (baseSnap == null || needReliableWires || ackStalled) ? State : StateU;
+                if (ackStalled)
+                    p.lastFallbackAt = now;
                 uint bSeq = baseSnap != null ? baseSnap.seq : 0u;
                 ulong key = ((ulong)op << 32) | bSeq;
+                readyPeerKeys.Add(key);
                 if (i == 0)
                     firstKey = key;
                 else if (key != firstKey)
@@ -1862,6 +1882,8 @@ namespace PlayLink
                 if (!tickFrameCache.TryGetValue(key, out var pkt))
                 {
                     pkt = BuildStateFrame(op, cur, baseSnap, includeWires, out int chg);
+                    if (op == StateU && pkt.Length > MaxUnreliableStateBytes)
+                        pkt[0] = State;
                     tickFrameCache[key] = pkt;
                     tickChangedCache[key] = chg;
                 }
@@ -1869,13 +1891,12 @@ namespace PlayLink
                     maxChanged = tickChangedCache[key];
                 lastSize = pkt.Length;
                 if (!sameKey)
-                    link.SendTo(p.id, pkt, op == StateU);
+                    link.SendTo(p.id, pkt, true);
             }
             if (sameKey)
             {
-                byte op = (byte)(firstKey >> 32);
                 var pkt = tickFrameCache[firstKey];
-                link.Send(pkt, op == StateU);
+                link.Send(pkt, true);
                 lastSize = pkt.Length;
                 if (readyPeerBuf.Count > 1)
                 {
@@ -1887,32 +1908,16 @@ namespace PlayLink
                 // Ensure the first peer(s) seen while sameKey was still true also receive their packet.
                 for (int i = 0; i < readyPeerBuf.Count; i++)
                 {
-                    var p = readyPeerBuf[i];
-                    WorldSnap baseSnap = null;
-                    if (p.ackSeq != 0)
-                    {
-                        var cand = snapRing[p.ackSeq % SnapRingSize];
-                        if (cand != null && cand.seq == p.ackSeq && cand.itemSetHash == cur.itemSetHash)
-                            baseSnap = cand;
-                    }
-                    if (baseSnap == null && p.lastKeyframeSeq != 0 &&
-                        p.lastKeyframeHash == cur.itemSetHash && now - p.lastKeyframeAt < 0.25f)
-                    {
-                        var kf = snapRing[p.lastKeyframeSeq % SnapRingSize];
-                        if (kf != null && kf.seq == p.lastKeyframeSeq)
-                            baseSnap = kf;
-                    }
-                    byte op = (baseSnap == null || needReliableWires) ? State : StateU;
-                    ulong key = ((ulong)op << 32) | (baseSnap != null ? baseSnap.seq : 0u);
-                    if (key == firstKey)
-                        link.SendTo(p.id, tickFrameCache[key], op == StateU);
+                    if (readyPeerKeys[i] == firstKey)
+                        link.SendTo(readyPeerBuf[i].id, tickFrameCache[firstKey], true);
                     else
                         break;
                 }
             }
             lastSnapshotBytes = lastSize;
             lastDeltaChangedItems = maxChanged;
-            lastBroadcastMissileSig = missileSig;
+            if (!link.SteamCongested)
+                lastBroadcastMissileSig = missileSig;
             if (includeWires)
             {
                 forceFullWires = false;
@@ -2111,11 +2116,17 @@ namespace PlayLink
             var frame = BeginFrame(r);
             if (frame == null)
             {
-                if (!unreliable)
-                    ReadWires(r);
+                if (!unreliable && (latestGuestWireSeq == 0 || Link.Newer(seq, latestGuestWireSeq)))
+                {
+                    if (ReadWires(r))
+                        latestGuestWireSeq = seq;
+                }
+                if (latestGuestSeq != 0)
+                    Send(StateAck, w => w.Write(latestGuestSeq), true);
                 return;
             }
-            ReadWires(r);
+            if (ReadWires(r) && (latestGuestWireSeq == 0 || Link.Newer(seq, latestGuestWireSeq)))
+                latestGuestWireSeq = seq;
             ReadMissiles(r, frame);
             ReadWorld(r);
             byte stateFlags = r.ReadByte();
@@ -2700,12 +2711,7 @@ namespace PlayLink
                     return;
                 GroupGrab();
                 grabAngle = target.transform.eulerAngles.z;
-                Vector2 unpredGrabPoint = (id == dragPredItem && dragPredOffset.sqrMagnitude > 1e-8f)
-                                              ? (p - dragPredOffset)
-                                              : p;
-                grabOffset =
-                    Vector2.ClampMagnitude((Vector2)target.transform.InverseTransformPoint(unpredGrabPoint),
-                                           50f);
+                grabOffset = Vector2.ClampMagnitude((Vector2)target.transform.InverseTransformPoint(p), 50f);
                 rotRamp = 1f;
                 controlRot = false;
                 intent = id;

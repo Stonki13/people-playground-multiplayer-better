@@ -336,7 +336,7 @@ namespace PlayLink
             Code = ip + "/" + (host ? Guid.NewGuid().ToString("N") : parts[1]);
             if (host)
             {
-                var helloPrefix = Encoding.UTF8.GetBytes("PL11|" + Code + "|" + version + "|");
+                var helloPrefix = Encoding.UTF8.GetBytes("PL12|" + Code + "|" + version + "|");
                 server = new TcpListener(ip, Port);
                 server.Start(MaxPlayers);
                 Status = "Waiting for players";
@@ -344,7 +344,7 @@ namespace PlayLink
             }
             else
             {
-                var hello = Encoding.UTF8.GetBytes("PL11|" + Code + "|" + version + "|" + LocalName);
+                var hello = Encoding.UTF8.GetBytes("PL12|" + Code + "|" + version + "|" + LocalName);
                 Run(() => GuestLoop(ip, hello));
             }
         }
