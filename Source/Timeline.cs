@@ -19,6 +19,7 @@ namespace PlayLink
         bool hasLast;
         float offset, lastHostTime, avgInterval = Usual, delay = MinDelay + Cushion,
                                     averageFrame = Usual;
+        public bool Dragging;
         public bool Started { get; private set; }
         public float Head { get; private set; }
         public float Delay => delay;
@@ -55,9 +56,12 @@ namespace PlayLink
             Array.Copy(wait, sorted, count);
             Array.Sort(sorted, 0, count);
             float needed = sorted[(count - 1) * 95 / 100] - offset + Cushion;
-            float targetDelay =
-                Mathf.Clamp(needed, MinDelay, Most + 1.5f * Mathf.Max(0, avgInterval - Usual));
-            delay = !Started || targetDelay >= delay ? targetDelay : Mathf.Lerp(delay, targetDelay, .12f);
+            float maxDelay = Dragging ? (0.055f + 1.0f * Mathf.Max(0, avgInterval - Usual))
+                                      : (Most + 1.35f * Mathf.Max(0, avgInterval - Usual));
+            float targetDelay = Mathf.Clamp(needed, MinDelay, maxDelay);
+            delay = !Started || targetDelay >= delay
+                        ? targetDelay
+                        : Mathf.Lerp(delay, targetDelay, Dragging ? .24f : .12f);
             if (Started)
                 return;
             Started = true;
@@ -72,7 +76,7 @@ namespace PlayLink
             // velocity; outside it, correct gently through playback speed.
             float rate = 1f;
             if (error > .004f)
-                rate = 1f + Mathf.Min((error - .004f) * 4f, 2f);
+                rate = 1f + Mathf.Min((error - .004f) * 4.5f, 1.5f);
             else if (error < -.004f)
                 rate = Mathf.Max(1f + (error + .004f) * 4f, .7f);
             // A single long render frame during catch-up must not spend the entire queued delay.
@@ -105,6 +109,7 @@ namespace PlayLink
                 return null;
             var frame = new Frame { time = time };
             timeline.Add(frame);
+            playback.Dragging = intent >= 0;
             playback.Arrived(time, Time.unscaledTime);
             return frame;
         }

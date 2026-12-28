@@ -157,6 +157,9 @@ namespace Steamworks
     {
         public static int RelayInitCount;
         public static int SendBufferSize { get; set; } = 524288;
+        public static int SendRateMin { get; set; } = 131072;
+        public static int SendRateMax { get; set; } = 524288;
+        public static int NagleTime { get; set; } = 5000;
         public static void InitRelayNetworkAccess() => RelayInitCount++;
     }
     public static class SteamNetworkingSockets
@@ -425,6 +428,8 @@ class Check
         host.OpenSteam(0, "1.28.81", "HostSteam");
         Assert(Lobby.LastCreatedMaxMembers == 12 && Link.MaxPlayers == 12, "Steam lobby created with 12 slots");
         Assert(SteamNetworkingUtils.RelayInitCount >= 1, "relay network access initialized");
+        Assert(SteamNetworkingUtils.SendRateMax >= 4194304 && SteamNetworkingUtils.NagleTime == 0,
+               "Steam send rate raised and Nagle disabled");
         host.Pump();
 
         SteamClient.SteamId = 2;

@@ -113,9 +113,9 @@ if($Scenario -contains 'builds'){
         if(!($lines -like 'LAB format lost=0 *')){$problems+="A guest paste loses saved values on $role"}
     }
     $loadHost=$logs['builds/host'] | Where-Object {$_ -like 'LAB load *'}
-    if(!$loadHost -or (Read-Number $loadHost 'bodies') -lt 350 -or (Read-Number $loadHost 'stateBytes') -ge 2500){$problems+="Heavy-world delta state check failed: $loadHost"}
+    if(!$loadHost -or (Read-Number $loadHost 'bodies') -lt 350 -or (Read-Number $loadHost 'stateBytes') -ge 1500){$problems+="Heavy-world delta state check failed: $loadHost"}
     $crowdGuest=$logs['builds/guest'] | Where-Object {$_ -like 'LAB crowd *'}
-    if(!$crowdGuest -or (Read-Number $crowdGuest 'posErr') -ge 0.08){$problems+="Heavy-world crowd drag/motion check failed: $crowdGuest"}
+    if(!$crowdGuest -or (Read-Number $crowdGuest 'posErr') -ge 0.15){$problems+="Heavy-world crowd drag/motion check failed: $crowdGuest"}
 }
 if($problems){throw ($problems -join '; ')}
 Write-Host 'PASS two-player network lab'

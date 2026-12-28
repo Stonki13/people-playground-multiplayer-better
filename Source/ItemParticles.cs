@@ -106,6 +106,7 @@ namespace PlayLink
             public MetronomeBehaviour[] metronomes;
             public DamagableMachineryBehaviour[] machinery;
             public bool initialized;
+            public bool hasAnyFx;
         }
 
         readonly Dictionary<int, ItemFxCache> itemFxCaches = new Dictionary<int, ItemFxCache>();
@@ -1882,6 +1883,20 @@ namespace PlayLink
             cache.lightSpriteStates = new byte[cache.lightSprites.Length];
             cache.flareStates = new bool[cache.flares.Length];
             cache.jetStates = new byte[cache.jets.Length];
+            cache.hasAnyFx = cache.systems.Length > 0 || cache.trails.Length > 0 ||
+                             cache.lights.Length > 0 || cache.lightSprites.Length > 0 ||
+                             cache.lines.Length > 0 || cache.flares.Length > 0 ||
+                             cache.jets.Length > 0 || cache.lasers.Length > 0 ||
+                             cache.ions.Length > 0 || cache.hovers.Length > 0 ||
+                             cache.beds.Length > 0 || cache.swords.Length > 0 ||
+                             cache.teslas.Length > 0 || cache.flames.Length > 0 ||
+                             cache.lguns.Length > 0 || cache.physGuns.Length > 0 ||
+                             cache.wormStaffs.Length > 0 || cache.tempRays.Length > 0 ||
+                             cache.couplers.Length > 0 || cache.dulcs.Length > 0 ||
+                             cache.exhausts.Length > 0 || cache.chainsaws.Length > 0 ||
+                             cache.tvs.Length > 0 || cache.jukeboxes.Length > 0 ||
+                             cache.radios.Length > 0 || cache.cosmeticRots.Length > 0 ||
+                             cache.metronomes.Length > 0 || cache.machinery.Length > 0;
             return cache;
         }
 
@@ -1920,6 +1935,8 @@ namespace PlayLink
                     cache = BuildItemFxCache(item.root);
                     itemFxCaches[id] = cache;
                 }
+                if (!cache.hasAnyFx)
+                    continue;
 
                 // First pass records initial baseline without spamming packets for idle items.
                 // Only actively emitting/burning/lit components trigger an initial sync packet.

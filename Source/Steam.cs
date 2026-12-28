@@ -164,6 +164,11 @@ namespace PlayLink
             {
                 if (SteamNetworkingUtils.SendBufferSize < 2097152)
                     SteamNetworkingUtils.SendBufferSize = 2097152;
+                if (SteamNetworkingUtils.SendRateMin < 524288)
+                    SteamNetworkingUtils.SendRateMin = 524288;
+                if (SteamNetworkingUtils.SendRateMax < 4194304)
+                    SteamNetworkingUtils.SendRateMax = 4194304;
+                SteamNetworkingUtils.NagleTime = 0;
             }
             catch
             {

@@ -9,10 +9,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.1.7.0")]
+[assembly:System.Reflection.AssemblyVersion("3.1.8.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.1.7")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.1.8")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -22,7 +22,9 @@ namespace PlayLink
         struct BodySnap
         {
             public bool exists;
-            public float x, y, rot;
+            public bool hasLimb;
+            public float x, y;
+            public ushort rotQ;
             public byte mask;
             public float sx, sy, charge, burn, intensity, temp, health;
             public byte bleedByte, flowByte, intBleedByte, physFlags, limbFlags;
@@ -1397,9 +1399,10 @@ namespace PlayLink
             return new BodySnap
             {
                 exists = true,
+                hasLimb = limb != null,
                 x = Finite(pos.x),
                 y = Finite(pos.y),
-                rot = rot,
+                rotQ = (ushort)(Mathf.RoundToInt(rot * (65536f / 360f)) & 0xFFFF),
                 mask = mask,
                 sx = sx,
                 sy = sy,
@@ -1421,9 +1424,12 @@ namespace PlayLink
                 return true;
             if (!cur.exists)
                 return false;
+            int dRot = Math.Abs(cur.rotQ - prev.rotQ);
+            if (dRot > 32768)
+                dRot = 65536 - dRot;
             if (Mathf.Abs(cur.x - prev.x) > 0.0008f ||
                 Mathf.Abs(cur.y - prev.y) > 0.0008f ||
-                Mathf.Abs(Mathf.DeltaAngle(cur.rot, prev.rot)) > 0.03f)
+                dRot > 5)
                 return true;
             if (cur.mask != prev.mask)
                 return true;
@@ -1450,40 +1456,64 @@ namespace PlayLink
                 return true;
             return false;
         }
-        static void WriteBodySnap(BinaryWriter w, in BodySnap s)
+        static void WriteBodySnap(BinaryWriter w, ref BodySnap s, bool allowRelative, in BodySnap prev)
         {
-            w.Write(s.exists);
             if (!s.exists)
+            {
+                w.Write((byte)0);
                 return;
-            w.Write(s.x);
-            w.Write(s.y);
-            w.Write(s.rot);
-            w.Write(s.mask);
-            if ((s.mask & 1) != 0)
+            }
+            bool useRel = allowRelative && prev.exists &&
+                          Mathf.Abs(s.x - prev.x) < 31f && Mathf.Abs(s.y - prev.y) < 31f;
+            if (useRel)
+            {
+                short dxQ = (short)Mathf.RoundToInt((s.x - prev.x) * 1024f);
+                short dyQ = (short)Mathf.RoundToInt((s.y - prev.y) * 1024f);
+                w.Write((byte)2);
+                w.Write(dxQ);
+                w.Write(dyQ);
+                // Store exact reconstructed coordinates so Host baseline matches Guest bit-for-bit.
+                s.x = prev.x + dxQ * (1f / 1024f);
+                s.y = prev.y + dyQ * (1f / 1024f);
+            }
+            else
+            {
+                w.Write((byte)1);
+                w.Write(s.x);
+                w.Write(s.y);
+            }
+            w.Write(s.rotQ);
+            bool includeHealth = s.hasLimb && (!allowRelative || !prev.exists ||
+                                               Mathf.Abs(s.health - prev.health) > 0.01f);
+            byte wireMask = includeHealth ? s.mask : (byte)(s.mask & ~16);
+            if (!includeHealth && allowRelative && prev.exists)
+                s.health = prev.health;
+            w.Write(wireMask);
+            if ((wireMask & 1) != 0)
             {
                 w.Write(s.sx);
                 w.Write(s.sy);
             }
-            if ((s.mask & 2) != 0)
+            if ((wireMask & 2) != 0)
                 w.Write(s.charge);
-            if ((s.mask & 4) != 0)
+            if ((wireMask & 4) != 0)
             {
                 w.Write(s.burn);
                 w.Write(s.intensity);
             }
-            if ((s.mask & 8) != 0)
+            if ((wireMask & 8) != 0)
                 w.Write(s.temp);
-            if ((s.mask & 16) != 0)
+            if ((wireMask & 16) != 0)
                 w.Write(s.health);
-            if ((s.mask & 32) != 0)
+            if ((wireMask & 32) != 0)
             {
                 w.Write(s.bleedByte);
                 w.Write(s.flowByte);
                 w.Write(s.intBleedByte);
             }
-            if ((s.mask & 64) != 0)
+            if ((wireMask & 64) != 0)
                 w.Write(s.physFlags);
-            if ((s.mask & 128) != 0)
+            if ((wireMask & 128) != 0)
                 w.Write(s.limbFlags);
         }
         void WriteStatePacket(BinaryWriter w)
@@ -1586,7 +1616,7 @@ namespace PlayLink
                     for (int i = 0; i < bodyCount; i++)
                     {
                         BodySnap snap = ReadBodySnap(x, i);
-                        WriteBodySnap(w, in snap);
+                        WriteBodySnap(w, ref snap, false, default);
                         if (updateBaseline)
                             x.lastBodies[i] = snap;
                     }
@@ -1651,7 +1681,7 @@ namespace PlayLink
                     {
                         int bi = dirtyBodyIdxBuf[k];
                         w.Write((ushort)bi);
-                        WriteBodySnap(w, in scratchBodies[bi]);
+                        WriteBodySnap(w, ref scratchBodies[bi], true, in x.lastBodies[bi]);
                         x.lastBodies[bi] = scratchBodies[bi];
                     }
                     x.lastRootPos = rPos;
@@ -1677,10 +1707,18 @@ namespace PlayLink
                 lastDeltaChangedItems = liveCount;
             }
         }
-        static void SkipBody(BinaryReader r)
+        static void SkipBody(BinaryReader r, byte mode)
         {
-            Point(r);
-            Number(r);
+            if (mode == 1)
+                Point(r);
+            else if (mode == 2)
+            {
+                r.ReadInt16();
+                r.ReadInt16();
+            }
+            else
+                throw new IOException("Bad body mode");
+            r.ReadUInt16();
             byte mask = r.ReadByte();
             if ((mask & 1) != 0)
             {
@@ -1711,7 +1749,8 @@ namespace PlayLink
         }
         void ApplyBody(Item x, Vector3[] poses, int i, BinaryReader r)
         {
-            if (!r.ReadBoolean())
+            byte mode = r.ReadByte();
+            if (mode == 0)
             {
                 if (i < x.bodies.Length)
                 {
@@ -1724,8 +1763,23 @@ namespace PlayLink
                 }
                 return;
             }
-            var p = Point(r);
-            float angle = Number(r);
+            Vector2 p;
+            if (mode == 1)
+            {
+                p = Point(r);
+            }
+            else if (mode == 2)
+            {
+                short dxQ = r.ReadInt16(), dyQ = r.ReadInt16();
+                Vector2 basePos = i < poses.Length ? new Vector2(poses[i].x, poses[i].y) : Vector2.zero;
+                p = new Vector2(Finite(basePos.x + dxQ * (1f / 1024f)),
+                                Finite(basePos.y + dyQ * (1f / 1024f)));
+            }
+            else
+            {
+                throw new IOException("Bad body mode");
+            }
+            float angle = r.ReadUInt16() * (360f / 65536f);
             byte mask = r.ReadByte();
             float sx = 1f, sy = 1f;
             if ((mask & 1) != 0)
@@ -1888,8 +1942,11 @@ namespace PlayLink
                     if (itemFull)
                     {
                         for (int i = 0; i < sentBodies; i++)
-                            if (r.ReadBoolean())
-                                SkipBody(r);
+                        {
+                            byte mode = r.ReadByte();
+                            if (mode != 0)
+                                SkipBody(r, mode);
+                        }
                     }
                     else
                     {
@@ -1897,8 +1954,9 @@ namespace PlayLink
                         for (int k = 0; k < cb; k++)
                         {
                             r.ReadUInt16();
-                            if (r.ReadBoolean())
-                                SkipBody(r);
+                            byte mode = r.ReadByte();
+                            if (mode != 0)
+                                SkipBody(r, mode);
                         }
                     }
                     continue;
@@ -1917,8 +1975,11 @@ namespace PlayLink
                     if (itemFull)
                     {
                         for (int i = 0; i < sentBodies; i++)
-                            if (r.ReadBoolean())
-                                SkipBody(r);
+                        {
+                            byte mode = r.ReadByte();
+                            if (mode != 0)
+                                SkipBody(r, mode);
+                        }
                     }
                     else
                     {
@@ -1926,8 +1987,9 @@ namespace PlayLink
                         for (int k = 0; k < cb; k++)
                         {
                             r.ReadUInt16();
-                            if (r.ReadBoolean())
-                                SkipBody(r);
+                            byte mode = r.ReadByte();
+                            if (mode != 0)
+                                SkipBody(r, mode);
                         }
                     }
                     continue;
@@ -2629,10 +2691,10 @@ namespace PlayLink
                 if (!link.Steam)
                     interval = lastSnapshotBytes > 16384 ? 1f / 60f : 1f / 120f;
                 else if (link.SteamCongested)
-                    interval = lastSnapshotBytes > 8192 ? 1f / 20f : 1f / 30f;
+                    interval = lastSnapshotBytes > 8192 ? 1f / 25f : 1f / 40f;
                 else
-                    interval = lastSnapshotBytes > 12288 ? 1f / 30f
-                             : lastSnapshotBytes > 5120  ? 1f / 45f
+                    interval = lastSnapshotBytes > 16384 ? 1f / 35f
+                             : lastSnapshotBytes > 8192  ? 1f / 50f
                                                          : 1f / 65f;
                 if (paused && !activeDrag && !fixedStepped && now < next + 0.05f)
                     return;

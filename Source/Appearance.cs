@@ -545,6 +545,7 @@ namespace PlayLink
             public int layer, order;
             public byte flags;
             public bool ready;
+            public bool dirty;
             public bool Changed()
             {
                 var s = renderer;
@@ -575,6 +576,9 @@ namespace PlayLink
             }
             public void Draw(Transform root)
             {
+                if (!dirty && !(mirror && mirror.enabled))
+                    return;
+                dirty = false;
                 var s = renderer;
                 if (!ready || !s || !root)
                     return;
@@ -720,6 +724,7 @@ namespace PlayLink
                     continue;
                 var v = item.views[index];
                 v.ready = true;
+                v.dirty = true;
                 v.flags = flags;
                 v.tint = color;
                 v.layer = SortingLayer.IsValid(layer) ? layer : 0;
@@ -735,9 +740,16 @@ namespace PlayLink
                 var item = pair.Value;
                 if (!item.root)
                     continue;
-                foreach (var v in item.views)
-                    v.Draw(item.root.transform);
-                ApplyCarSkinsAndTempVisuals(pair.Key, item);
+                var views = item.views;
+                for (int i = 0; i < views.Length; i++)
+                {
+                    var v = views[i];
+                    if (v.dirty || (v.mirror && v.mirror.enabled))
+                        v.Draw(item.root.transform);
+                }
+                var cache = GetVisualCache(pair.Key, item);
+                if (cache != null && (cache.hasAnySkin || cache.hasAnyTemp))
+                    ApplyCarSkinsAndTempVisuals(pair.Key, item);
             }
         }
     }

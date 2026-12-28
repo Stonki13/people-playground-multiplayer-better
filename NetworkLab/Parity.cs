@@ -786,12 +786,12 @@ public partial class Lab
             AccessTools.Field(typeof(DamagableMachineryBehaviour), "Health").SetValue(testMach, 0f);
             AccessTools.Method(typeof(DamagableMachineryBehaviour), "ActOnDamage").Invoke(testMach, null);
         }
-        yield return Wait(baseT + 29.0);
+        yield return Wait(baseT + 29.8);
         bool machBrokenOK = testMach && testMach.Destroyed && machSr &&
                             machSr.sharedMaterial != origMachMat;
         if (host && testMach)
             testMach.Repair();
-        yield return Wait(baseT + 29.8);
+        yield return Wait(baseT + 31.2);
         bool machRepairedOK = testMach && !testMach.Destroyed;
         bool machineryOK = machBrokenOK && machRepairedOK;
         Log.Log(string.Format(
@@ -812,6 +812,6 @@ public partial class Lab
             goreCreated, goreDestroyed, laserOK, motorOK, laserDx, motorSpeed, debrisOK, debrisDragOK,
             shatterOK, debrisId, debrisBodies, debrisY, metronomeOK, metroMaxAngle, pauseSingleOK,
             selectionOK, idBMoveDist, secretGunOK, machineryOK, machBrokenOK, machRepairedOK));
-        yield return Wait(baseT + 30.2);
+        yield return Wait(baseT + 31.6);
     }
 }

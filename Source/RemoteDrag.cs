@@ -114,7 +114,7 @@ namespace PlayLink
         {
             b = null;
             if (!Host || !started || slot == null || slot.held < 0 ||
-                Time.unscaledTime - slot.lastDrag > .45f ||
+                Time.unscaledTime - slot.lastDrag > .85f ||
                 !Body(slot.held, slot.part, out b) || !b || !b.gameObject.activeInHierarchy ||
                 b.GetComponentInChildren<Undraggable>())
                 return false;
