@@ -9,15 +9,16 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.1.9.0")]
+[assembly:System.Reflection.AssemblyVersion("3.2.0.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.1.9")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.2.0")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
         internal const int MaxWorldItems = 1024;
-        const byte PasteChunk = 48;
+        const byte PasteChunk = 48, StateU = 49, StateAck = 50;
+        const int SnapRingSize = 64;
         internal Link link;
         struct BodySnap
         {
@@ -50,11 +51,6 @@ namespace PlayLink
             public bool first = true;
             public View[] views;
             public bool hasBaseline;
-            public Vector2 lastRootPos, lastRootScale;
-            public float lastRootRot;
-            public byte lastPFlags, lastConscious;
-            public int lastOverridePose;
-            public float lastWalkDir;
             public BodySnap[] lastBodies;
         }
         readonly Dictionary<int, Item> items = new Dictionary<int, Item>();
@@ -88,6 +84,10 @@ namespace PlayLink
                 new Dictionary<uint, PasteTransfer>();
             public readonly Queue<byte[]> commands = new Queue<byte[]>();
             public bool warnedBusy;
+            public uint ackSeq;
+            public uint lastKeyframeSeq;
+            public int lastKeyframeHash;
+            public float lastKeyframeAt;
             public PeerState(int id)
             {
                 this.id = id;
@@ -125,6 +125,16 @@ namespace PlayLink
                 byte op = frame[0];
                 if (op == KeepAlive)
                     return;
+                if (Host && op == StateAck)
+                {
+                    if (frame.Length >= 5 && peers.TryGetValue(fromPeerId, out var ackPeer))
+                    {
+                        uint ack = BitConverter.ToUInt32(frame, 1);
+                        if (ack != 0 && (ackPeer.ackSeq == 0 || Link.Newer(ack, ackPeer.ackSeq)))
+                            ackPeer.ackSeq = ack;
+                    }
+                    return;
+                }
                 if (op == MapSync || op == MapReady || op == Notice || op == PermsSync || op == ModList ||
                     op == PointerOp || op == ChatOp)
                 {
@@ -795,7 +805,14 @@ namespace PlayLink
                     int id = pair.Key;
                     SendTo(peerId, Spawn, w => WriteSpawnItem(w, id, x));
                 }
-                SendTo(peerId, State, WriteStatePacket, false);
+                var kfSnap = CaptureWorldSnap();
+                byte[] kfFrame = BuildStateFrame(State, kfSnap, null, true, out _);
+                link.SendTo(peerId, kfFrame, false);
+                var joinedPeer = GetPeer(peerId);
+                joinedPeer.ackSeq = 0;
+                joinedPeer.lastKeyframeSeq = kfSnap.seq;
+                joinedPeer.lastKeyframeHash = kfSnap.itemSetHash;
+                joinedPeer.lastKeyframeAt = Time.unscaledTime;
                 SendAllViewsTo(peerId);
                 SendAllWoundsTo(peerId);
                 SendAllLiquidsDisplaysTo(peerId);
@@ -859,9 +876,35 @@ namespace PlayLink
             RefreshPeerMapReady();
             Notify(name + " left");
         }
+        sealed class ItemSnap
+        {
+            public Vector2 rootPos, rootScale;
+            public float rootRot;
+            public bool hasPerson;
+            public byte pFlags, conscious;
+            public int overridePose;
+            public float walkDir;
+            public BodySnap[] bodies;
+        }
+        sealed class WorldSnap
+        {
+            public uint seq;
+            public int liveCount;
+            public int itemSetHash;
+            public readonly Dictionary<int, ItemSnap> items = new Dictionary<int, ItemSnap>();
+        }
+        uint snapshotSeq, latestGuestSeq;
+        readonly WorldSnap[] snapRing = new WorldSnap[SnapRingSize];
+        readonly uint[] guestRingSeqs = new uint[SnapRingSize];
+        readonly Dictionary<int, Vector3[]>[] guestRingPoses =
+            new Dictionary<int, Vector3[]>[SnapRingSize];
+        readonly Dictionary<ulong, byte[]> tickFrameCache = new Dictionary<ulong, byte[]>();
+        readonly Dictionary<ulong, int> tickChangedCache = new Dictionary<ulong, int>();
+        readonly List<PeerState> readyPeerBuf = new List<PeerState>(12);
         int lastSnapshotBytes;
-        bool forceFullSnapshot = true;
         int lastDeltaChangedItems;
+        int lastBroadcastMissileSig;
+        uint lastWireChangeSeq;
         int lastPhysWorldCount = -1;
         float nextPhysWorldScan;
         const int MaxStateDecompressedBytes = 2 * 1024 * 1024;
@@ -988,7 +1031,19 @@ namespace PlayLink
                 p.pasteTransfers.Clear();
                 p.commands.Clear();
                 p.warnedBusy = false;
+                p.ackSeq = 0;
+                p.lastKeyframeSeq = 0;
+                p.lastKeyframeHash = 0;
+                p.lastKeyframeAt = 0f;
             }
+            snapshotSeq = 0;
+            latestGuestSeq = 0;
+            Array.Clear(snapRing, 0, snapRing.Length);
+            Array.Clear(guestRingSeqs, 0, guestRingSeqs.Length);
+            Array.Clear(guestRingPoses, 0, guestRingPoses.Length);
+            tickFrameCache.Clear();
+            tickChangedCache.Clear();
+            readyPeerBuf.Clear();
             ResetGuestDrive();
             ClearTimeline();
             started = false;
@@ -999,8 +1054,9 @@ namespace PlayLink
             held = -1;
             serial = 0;
             lastSnapshotBytes = 0;
-            forceFullSnapshot = true;
             lastDeltaChangedItems = 0;
+            lastBroadcastMissileSig = 0;
+            lastWireChangeSeq = 0;
             lastPhysWorldCount = -1;
             nextPhysWorldScan = 0f;
             lastAppliedPoses.Clear();
@@ -1401,8 +1457,8 @@ namespace PlayLink
             {
                 exists = true,
                 hasLimb = limb != null,
-                x = Finite(pos.x),
-                y = Finite(pos.y),
+                x = Mathf.Round(Mathf.Clamp(Finite(pos.x), -16000f, 16000f) * 1024f) * (1f / 1024f),
+                y = Mathf.Round(Mathf.Clamp(Finite(pos.y), -16000f, 16000f) * 1024f) * (1f / 1024f),
                 rotQ = (ushort)(Mathf.RoundToInt(rot * (65536f / 360f)) & 0xFFFF),
                 mask = mask,
                 sx = sx,
@@ -1517,67 +1573,29 @@ namespace PlayLink
             if ((wireMask & 128) != 0)
                 w.Write(s.limbFlags);
         }
-        void WriteStatePacket(BinaryWriter w)
+        WorldSnap CaptureWorldSnap()
         {
-            stateRawBuf.SetLength(0);
-            using (var rawWriter = new BinaryWriter(stateRawBuf, System.Text.Encoding.UTF8, true))
-                Snapshot(rawWriter);
-            int rawLen = (int)stateRawBuf.Length;
-            byte[] rawBytes = stateRawBuf.GetBuffer();
-            if (rawLen > 512)
-            {
-                stateCompBuf.SetLength(0);
-                using (var def = new DeflateStream(stateCompBuf,
-                                                   System.IO.Compression.CompressionLevel.Fastest, true))
-                    def.Write(rawBytes, 0, rawLen);
-                int compLen = (int)stateCompBuf.Length;
-                if (compLen + 16 < rawLen)
-                {
-                    w.Write((byte)1);
-                    w.Write(stateCompBuf.GetBuffer(), 0, compLen);
-                    return;
-                }
-            }
-            w.Write((byte)0);
-            w.Write(rawBytes, 0, rawLen);
-        }
-        void Snapshot(BinaryWriter w)
-        {
-            w.Write(Finite(Time.unscaledTime, 1e9f));
-            WriteWires(w);
-            WriteMissiles(w);
-            WriteWorld(w);
-            bool isOverride = sendOverridePeer > 0;
-            bool isDelta = !isOverride && !forceFullSnapshot;
-            bool updateBaseline = !isOverride;
-            w.Write((byte)(isDelta ? 1 : 0));
+            uint seq = ++snapshotSeq;
+            if (seq == 0)
+                seq = ++snapshotSeq;
+            int slot = (int)(seq % SnapRingSize);
+            var snap = snapRing[slot] ?? (snapRing[slot] = new WorldSnap());
+            snap.seq = seq;
             int liveCount = 0;
-            foreach (var pair in items)
-                if (pair.Value.root)
-                    liveCount++;
-            w.Write(liveCount);
-            long countPos = 0;
-            int changedItemCount = 0;
-            if (isDelta)
-            {
-                countPos = w.BaseStream.Position;
-                w.Write(0);
-            }
+            int setHash = 0;
+            snap.items.Clear();
             foreach (var pair in items)
             {
                 var x = pair.Value;
                 if (!x.root)
                     continue;
-                var root = x.root.transform;
-                Vector2 rPos = root.position;
-                Vector2 rScale = root.localScale;
-                float rRot = Finite(root.eulerAngles.z, 360f);
+                liveCount++;
                 int bodyCount = Math.Min(x.bodies.Length, ushort.MaxValue);
-                if (x.lastBodies == null || x.lastBodies.Length != x.bodies.Length)
+                unchecked
                 {
-                    x.lastBodies = new BodySnap[x.bodies.Length];
-                    x.hasBaseline = false;
+                    setHash ^= (pair.Key * 73856093) ^ (bodyCount * 19349663) ^ 0x5A17D3;
                 }
+                var root = x.root.transform;
                 var person = x.person;
                 bool hasPerson = person;
                 byte pFlags = 0, consciousByte = 255;
@@ -1596,116 +1614,312 @@ namespace PlayLink
                     if (hasWalk)
                         walkDir = Finite(person.DesiredWalkingDirection, 100f);
                 }
-                if (!isDelta || !x.hasBaseline)
+                var bodies = new BodySnap[bodyCount];
+                for (int i = 0; i < bodyCount; i++)
+                    bodies[i] = ReadBodySnap(x, i);
+                snap.items[pair.Key] = new ItemSnap
                 {
-                    w.Write(pair.Key);
-                    Point(w, rPos);
-                    Point(w, rScale);
-                    w.Write(rRot);
-                    w.Write((ushort)bodyCount);
-                    w.Write(hasPerson);
-                    if (hasPerson)
+                    rootPos = root.position,
+                    rootScale = root.localScale,
+                    rootRot = Finite(root.eulerAngles.z, 360f),
+                    hasPerson = hasPerson,
+                    pFlags = pFlags,
+                    conscious = consciousByte,
+                    overridePose = overridePose,
+                    walkDir = walkDir,
+                    bodies = bodies
+                };
+            }
+            snap.liveCount = liveCount;
+            snap.itemSetHash = unchecked(setHash ^ (liveCount * 1009));
+            return snap;
+        }
+        byte[] BuildStateFrame(byte op, WorldSnap cur, WorldSnap baseSnap, bool includeWires,
+                               out int changedItems)
+        {
+            stateRawBuf.SetLength(0);
+            using (var w = new BinaryWriter(stateRawBuf, System.Text.Encoding.UTF8, true))
+            {
+                w.Write(cur.seq);
+                w.Write(baseSnap != null ? baseSnap.seq : 0u);
+                w.Write(Finite(Time.unscaledTime, 1e9f));
+                WriteWires(w, includeWires, true);
+                WriteMissiles(w);
+                WriteWorld(w);
+                bool isDelta = baseSnap != null;
+                w.Write((byte)(isDelta ? 1 : 0));
+                w.Write(cur.liveCount);
+                if (!isDelta)
+                {
+                    changedItems = cur.liveCount;
+                    foreach (var pair in cur.items)
                     {
-                        w.Write(pFlags);
-                        w.Write(consciousByte);
-                        if ((pFlags & 4) != 0)
-                            w.Write((sbyte)overridePose);
-                        if ((pFlags & 8) != 0)
-                            w.Write(walkDir);
+                        var it = pair.Value;
+                        w.Write(pair.Key);
+                        Point(w, it.rootPos);
+                        Point(w, it.rootScale);
+                        w.Write(it.rootRot);
+                        w.Write((ushort)it.bodies.Length);
+                        w.Write(it.hasPerson);
+                        if (it.hasPerson)
+                        {
+                            w.Write(it.pFlags);
+                            w.Write(it.conscious);
+                            if ((it.pFlags & 4) != 0)
+                                w.Write((sbyte)it.overridePose);
+                            if ((it.pFlags & 8) != 0)
+                                w.Write(it.walkDir);
+                        }
+                        w.Write(true); // itemFull
+                        for (int i = 0; i < it.bodies.Length; i++)
+                        {
+                            BodySnap bs = it.bodies[i];
+                            WriteBodySnap(w, ref bs, false, default);
+                        }
                     }
-                    w.Write(true); // itemFull
-                    for (int i = 0; i < bodyCount; i++)
-                    {
-                        BodySnap snap = ReadBodySnap(x, i);
-                        WriteBodySnap(w, ref snap, false, default);
-                        if (updateBaseline)
-                            x.lastBodies[i] = snap;
-                    }
-                    if (updateBaseline)
-                    {
-                        x.lastRootPos = rPos;
-                        x.lastRootScale = rScale;
-                        x.lastRootRot = rRot;
-                        x.lastPFlags = pFlags;
-                        x.lastConscious = consciousByte;
-                        x.lastOverridePose = overridePose;
-                        x.lastWalkDir = walkDir;
-                        x.hasBaseline = true;
-                    }
-                    if (isDelta)
-                        changedItemCount++;
                 }
                 else
                 {
-                    bool rootChanged = Mathf.Abs(rPos.x - x.lastRootPos.x) > 0.0005f ||
-                                       Mathf.Abs(rPos.y - x.lastRootPos.y) > 0.0005f ||
-                                       Mathf.Abs(rScale.x - x.lastRootScale.x) > 0.0005f ||
-                                       Mathf.Abs(rScale.y - x.lastRootScale.y) > 0.0005f ||
-                                       Mathf.Abs(Mathf.DeltaAngle(rRot, x.lastRootRot)) > 0.02f;
-                    bool personChanged = hasPerson && (pFlags != x.lastPFlags ||
-                                                       consciousByte != x.lastConscious ||
-                                                       overridePose != x.lastOverridePose ||
-                                                       Mathf.Abs(walkDir - x.lastWalkDir) > 0.005f);
-                    if (scratchBodies.Length < bodyCount)
-                        scratchBodies = new BodySnap[Math.Max(bodyCount, scratchBodies.Length * 2)];
-                    dirtyBodyIdxBuf.Clear();
-                    for (int i = 0; i < bodyCount; i++)
+                    long countPos = w.BaseStream.Position;
+                    w.Write(0);
+                    int changed = 0;
+                    foreach (var pair in cur.items)
                     {
-                        BodySnap cur = ReadBodySnap(x, i);
-                        if (BodyChanged(in cur, in x.lastBodies[i]))
+                        var it = pair.Value;
+                        if (!baseSnap.items.TryGetValue(pair.Key, out var prevIt) ||
+                            prevIt.bodies.Length != it.bodies.Length)
                         {
-                            scratchBodies[i] = cur;
-                            dirtyBodyIdxBuf.Add(i);
+                            changed++;
+                            w.Write(pair.Key);
+                            Point(w, it.rootPos);
+                            Point(w, it.rootScale);
+                            w.Write(it.rootRot);
+                            w.Write((ushort)it.bodies.Length);
+                            w.Write(it.hasPerson);
+                            if (it.hasPerson)
+                            {
+                                w.Write(it.pFlags);
+                                w.Write(it.conscious);
+                                if ((it.pFlags & 4) != 0)
+                                    w.Write((sbyte)it.overridePose);
+                                if ((it.pFlags & 8) != 0)
+                                    w.Write(it.walkDir);
+                            }
+                            w.Write(true); // itemFull
+                            for (int i = 0; i < it.bodies.Length; i++)
+                            {
+                                BodySnap bs = it.bodies[i];
+                                WriteBodySnap(w, ref bs, false, default);
+                            }
+                            continue;
+                        }
+                        bool rootChanged = Mathf.Abs(it.rootPos.x - prevIt.rootPos.x) > 0.0005f ||
+                                           Mathf.Abs(it.rootPos.y - prevIt.rootPos.y) > 0.0005f ||
+                                           Mathf.Abs(it.rootScale.x - prevIt.rootScale.x) > 0.0005f ||
+                                           Mathf.Abs(it.rootScale.y - prevIt.rootScale.y) > 0.0005f ||
+                                           Mathf.Abs(Mathf.DeltaAngle(it.rootRot, prevIt.rootRot)) > 0.02f;
+                        bool personChanged = it.hasPerson && (it.pFlags != prevIt.pFlags ||
+                                                              it.conscious != prevIt.conscious ||
+                                                              it.overridePose != prevIt.overridePose ||
+                                                              Mathf.Abs(it.walkDir - prevIt.walkDir) > 0.005f);
+                        dirtyBodyIdxBuf.Clear();
+                        for (int i = 0; i < it.bodies.Length; i++)
+                            if (BodyChanged(in it.bodies[i], in prevIt.bodies[i]))
+                                dirtyBodyIdxBuf.Add(i);
+                        if (!rootChanged && !personChanged && dirtyBodyIdxBuf.Count == 0)
+                            continue;
+                        changed++;
+                        w.Write(pair.Key);
+                        Point(w, it.rootPos);
+                        Point(w, it.rootScale);
+                        w.Write(it.rootRot);
+                        w.Write((ushort)it.bodies.Length);
+                        w.Write(it.hasPerson);
+                        if (it.hasPerson)
+                        {
+                            w.Write(it.pFlags);
+                            w.Write(it.conscious);
+                            if ((it.pFlags & 4) != 0)
+                                w.Write((sbyte)it.overridePose);
+                            if ((it.pFlags & 8) != 0)
+                                w.Write(it.walkDir);
+                        }
+                        w.Write(false); // itemFull
+                        w.Write((ushort)dirtyBodyIdxBuf.Count);
+                        for (int k = 0; k < dirtyBodyIdxBuf.Count; k++)
+                        {
+                            int bi = dirtyBodyIdxBuf[k];
+                            w.Write((ushort)bi);
+                            BodySnap bs = it.bodies[bi];
+                            WriteBodySnap(w, ref bs, true, in prevIt.bodies[bi]);
                         }
                     }
-                    if (!rootChanged && !personChanged && dirtyBodyIdxBuf.Count == 0)
-                        continue;
-                    changedItemCount++;
-                    w.Write(pair.Key);
-                    Point(w, rPos);
-                    Point(w, rScale);
-                    w.Write(rRot);
-                    w.Write((ushort)bodyCount);
-                    w.Write(hasPerson);
-                    if (hasPerson)
-                    {
-                        w.Write(pFlags);
-                        w.Write(consciousByte);
-                        if ((pFlags & 4) != 0)
-                            w.Write((sbyte)overridePose);
-                        if ((pFlags & 8) != 0)
-                            w.Write(walkDir);
-                    }
-                    w.Write(false); // itemFull
-                    w.Write((ushort)dirtyBodyIdxBuf.Count);
-                    for (int k = 0; k < dirtyBodyIdxBuf.Count; k++)
-                    {
-                        int bi = dirtyBodyIdxBuf[k];
-                        w.Write((ushort)bi);
-                        WriteBodySnap(w, ref scratchBodies[bi], true, in x.lastBodies[bi]);
-                        x.lastBodies[bi] = scratchBodies[bi];
-                    }
-                    x.lastRootPos = rPos;
-                    x.lastRootScale = rScale;
-                    x.lastRootRot = rRot;
-                    x.lastPFlags = pFlags;
-                    x.lastConscious = consciousByte;
-                    x.lastOverridePose = overridePose;
-                    x.lastWalkDir = walkDir;
+                    long endPos = w.BaseStream.Position;
+                    w.BaseStream.Position = countPos;
+                    w.Write(changed);
+                    w.BaseStream.Position = endPos;
+                    changedItems = changed;
                 }
             }
-            if (isDelta)
+            int rawLen = (int)stateRawBuf.Length;
+            byte[] rawBytes = stateRawBuf.GetBuffer();
+            if (rawLen > 512)
             {
-                long endPos = w.BaseStream.Position;
-                w.BaseStream.Position = countPos;
-                w.Write(changedItemCount);
-                w.BaseStream.Position = endPos;
-                lastDeltaChangedItems = changedItemCount;
+                stateCompBuf.SetLength(0);
+                using (var def = new DeflateStream(stateCompBuf,
+                                                   System.IO.Compression.CompressionLevel.Fastest, true))
+                    def.Write(rawBytes, 0, rawLen);
+                int compLen = (int)stateCompBuf.Length;
+                if (compLen + 16 < rawLen)
+                {
+                    var outComp = new byte[2 + compLen];
+                    outComp[0] = op;
+                    outComp[1] = 1;
+                    Buffer.BlockCopy(stateCompBuf.GetBuffer(), 0, outComp, 2, compLen);
+                    return outComp;
+                }
             }
-            else if (!isOverride)
+            var outRaw = new byte[2 + rawLen];
+            outRaw[0] = op;
+            outRaw[1] = 0;
+            Buffer.BlockCopy(rawBytes, 0, outRaw, 2, rawLen);
+            return outRaw;
+        }
+        void BroadcastSnapshots()
+        {
+            var cur = CaptureWorldSnap();
+            CollectWires();
+            float now = Time.unscaledTime;
+            int missileSig = missiles.Count * 1009;
+            foreach (var mk in missiles.Keys)
+                unchecked { missileSig ^= mk * 73856093; }
+            bool missileChanged = missileSig != lastBroadcastMissileSig;
+            if (forceFullWires)
+                lastWireChangeSeq = cur.seq;
+            bool needReliableWires = forceFullWires || missileChanged;
+            bool hasAnyWires = wires.Count > 0 || deviceLinks.Count > 0 || pins.Count > 0 || belts.Count > 0;
+            bool anyPeerNeedsWires = false;
+            if (lastWireChangeSeq != 0)
             {
-                forceFullSnapshot = false;
-                lastDeltaChangedItems = liveCount;
+                foreach (var kv in peers)
+                    if (kv.Value.mapReady &&
+                        (kv.Value.ackSeq == 0 || Link.Newer(lastWireChangeSeq, kv.Value.ackSeq)))
+                    {
+                        anyPeerNeedsWires = true;
+                        break;
+                    }
+            }
+            bool includeWires = forceFullWires || anyPeerNeedsWires ||
+                                (hasAnyWires && now >= nextWireSnapshotAt);
+            var allPeers = link.Peers();
+            readyPeerBuf.Clear();
+            bool allReady = allPeers.Length > 0;
+            for (int i = 0; i < allPeers.Length; i++)
+            {
+                if (peers.TryGetValue(allPeers[i].Id, out var st) && st.mapReady)
+                    readyPeerBuf.Add(st);
+                else
+                    allReady = false;
+            }
+            if (readyPeerBuf.Count == 0)
+                return;
+            tickFrameCache.Clear();
+            tickChangedCache.Clear();
+            bool sameKey = allReady;
+            ulong firstKey = 0;
+            int maxChanged = 0;
+            int lastSize = 0;
+            for (int i = 0; i < readyPeerBuf.Count; i++)
+            {
+                var p = readyPeerBuf[i];
+                WorldSnap baseSnap = null;
+                if (p.ackSeq != 0)
+                {
+                    var cand = snapRing[p.ackSeq % SnapRingSize];
+                    if (cand != null && cand.seq == p.ackSeq && cand.itemSetHash == cur.itemSetHash)
+                        baseSnap = cand;
+                }
+                if (baseSnap == null && p.lastKeyframeSeq != 0 &&
+                    p.lastKeyframeHash == cur.itemSetHash && now - p.lastKeyframeAt < 0.25f)
+                {
+                    var kf = snapRing[p.lastKeyframeSeq % SnapRingSize];
+                    if (kf != null && kf.seq == p.lastKeyframeSeq)
+                        baseSnap = kf;
+                }
+                byte op = (baseSnap == null || needReliableWires) ? State : StateU;
+                uint bSeq = baseSnap != null ? baseSnap.seq : 0u;
+                ulong key = ((ulong)op << 32) | bSeq;
+                if (i == 0)
+                    firstKey = key;
+                else if (key != firstKey)
+                    sameKey = false;
+                if (baseSnap == null)
+                {
+                    p.lastKeyframeSeq = cur.seq;
+                    p.lastKeyframeHash = cur.itemSetHash;
+                    p.lastKeyframeAt = now;
+                }
+                if (!tickFrameCache.TryGetValue(key, out var pkt))
+                {
+                    pkt = BuildStateFrame(op, cur, baseSnap, includeWires, out int chg);
+                    tickFrameCache[key] = pkt;
+                    tickChangedCache[key] = chg;
+                }
+                if (tickChangedCache[key] > maxChanged)
+                    maxChanged = tickChangedCache[key];
+                lastSize = pkt.Length;
+                if (!sameKey)
+                    link.SendTo(p.id, pkt, op == StateU);
+            }
+            if (sameKey)
+            {
+                byte op = (byte)(firstKey >> 32);
+                var pkt = tickFrameCache[firstKey];
+                link.Send(pkt, op == StateU);
+                lastSize = pkt.Length;
+                if (readyPeerBuf.Count > 1)
+                {
+                    // Loop already skipped SendTo when sameKey remained true; link.Send reached all peers.
+                }
+            }
+            else if (readyPeerBuf.Count > 1)
+            {
+                // Ensure the first peer(s) seen while sameKey was still true also receive their packet.
+                for (int i = 0; i < readyPeerBuf.Count; i++)
+                {
+                    var p = readyPeerBuf[i];
+                    WorldSnap baseSnap = null;
+                    if (p.ackSeq != 0)
+                    {
+                        var cand = snapRing[p.ackSeq % SnapRingSize];
+                        if (cand != null && cand.seq == p.ackSeq && cand.itemSetHash == cur.itemSetHash)
+                            baseSnap = cand;
+                    }
+                    if (baseSnap == null && p.lastKeyframeSeq != 0 &&
+                        p.lastKeyframeHash == cur.itemSetHash && now - p.lastKeyframeAt < 0.25f)
+                    {
+                        var kf = snapRing[p.lastKeyframeSeq % SnapRingSize];
+                        if (kf != null && kf.seq == p.lastKeyframeSeq)
+                            baseSnap = kf;
+                    }
+                    byte op = (baseSnap == null || needReliableWires) ? State : StateU;
+                    ulong key = ((ulong)op << 32) | (baseSnap != null ? baseSnap.seq : 0u);
+                    if (key == firstKey)
+                        link.SendTo(p.id, tickFrameCache[key], op == StateU);
+                    else
+                        break;
+                }
+            }
+            lastSnapshotBytes = lastSize;
+            lastDeltaChangedItems = maxChanged;
+            lastBroadcastMissileSig = missileSig;
+            if (includeWires)
+            {
+                forceFullWires = false;
+                float wireInterval = (lastDeltaChangedItems == 0 && belts.Count == 0)
+                                         ? 0.25f
+                                         : (wires.Count > 24 ? 0.10f : 0.06f);
+                nextWireSnapshotAt = now + wireInterval;
             }
         }
         static void SkipBody(BinaryReader r, byte mode)
@@ -1888,11 +2102,19 @@ namespace PlayLink
                 }
             }
         }
-        void Apply(BinaryReader r)
+        void Apply(BinaryReader r, bool unreliable)
         {
+            uint seq = r.ReadUInt32();
+            uint baseSeq = r.ReadUInt32();
+            if (unreliable && latestGuestSeq != 0 && !Link.Newer(seq, latestGuestSeq))
+                return;
             var frame = BeginFrame(r);
             if (frame == null)
+            {
+                if (!unreliable)
+                    ReadWires(r);
                 return;
+            }
             ReadWires(r);
             ReadMissiles(r, frame);
             ReadWorld(r);
@@ -1904,6 +2126,8 @@ namespace PlayLink
             if (totalLive != items.Count + skippedItemIds.Count)
             {
                 timeline.Remove(frame);
+                if (unreliable)
+                    return;
                 if (++consecutiveStateErrors >= 15)
                     throw new IOException("World changed");
                 Logger.LogWarning("PlayLink skipped transient snapshot count mismatch (host=" + totalLive +
@@ -1911,11 +2135,28 @@ namespace PlayLink
                                   consecutiveStateErrors + "/15)");
                 return;
             }
+            Dictionary<int, Vector3[]> basePoses = null;
+            if (isDelta)
+            {
+                if (baseSeq != 0 && guestRingSeqs[baseSeq % SnapRingSize] == baseSeq)
+                    basePoses = guestRingPoses[baseSeq % SnapRingSize];
+                if (basePoses == null)
+                {
+                    if (unreliable)
+                    {
+                        timeline.Remove(frame);
+                        if (latestGuestSeq != 0)
+                            Send(StateAck, w => w.Write(latestGuestSeq), true);
+                        return;
+                    }
+                    basePoses = lastAppliedPoses;
+                }
+            }
             int itemLoops = isDelta ? r.ReadInt32() : totalLive;
             if (itemLoops < 0 || itemLoops > MaxWorldItems)
                 throw new IOException("Bad state count");
             if (isDelta)
-                foreach (var kv in lastAppliedPoses)
+                foreach (var kv in basePoses)
                     frame.poses[kv.Key] = kv.Value;
             pendingPoseUpdates.Clear();
             for (int j = 0; j < itemLoops; j++)
@@ -1965,6 +2206,8 @@ namespace PlayLink
                 if (!items.TryGetValue(id, out var x))
                 {
                     timeline.Remove(frame);
+                    if (unreliable)
+                        return;
                     if (++consecutiveStateErrors >= 15)
                         throw new IOException("Missing item " + id);
                     Logger.LogWarning("PlayLink skipped transient snapshot missing id=" + id + " (" +
@@ -2015,8 +2258,14 @@ namespace PlayLink
                 var poses = new Vector3[x.bodies.Length];
                 if (!itemFull)
                 {
-                    if (lastAppliedPoses.TryGetValue(id, out var prevPoses) &&
+                    Vector3[] prevPoses = null;
+                    if (basePoses != null && basePoses.TryGetValue(id, out prevPoses) &&
                         prevPoses.Length == poses.Length)
+                    {
+                        Array.Copy(prevPoses, poses, prevPoses.Length);
+                    }
+                    else if (lastAppliedPoses.TryGetValue(id, out prevPoses) &&
+                             prevPoses.Length == poses.Length)
                     {
                         Array.Copy(prevPoses, poses, prevPoses.Length);
                     }
@@ -2053,6 +2302,40 @@ namespace PlayLink
                 lastAppliedPoses.Clear();
             for (int k = 0; k < pendingPoseUpdates.Count; k++)
                 lastAppliedPoses[pendingPoseUpdates[k].Key] = pendingPoseUpdates[k].Value;
+            if (isDelta && !clearingAll)
+            {
+                List<int> needRepair = null;
+                foreach (var kv in items)
+                    if ((!kv.Value.root || kv.Value.repair) && !skippedItemIds.Contains(kv.Key))
+                        (needRepair ?? (needRepair = new List<int>())).Add(kv.Key);
+                if (needRepair != null)
+                {
+                    for (int ri = 0; ri < needRepair.Count; ri++)
+                    {
+                        int rid = needRepair[ri];
+                        var rx = items[rid];
+                        Vector2 rPos = Vector2.zero;
+                        float rAng = 0f;
+                        if (frame.poses.TryGetValue(rid, out var rp) && rp.Length > 0)
+                        {
+                            rPos = new Vector2(rp[0].x, rp[0].y);
+                            rAng = rp[0].z;
+                        }
+                        else if (lastAppliedPoses.TryGetValue(rid, out rp) && rp.Length > 0)
+                        {
+                            rPos = new Vector2(rp[0].x, rp[0].y);
+                            rAng = rp[0].z;
+                        }
+                        var restored = RestoreItem(rid, rx, rPos, Vector2.one, rAng);
+                        restored.first = true;
+                    }
+                }
+            }
+            guestRingSeqs[seq % SnapRingSize] = seq;
+            guestRingPoses[seq % SnapRingSize] = frame.poses;
+            if (seq != 0 && (latestGuestSeq == 0 || Link.Newer(seq, latestGuestSeq)))
+                latestGuestSeq = seq;
+            Send(StateAck, w => w.Write(seq), true);
             consecutiveStateErrors = 0;
         }
         void Read(byte[] data)
@@ -2155,12 +2438,13 @@ namespace PlayLink
                         ReadViews(r);
                         return;
                     }
-                    if (op == State)
+                    if (op == State || op == StateU)
                     {
+                        bool unreliableState = op == StateU;
                         byte enc = r.ReadByte();
                         if (enc == 0)
                         {
-                            Apply(r);
+                            Apply(r, unreliableState);
                         }
                         else if (enc == 1)
                         {
@@ -2178,7 +2462,7 @@ namespace PlayLink
                             }
                             stateDecompBuf.Position = 0;
                             using (var dr = new BinaryReader(stateDecompBuf, System.Text.Encoding.UTF8, true))
-                                Apply(dr);
+                                Apply(dr, unreliableState);
                         }
                         else
                         {
@@ -2296,6 +2580,11 @@ namespace PlayLink
                 }
                 if (op == Repair)
                 {
+                    if (peers.TryGetValue(activePeerId, out var rp))
+                    {
+                        rp.ackSeq = 0;
+                        rp.lastKeyframeAt = 0f;
+                    }
                     if (items.TryGetValue(r.ReadInt32(), out var repaired))
                     {
                         repaired.hasBaseline = false;
@@ -2411,7 +2700,12 @@ namespace PlayLink
                     return;
                 GroupGrab();
                 grabAngle = target.transform.eulerAngles.z;
-                grabOffset = Vector2.ClampMagnitude((Vector2)target.transform.InverseTransformPoint(p), 50f);
+                Vector2 unpredGrabPoint = (id == dragPredItem && dragPredOffset.sqrMagnitude > 1e-8f)
+                                              ? (p - dragPredOffset)
+                                              : p;
+                grabOffset =
+                    Vector2.ClampMagnitude((Vector2)target.transform.InverseTransformPoint(unpredGrabPoint),
+                                           50f);
                 rotRamp = 1f;
                 controlRot = false;
                 intent = id;
@@ -2613,7 +2907,7 @@ namespace PlayLink
                     if (frame == null || frame.Length == 0)
                         continue;
                     byte op = frame[0];
-                    if (op == Spawn || op == Remove || op == State)
+                    if (op == Spawn || op == Remove || op == State || op == StateU)
                     {
                         try
                         {
@@ -2621,6 +2915,8 @@ namespace PlayLink
                         }
                         catch (Exception e)
                         {
+                            if (op == StateU)
+                                continue;
                             if (++consecutiveStateErrors >= 15)
                                 throw;
                             Logger.LogWarning("PlayLink transient state error op=" + op + " (" +
@@ -2707,7 +3003,7 @@ namespace PlayLink
                     WatchGuns();
                     SendViews();
                     WatchWounds();
-                    Send(State, WriteStatePacket, true);
+                    BroadcastSnapshots();
                 }
                 catch (Exception e)
                 {

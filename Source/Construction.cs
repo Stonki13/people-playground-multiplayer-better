@@ -706,11 +706,11 @@ namespace PlayLink
                 }
         }
 
-        void WriteWires(BinaryWriter w)
+        void WriteWires(BinaryWriter w, bool forceInclude = false, bool deferClear = false)
         {
             CollectWires();
             bool hasAny = wires.Count > 0 || deviceLinks.Count > 0 || pins.Count > 0 || belts.Count > 0;
-            bool sendFull = forceFullWires || sendOverridePeer > 0 ||
+            bool sendFull = forceInclude || forceFullWires || sendOverridePeer > 0 ||
                             (hasAny && Time.unscaledTime >= nextWireSnapshotAt);
             if (!sendFull)
             {
@@ -718,7 +718,7 @@ namespace PlayLink
                 return;
             }
             w.Write(true);
-            if (sendOverridePeer <= 0)
+            if (!deferClear && sendOverridePeer <= 0)
             {
                 forceFullWires = false;
                 float wireInterval = (lastDeltaChangedItems == 0 && belts.Count == 0)

@@ -99,6 +99,8 @@ namespace PlayLink
         }
         readonly List<Frame> timeline = new List<Frame>();
         readonly Playback playback = new Playback();
+        Vector2 dragPredOffset;
+        int dragPredItem = -1;
         internal float PlaybackDelay => playback.Delay;
 
         Frame BeginFrame(BinaryReader r)
@@ -118,6 +120,8 @@ namespace PlayLink
             timeline.Clear();
             playback.Reset();
             lastRenderedPoses.Clear();
+            dragPredOffset = Vector2.zero;
+            dragPredItem = -1;
         }
         // Moves further than this between two snapshots are teleports and must not be drawn as a slide.
         static Vector3 Blend(Vector3 a, Vector3 b, float t)
@@ -186,6 +190,113 @@ namespace PlayLink
                 var pose = Blend(from, to, t);
                 pair.Value.transform.SetPositionAndRotation(new Vector3(pose.x, pose.y, 0),
                                                             Quaternion.Euler(0, 0, pose.z));
+            }
+            ApplyDragPrediction();
+        }
+        void ApplyDragPrediction()
+        {
+            if (!Global.main)
+                return;
+            // Only predict when the user is actively holding the real drag input (never pull toward
+            // an unrelated MousePosition when automated tests drive SendPointer directly).
+            bool canPredict = intent >= 0 && InputSystem.Held("drag") && !blocked &&
+                              Application.isFocused && !Global.main.GetPausedMenu() &&
+                              !Global.ActiveUiBlock && !DialogBox.IsAnyDialogboxOpen;
+            if (remotePaused)
+            {
+                dragPredOffset = Vector2.zero;
+                dragPredItem = -1;
+                if (!canPredict || !Body(intent, intentPart, out var pauseBody) || !pauseBody)
+                    return;
+                if (pauseBody.TryGetComponent<PhysicalBehaviour>(out var pausePhys) &&
+                    !pausePhys.PauseDragOverride)
+                    return;
+                Vector2 target = InputSystem.Held("snap")
+                                     ? (Vector2)(Utils.Snap(Global.main.MousePosition + WorldGridOffset.Offset,
+                                                            1.2136364f * UserPreferenceManager.Current.GridSnap) -
+                                                 WorldGridOffset.Offset)
+                                     : (Vector2)Global.main.MousePosition;
+                Vector2 grabWorld = pauseBody.transform.TransformPoint(grabOffset);
+                Vector2 delta = target - grabWorld;
+                if (delta.sqrMagnitude <= 1e-8f || delta.sqrMagnitude >= 10000f)
+                    return;
+                pauseBody.transform.position += (Vector3)delta;
+                lastRenderedPoses.Remove(intent);
+                if (sendingGroup && SelectionController.Main != null &&
+                    SelectionController.Main.SelectedObjects.Count > 1)
+                {
+                    var sel = SelectionController.Main.SelectedObjects;
+                    for (int i = 0; i < sel.Count; i++)
+                    {
+                        var sp = sel[i];
+                        if (!sp || !sp.PauseDragOverride)
+                            continue;
+                        var sb = sp.rigidbody;
+                        if (!sb || sb == pauseBody)
+                            continue;
+                        sb.transform.position += (Vector3)delta;
+                        if (Identify(sp, out int sid, out _))
+                            lastRenderedPoses.Remove(sid);
+                    }
+                }
+                return;
+            }
+            float dt = Mathf.Clamp(Time.unscaledDeltaTime, 0.001f, 0.05f);
+            if (canPredict && items.TryGetValue(intent, out var dragItem) &&
+                intentPart >= 0 && intentPart < dragItem.bodies.Length)
+            {
+                var heldBody = dragItem.bodies[intentPart];
+                var heldPhys = dragItem.parts[intentPart];
+                if (heldBody && (!heldPhys || !heldPhys.TryGetComponent<FreezeBehaviour>(out _)))
+                {
+                    if (dragPredItem != intent)
+                    {
+                        dragPredItem = intent;
+                        dragPredOffset = Vector2.zero;
+                    }
+                    Vector2 worldGrab = heldBody.transform.TransformPoint(grabOffset);
+                    Vector2 rawPull = (Vector2)Global.main.MousePosition - worldGrab;
+                    bool single = dragItem.bodies.Length == 1;
+                    float gain = single ? 0.55f : 0.25f;
+                    float maxLead = single ? 2.0f : 0.35f;
+                    Vector2 desired = Vector2.ClampMagnitude(rawPull * gain, maxLead);
+                    dragPredOffset = Vector2.Lerp(dragPredOffset, desired, 1f - Mathf.Exp(-24f * dt));
+                }
+                else
+                {
+                    dragPredOffset = Vector2.Lerp(dragPredOffset, Vector2.zero, 1f - Mathf.Exp(-22f * dt));
+                }
+            }
+            else
+            {
+                dragPredOffset = Vector2.Lerp(dragPredOffset, Vector2.zero, 1f - Mathf.Exp(-22f * dt));
+                if (dragPredOffset.sqrMagnitude < 1e-6f)
+                {
+                    dragPredOffset = Vector2.zero;
+                    dragPredItem = -1;
+                }
+            }
+            if (dragPredItem >= 0 && dragPredOffset.sqrMagnitude >= 1e-6f &&
+                items.TryGetValue(dragPredItem, out var predItem) && predItem.root)
+            {
+                Vector3 shift = (Vector3)dragPredOffset;
+                for (int i = 0; i < predItem.bodies.Length; i++)
+                {
+                    var pb = predItem.bodies[i];
+                    if (!pb)
+                        continue;
+                    if (predItem.bodies.Length > 1)
+                    {
+                        var pp = predItem.parts[i];
+                        if (pp && pp.TryGetComponent<FreezeBehaviour>(out _))
+                            continue;
+                        var pl = predItem.limbs[i];
+                        if (pl && pl.IsDismembered && i != intentPart)
+                            continue;
+                    }
+                    pb.transform.position += shift;
+                }
+                lastRenderedPoses.Remove(dragPredItem);
             }
         }
     }

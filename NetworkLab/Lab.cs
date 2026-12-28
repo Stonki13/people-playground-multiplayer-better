@@ -57,7 +57,7 @@ public partial class Lab : BaseUnityPlugin
             return true;
         int k = profile;
         long at = Now + latency[k] + rng.Next(-jitter[k], jitter[k] + 1);
-        bool fast = data[0] == 4 && transient;
+        bool fast = (data[0] == 4 || data[0] == 49 || data[0] == 50) && transient;
         int cut = Outage();
         sent++;
         if (cut > 0)

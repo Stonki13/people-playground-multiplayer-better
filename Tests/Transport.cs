@@ -491,11 +491,13 @@ class Check
             host.SendTo(g1.LocalPeerId, new byte[] { 3, (byte)i }, true);
         host.SendTo(g1.LocalPeerId, new byte[] { 4, 17 }, true);
         host.SendTo(g1.LocalPeerId, new byte[] { 5, 19 }, true);
+        host.SendTo(g1.LocalPeerId, new byte[] { 49, 11 }, true);
+        g1.Send(new byte[] { 50, 12 }, true);
         host.SendTo(g1.LocalPeerId, new byte[] { 1, 42 });
         host.SendTo(g2.LocalPeerId, new byte[] { 3, 77 }, true);
         Assert(SteamNetworkingSockets.SentFlags.Contains(SendType.Unreliable | SendType.NoDelay |
                                                          SendType.NoNagle),
-               "cursor/pointer uses unreliable nodelay");
+               "cursor/pointer/stateu/stateack use unreliable nodelay");
         Assert(SteamNetworkingSockets.SentFlags.Contains(SendType.Reliable | SendType.NoNagle),
                "events and snapshots use reliable nonagle");
         Assert(host.IsPeerCongested(g1.LocalPeerId) && !host.IsPeerCongested(g2.LocalPeerId),
@@ -503,16 +505,20 @@ class Check
         Assert(host.SteamCongested, "congestion reported when any peer outstanding high");
 
         SteamClient.SteamId = 2; g1.Pump();
-        int n = 0; bool sawCursor = false, sawPointer = false;
+        int n = 0; bool sawCursor = false, sawPointer = false, sawStateU = false;
         while (g1.Receive(out var frame))
         {
             if (frame[0] == 4) sawCursor = frame[1] == 17;
             else if (frame[0] == 5) sawPointer = frame[1] == 19;
+            else if (frame[0] == 49) sawStateU = frame[1] == 11;
             else if (frame[0] == 3) n++;
             else Assert(frame[1] == 42, "event survives backpressure");
         }
-        Assert(sawCursor && sawPointer, "cursor and pointer bypass physics backlog");
+        Assert(sawCursor && sawPointer && sawStateU, "cursor, pointer, and StateU bypass physics backlog");
         Assert(n == 8, "bounded outstanding frames");
+        SteamClient.SteamId = 1; host.Pump();
+        var ackCheck = DrainAll(host);
+        Assert(ackCheck.Any(x => x.frame[0] == 50 && x.frame[1] == 12), "StateAck delivered unreliably");
         SteamClient.SteamId = 3; g2.Pump();
         Assert(g2.Receive(out var g2s) && g2s[0] == 3 && g2s[1] == 77,
                "uncongested peer still receives snapshots");

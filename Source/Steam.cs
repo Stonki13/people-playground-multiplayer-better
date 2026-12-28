@@ -300,7 +300,7 @@ namespace PlayLink
                                   : (SendType.Reliable | SendType.NoNagle);
             return conn.SendMessage(data, flags, 0) == Result.OK;
         }
-        bool IsUnreliableOp(byte op, bool transient) => transient && (op == 4 || op == 5);
+        bool IsUnreliableOp(byte op, bool transient) => transient && (op == 4 || op == 5 || op == 49 || op == 50);
 
         void SteamSendAll(byte[] bytes, bool transient)
         {
