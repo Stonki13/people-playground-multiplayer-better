@@ -973,6 +973,34 @@ namespace PlayLink
             Main.intent = -1;
             return false;
         }
+        int lastFlipFrame = -1;
+        void RequestFlip()
+        {
+            if (!IsReplica || lastFlipFrame == Time.frameCount)
+                return;
+            IEnumerable<PhysicalBehaviour> targets = null;
+            if (SelectionController.Main != null && SelectionController.Main.SelectedObjects.Count > 0)
+            {
+                targets = SelectionController.Main.SelectedObjects;
+            }
+            else if (intent >= 0 && Body(intent, intentPart, out var heldRb) && heldRb &&
+                     heldRb.TryGetComponent<PhysicalBehaviour>(out var heldPhys))
+            {
+                targets = new[] { heldPhys };
+            }
+            else
+            {
+                var hov = Pick(Global.main.MousePosition);
+                if (hov)
+                    targets = new[] { hov };
+            }
+            if (targets == null)
+                return;
+            lastFlipFrame = Time.frameCount;
+            if (intent >= 0)
+                grabOffset.x = -grabOffset.x;
+            RequestEdit(ActionId.Flip, default, targets);
+        }
         void Controls()
         {
             if (!Application.isFocused || blocked || Global.main.GetPausedMenu() || Global.ActiveUiBlock ||
@@ -992,11 +1020,18 @@ namespace PlayLink
             }
             bool fire = InputSystem.Down("activateDirect"), del = InputSystem.Down("delete");
             bool repeat = InputSystem.Held("activateDirect") && Time.unscaledTime >= repeatAt;
+            bool flipKey = InputSystem.Down("flip");
             bool emptyClearClick = mode < 0 && InputSystem.Down("drag") &&
                                    SelectionController.Main.SelectedObjects.Count > 0 &&
                                    !(Global.main.ToolControllerBehaviour.CurrentTool is DragTool);
-            if (mode < 0 && !fire && !del && !repeat && !emptyClearClick)
+            if (mode < 0 && !fire && !del && !repeat && !flipKey && !emptyClearClick)
                 return;
+            if (flipKey)
+            {
+                RequestFlip();
+                if (!fire && !del && !repeat && mode < 0 && !emptyClearClick)
+                    return;
+            }
             Vector2 mouse = Global.main.MousePosition;
             var p = Pick(mouse);
             Identify(p, out int id, out int index);
@@ -1054,7 +1089,13 @@ namespace PlayLink
         static bool SlowGame() => Forward(ActionId.Slow);
         static bool UndoEdit() => Forward(ActionId.Undo);
         static bool DeleteSelected() => Forward(ActionId.Delete);
-        static bool FlipSelected() => Forward(ActionId.Flip);
+        static bool FlipSelected()
+        {
+            if (!IsReplica)
+                return true;
+            Main.RequestFlip();
+            return false;
+        }
         static bool Forward(ActionId kind)
         {
             if (!IsReplica)
@@ -1805,6 +1846,11 @@ namespace PlayLink
         {
             // Unity delays Destroy until end of frame. Do not send a snapshot of objects queued for removal.
             clearedFrame = Time.frameCount;
+            if (kind == ActionId.Debris || kind == ActionId.All)
+            {
+                wbPending.Clear();
+                wbRecentDecals.Clear();
+            }
             if (kind != ActionId.All)
                 return;
             intent = startId = held = -1;
@@ -1837,14 +1883,39 @@ namespace PlayLink
                 {
                     if (Guest)
                     {
+                        foreach (var decal in FindObjectsOfType<DecalControllerBehaviour>())
+                            if (decal)
+                                decal.Clear();
                         foreach (var dc in FindObjectsOfType<DebrisComponent>())
                             if (dc && !ids.ContainsKey(dc.gameObject) &&
                                 !ids.ContainsKey(dc.transform.root.gameObject))
                                 Destroy(dc.gameObject);
+                        NotificationControllerBehaviour.Show("Cleared debris");
                     }
                     else
                     {
-                        Button<ClearDebrisBehaviour>()?.Clear();
+                        var btn = Button<ClearDebrisBehaviour>();
+                        if (btn)
+                        {
+                            btn.Clear();
+                        }
+                        else
+                        {
+                            Send(Cleared, w => w.Write((byte)ActionId.Debris));
+                            BeforeClear(ActionId.Debris);
+                            foreach (var decal in FindObjectsOfType<DecalControllerBehaviour>())
+                                if (decal)
+                                    decal.Clear();
+                            foreach (var dc in FindObjectsOfType<DebrisComponent>())
+                            {
+                                if (!dc)
+                                    continue;
+                                Destroy(dc.gameObject);
+                                if (UndoControllerBehaviour.FindRelevantAction(dc.gameObject, out var act))
+                                    UndoControllerBehaviour.DeregisterAction(act);
+                            }
+                            NotificationControllerBehaviour.Show("Cleared debris");
+                        }
                     }
                 }
                 else if (kind == ActionId.Living)
@@ -2043,6 +2114,13 @@ namespace PlayLink
                 if (kind == ActionId.Flip)
                 {
                     selection.FlipSelection();
+                    if (dragSlots.TryGetValue(peerId, out var slot) && slot.dragBody &&
+                        group.Any(g => g && g.transform.root == slot.dragBody.transform.root))
+                    {
+                        slot.offset.x = -slot.offset.x;
+                        if (slot.dragJoint)
+                            slot.dragJoint.connectedAnchor = slot.offset;
+                    }
                     return;
                 }
                 if (kind == ActionId.Delete)

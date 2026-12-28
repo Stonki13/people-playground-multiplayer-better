@@ -749,7 +749,7 @@ public partial class Lab
             if (!secretGunOK)
                 yield return null;
         }
-        int machBefore = Items.Count;
+        int machPrevMaxId = Items.Keys.Cast<int>().DefaultIfEmpty(0).Max();
         if (host)
         {
             var machAsset = Find(p => p.GetComponent<DamagableMachineryBehaviour>() &&
@@ -767,6 +767,8 @@ public partial class Lab
         {
             foreach (int k in Items.Keys.Cast<int>().OrderByDescending(id => id))
             {
+                if (k <= machPrevMaxId)
+                    continue;
                 var rObj = Root(k);
                 var dm = rObj ? rObj.GetComponentInChildren<DamagableMachineryBehaviour>(true) : null;
                 if (dm && dm.CanRepair)
@@ -794,11 +796,58 @@ public partial class Lab
         yield return Wait(baseT + 31.2);
         bool machRepairedOK = testMach && !testMach.Destroyed;
         bool machineryOK = machBrokenOK && machRepairedOK;
+        // Client Flip (R key) check on testMach
+        if (!host && testMach && testMach.TryGetComponent<PhysicalBehaviour>(out var machPhys))
+        {
+            SelectionController.Main.Select(machPhys, false);
+            SelectionController.Main.FlipSelection();
+        }
+        yield return Wait(baseT + 32.2);
+        bool flipOK = testMach && testMach.transform.root.localScale.x < 0f;
+        // Client-triggered Clear Debris check (tracked debris + untracked debris + decals cleared on both)
+        yield return Wait(baseT + 32.3);
+        var decalPosField = AccessTools.Field(typeof(DecalControllerBehaviour), "localDecalPositions");
+        int CountDecals()
+        {
+            int total = 0;
+            foreach (var dc in UnityEngine.Object.FindObjectsOfType<DecalControllerBehaviour>())
+            {
+                if (!dc)
+                    continue;
+                var posList = decalPosField != null ? decalPosField.GetValue(dc) as System.Collections.ICollection : null;
+                if (posList != null)
+                    total += posList.Count;
+            }
+            return total;
+        }
+        int decalBefore = CountDecals();
+        var clearBtn = Resources.FindObjectsOfTypeAll<ClearDebrisBehaviour>()
+                           .FirstOrDefault(c => c && c.gameObject.scene.isLoaded);
+        if (!host)
+            clearBtn?.Clear();
+        int minDecals = decalBefore;
+        while (clock < baseT + 33.9)
+        {
+            int curDec = CountDecals();
+            if (curDec < minDecals)
+                minDecals = curDec;
+            yield return null;
+        }
+        int decalRem = CountDecals();
+        bool decalsCleared = minDecals == 0 || (decalBefore == 0 && decalRem == 0);
+        var remDebris = UnityEngine.Object.FindObjectsOfType<DebrisComponent>();
+        bool debItemGone = debrisId < 0 || !Items.Contains(debrisId);
+        bool clearDebrisOK = debItemGone && remDebris.Length == 0 && decalsCleared;
+        Log.Log("LAB clearDebrisDiag btn=" + (clearBtn != null) + " debGone=" + debItemGone +
+                " debRem=" + remDebris.Length + " (" +
+                string.Join(",", remDebris.Take(5).Select(d => d ? d.name : "null")) +
+                ") decalBefore=" + decalBefore + " minDecals=" + minDecals + " decalRem=" + decalRem);
         Log.Log(string.Format(
             System.Globalization.CultureInfo.InvariantCulture,
             "LAB hotfix wallStay={0} stretchStay={1} slowSmooth={2} wallPinOK={17} goreOK={18} " +
                 "laserOK={25} motorOK={26} debrisOK={29} debrisDragOK={30} shatterOK={31} " +
                 "metronomeOK={35} pauseSingleOK={37} selectionOK={38} secretGunOK={40} machineryOK={41} " +
+                "clearDebrisOK={44} flipOK={45} " +
                 "idBMove={39:0.000} machBroken={42} machRepaired={43} " +
                 "debrisId={32} debrisBodies={33} debrisY={34:0.000} metroMaxAngle={36:0.000} " +
                 "laserDx={27:0.000} motorSpeed={28:0.000} " +
@@ -811,7 +860,7 @@ public partial class Lab
             wallNow.y, fjDiag, wallPinOK, goreOK, wallMovedDist, wallEndErr, goreIdx, goreLinesCount,
             goreCreated, goreDestroyed, laserOK, motorOK, laserDx, motorSpeed, debrisOK, debrisDragOK,
             shatterOK, debrisId, debrisBodies, debrisY, metronomeOK, metroMaxAngle, pauseSingleOK,
-            selectionOK, idBMoveDist, secretGunOK, machineryOK, machBrokenOK, machRepairedOK));
-        yield return Wait(baseT + 31.6);
+            selectionOK, idBMoveDist, secretGunOK, machineryOK, machBrokenOK, machRepairedOK, clearDebrisOK, flipOK));
+        yield return Wait(baseT + 34.3);
     }
 }

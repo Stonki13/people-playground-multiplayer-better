@@ -9,10 +9,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.1.8.0")]
+[assembly:System.Reflection.AssemblyVersion("3.1.9.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.1.8")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.1.9")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -622,6 +622,7 @@ namespace PlayLink
             if (!Host || !started || !debrisGo || string.IsNullOrEmpty(spawnKey) ||
                 ids.ContainsKey(debrisGo) || items.Count >= MaxWorldItems)
                 return;
+            debrisGo.GetOrAddComponent<DebrisComponent>();
             var x = Track(++serial, debrisGo, null, spawnKey, prefab, true);
             int id = serial;
             Send(Spawn, w => WriteSpawnItem(w, id, x));
@@ -1429,7 +1430,7 @@ namespace PlayLink
                 dRot = 65536 - dRot;
             if (Mathf.Abs(cur.x - prev.x) > 0.0008f ||
                 Mathf.Abs(cur.y - prev.y) > 0.0008f ||
-                dRot > 5)
+                dRot > 1)
                 return true;
             if (cur.mask != prev.mask)
                 return true;

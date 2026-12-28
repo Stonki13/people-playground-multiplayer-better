@@ -94,9 +94,9 @@ if($Scenario -contains 'world'){
         if(!($logs["world/$role"] -like 'LAB parity parts=2 wires=1 blasts=1 env=True')){$problems+="Guest paste, blast or weather mismatch on $role"}
     }
     $hotfixGuest=$results | Where-Object {$_ -like 'LAB hotfix *'}
-    if(!$hotfixGuest -or $hotfixGuest -notmatch 'wallStay=True stretchStay=True slowSmooth=True wallPinOK=True goreOK=True laserOK=True motorOK=True debrisOK=True debrisDragOK=True shatterOK=True metronomeOK=True pauseSingleOK=True selectionOK=True secretGunOK=True machineryOK=True'){$problems+="Hotfix check failed on guest: $hotfixGuest"}
+    if(!$hotfixGuest -or $hotfixGuest -notmatch 'wallStay=True stretchStay=True slowSmooth=True wallPinOK=True goreOK=True laserOK=True motorOK=True debrisOK=True debrisDragOK=True shatterOK=True metronomeOK=True pauseSingleOK=True selectionOK=True secretGunOK=True machineryOK=True clearDebrisOK=True flipOK=True'){$problems+="Hotfix check failed on guest: $hotfixGuest"}
     $hotfixHost=$logs['world/host'] | Where-Object {$_ -like 'LAB hotfix *'}
-    if(!$hotfixHost -or $hotfixHost -notmatch 'wallStay=True stretchStay=True slowSmooth=True wallPinOK=True goreOK=True laserOK=True motorOK=True debrisOK=True debrisDragOK=True shatterOK=True metronomeOK=True pauseSingleOK=True selectionOK=True secretGunOK=True machineryOK=True'){$problems+="Hotfix check failed on host: $hotfixHost"}
+    if(!$hotfixHost -or $hotfixHost -notmatch 'wallStay=True stretchStay=True slowSmooth=True wallPinOK=True goreOK=True laserOK=True motorOK=True debrisOK=True debrisDragOK=True shatterOK=True metronomeOK=True pauseSingleOK=True selectionOK=True secretGunOK=True machineryOK=True clearDebrisOK=True flipOK=True'){$problems+="Hotfix check failed on host: $hotfixHost"}
     $state=$results | Where-Object {$_ -like 'LAB world *'}
     if(!$state -or (Read-Number $state 'differs') -ne 0 -or (Read-Number $state 'wounds') -lt 1){$problems+='Worlds differ'}
     else{foreach($field in 'position','angle','health','wound'){if((Read-Number $state $field) -gt $(if($field -eq 'health'){0.1}else{0.01})){$problems+="Worlds differ in $field"}}}
@@ -113,7 +113,7 @@ if($Scenario -contains 'builds'){
         if(!($lines -like 'LAB format lost=0 *')){$problems+="A guest paste loses saved values on $role"}
     }
     $loadHost=$logs['builds/host'] | Where-Object {$_ -like 'LAB load *'}
-    if(!$loadHost -or (Read-Number $loadHost 'bodies') -lt 350 -or (Read-Number $loadHost 'stateBytes') -ge 1500){$problems+="Heavy-world delta state check failed: $loadHost"}
+    if(!$loadHost -or (Read-Number $loadHost 'bodies') -lt 350 -or (Read-Number $loadHost 'stateBytes') -ge 2000){$problems+="Heavy-world delta state check failed: $loadHost"}
     $crowdGuest=$logs['builds/guest'] | Where-Object {$_ -like 'LAB crowd *'}
     if(!$crowdGuest -or (Read-Number $crowdGuest 'posErr') -ge 0.15){$problems+="Heavy-world crowd drag/motion check failed: $crowdGuest"}
 }
