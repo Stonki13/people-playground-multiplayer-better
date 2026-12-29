@@ -14,6 +14,9 @@ namespace PlayLink
             public readonly List<Rigidbody2D> pauseDragGroup = new List<Rigidbody2D>();
             public HingeJoint2D dragJoint;
             public uint dragGesture, activeGesture;
+            // The newest sample received, and the newest one that physics has used and since when.
+            public uint seq, usedSeq;
+            public float usedAt, echoDue, groupDue;
             public bool pauseDragNotified, pauseSnapInit, waitingForGroup, remoteControlRot;
             public float pauseTargetAngle, lastDrag, anchorAngle, turnSpeed;
             public int held = -1, part;
@@ -265,6 +268,7 @@ namespace PlayLink
             b.WakeUp();
             slot.dragBody = b;
             slot.dragGesture = slot.activeGesture;
+            slot.groupDue = 0;
             if (!alreadyHolding)
                 b.BroadcastMessage("OnPlayerDragStart", SendMessageOptions.DontRequireReceiver);
         }
@@ -285,9 +289,16 @@ namespace PlayLink
                 slot.draggerBody.angularDrag = targetDrag;
             }
             slot.draggerBody.mass = gentle ? 0.01f : Mathf.Max(0.01f, b.mass * 10f);
+            Pull(slot.draggerBody, slot.dragJoint, b, slot.cursor, gentle, slot.remoteControlRot, slot.turnSpeed,
+                 Time.fixedDeltaTime);
+        }
+        // One physics step of the hand. A guest repeats the same steps for its own drags, so keep them in here.
+        internal static void Pull(Rigidbody2D hand, HingeJoint2D grip, Rigidbody2D b, Vector2 target, bool gentle,
+                                  bool turning, float turn, float dt)
+        {
             b.WakeUp();
-            Vector2 rawDelta = slot.cursor - slot.draggerBody.position;
-            float stepScale = Time.fixedDeltaTime * 60f;
+            Vector2 rawDelta = target - hand.position;
+            float stepScale = dt * 60f;
             Vector2 force;
             if (gentle)
             {
@@ -299,13 +310,28 @@ namespace PlayLink
             else
             {
                 Vector2 clamped = Vector2.ClampMagnitude(rawDelta, 80f);
-                force = 1950f * stepScale * slot.draggerBody.mass * clamped;
+                force = 1950f * stepScale * hand.mass * clamped;
             }
             if (!float.IsNaN(force.x) && !float.IsInfinity(force.x) &&
                 !float.IsNaN(force.y) && !float.IsInfinity(force.y))
-                slot.draggerBody.AddForce(force);
+                hand.AddForce(force);
             if (rawDelta.sqrMagnitude < 1f)
-                slot.draggerBody.velocity *= gentle ? 0.2f : 0.9f;
+                hand.velocity *= gentle ? 0.2f : 0.9f;
+            if (turning)
+            {
+                var motor = grip.motor;
+                motor.maxMotorTorque = 1000f;
+                motor.motorSpeed = turn;
+                grip.motor = motor;
+                grip.useMotor = true;
+            }
+            else
+            {
+                if (grip.useMotor)
+                    grip.useMotor = false;
+                if (rawDelta.sqrMagnitude < 0.25f && hand.velocity.sqrMagnitude < 1f)
+                    b.angularVelocity *= Mathf.Exp(-8f * dt);
+            }
         }
 
         internal void UpdateDragger()
@@ -353,22 +379,6 @@ namespace PlayLink
                     slot.dragGesture != slot.activeGesture)
                     AttachDragger(slot, b);
                 ApplyDraggerForce(slot, b);
-                Vector2 delta = Vector2.ClampMagnitude(slot.cursor - slot.draggerBody.position, 80f);
-                if (slot.remoteControlRot)
-                {
-                    var motor = slot.dragJoint.motor;
-                    motor.maxMotorTorque = 1000f;
-                    motor.motorSpeed = slot.turnSpeed;
-                    slot.dragJoint.motor = motor;
-                    slot.dragJoint.useMotor = true;
-                }
-                else
-                {
-                    if (slot.dragJoint.useMotor)
-                        slot.dragJoint.useMotor = false;
-                    if (delta.sqrMagnitude < 0.25f && slot.draggerBody.velocity.sqrMagnitude < 1f)
-                        b.angularVelocity *= Mathf.Exp(-8f * Time.fixedDeltaTime);
-                }
             }
         }
 

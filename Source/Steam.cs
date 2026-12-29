@@ -303,12 +303,12 @@ namespace PlayLink
             SendType flags = fast ? FastFlags(body[0]) : (SendType.Reliable | SendType.NoNagle);
             return PacketToResult(conn, body, flags) == Result.OK;
         }
-        static SendType FastFlags(byte op) => (op == 49 || op == 50)
+        static SendType FastFlags(byte op) => (op == 49 || op == 50 || op == 51)
                                                   ? (SendType.Unreliable | SendType.NoNagle)
                                                   : (SendType.Unreliable | SendType.NoDelay | SendType.NoNagle);
         static bool IsTransientSendError(Result res) =>
             res == Result.LimitExceeded || res == Result.Busy || res == Result.Ignored;
-        bool IsUnreliableOp(byte op, bool transient) => transient && (op == 4 || op == 5 || op == 49 || op == 50);
+        bool IsUnreliableOp(byte op, bool transient) => transient && (op == 4 || op == 5 || op == 49 || op == 50 || op == 51);
 
         void SteamSendAll(byte[] bytes, bool transient)
         {
@@ -469,7 +469,7 @@ namespace PlayLink
             }
             if (op == 3)
                 PacketTo(p.connection, new[] { Ack }, false);
-            if (inbox.Count >= 1024 && (op == 4 || op == 5 || op == 49 || op == 50))
+            if (inbox.Count >= 1024 && (op == 4 || op == 5 || op == 49 || op == 50 || op == 51))
                 return;
             if (inbox.Count >= 2048)
             {
@@ -520,7 +520,7 @@ namespace PlayLink
             }
             if (op == 3 && client != null)
                 PacketTo(client.Connection, new[] { Ack }, false);
-            if (inbox.Count >= 256 && (op == 4 || op == 5 || op == 49 || op == 50))
+            if (inbox.Count >= 256 && (op == 4 || op == 5 || op == 49 || op == 50 || op == 51))
                 return;
             if (inbox.Count >= 512)
             {

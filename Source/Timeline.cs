@@ -86,6 +86,7 @@ namespace PlayLink
         void ClearTimeline()
         {
             timeline.Clear();
+            ResetDragAhead();
             playback.Reset();
             latestGuestWireSeq = 0;
         }
@@ -248,6 +249,7 @@ namespace PlayLink
                                                             Quaternion.Euler(0, 0, pose.z));
             }
             ApplyDragPrediction();
+            ApplyDragLead(elapsed, head, fresh);
         }
         void ApplyDragPrediction()
         {

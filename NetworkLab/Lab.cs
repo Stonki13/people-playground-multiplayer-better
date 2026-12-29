@@ -29,14 +29,14 @@ public partial class Lab : BaseUnityPlugin
                                  .Select(a => a.Substring(13))
                                  .DefaultIfEmpty("127.0.0.1")
                                  .First();
-    static int profile => builds ? 0 : feel ? (clock < 26 ? 0 : 1) : world ? (clock < 8.5  ? 0
+    static int profile => builds ? 0 : drag ? (clock < DragHalf ? 0 : 1) : feel ? (clock < 26 ? 0 : 1) : world ? (clock < 8.5  ? 0
                                    : clock < 14 ? 1
                                                 : 2)
                                 : Math.Max(0, Math.Min(2, (int)(clock / 13)));
     // Milliseconds left of the current total outage, or zero.
     static int Outage()
     {
-        double left = builds || feel       ? 0
+        double left = builds || feel || drag ? 0
                       : world              ? cuts.Select(c => clock >= c ? c + .67 - clock : 0).Max()
                       : clock % 13 >= 1.55 ? 2.22 - clock % 13
                                            : 0;
@@ -63,7 +63,7 @@ public partial class Lab : BaseUnityPlugin
             return true;
         int k = profile;
         long at = Now + latency[k] + rng.Next(-jitter[k], jitter[k] + 1);
-        bool fast = (data[0] == 4 || data[0] == 49 || data[0] == 50) && transient;
+        bool fast = (data[0] == 4 || data[0] == 49 || data[0] == 50 || data[0] == 51) && transient;
         int cut = Outage();
         sent++;
         if (cut > 0)
@@ -123,6 +123,8 @@ public partial class Lab : BaseUnityPlugin
     {
         if (!armed)
             return true;
+        if (drag)
+            return DragPointer();
         if (builds || feel)
             return false;
         if (world)
@@ -213,9 +215,11 @@ public partial class Lab : BaseUnityPlugin
                 BuildWorld();
             if (feel)
                 BuildFeel();
+            if (drag)
+                BuildDrag();
             if (builds)
                 Place(CatalogBehaviour.Main.GetSpawnable("Pistol"), new Vector2(0, 12));
-            for (int i = 0; i < 3 && !world && !builds && !feel; i++)
+            for (int i = 0; i < 3 && !world && !builds && !feel && !drag; i++)
             {
                 var root = (GameObject)Call("Create", CatalogBehaviour.Main.GetSpawnable("Pistol"),
                                             new Vector2(i == 0 ? 0 : 10 + i * 3, 7), false);
@@ -234,9 +238,9 @@ public partial class Lab : BaseUnityPlugin
             Call("Begin", false, File.ReadAllText(file));
         }
         link = Field("link");
-        for (int i = 0; i < 350 && (int)Prop("Count") < (builds ? 1 : world ? 22 : feel ? 20 : 3); i++)
+        for (int i = 0; i < 350 && (int)Prop("Count") < (builds ? 1 : world ? 22 : feel ? 20 : drag ? DragItems : 3); i++)
             yield return new WaitForSecondsRealtime(.1f);
-        if ((int)Prop("Count") < (builds ? 1 : world ? 22 : feel ? 20 : 3))
+        if ((int)Prop("Count") < (builds ? 1 : world ? 22 : feel ? 20 : drag ? DragItems : 3))
         {
             Log.LogError("LAB no connection");
             Application.Quit();
@@ -257,9 +261,11 @@ public partial class Lab : BaseUnityPlugin
         armed = true;
         new Thread(Deliver) { IsBackground = true }.Start();
         Log.Log("LAB ready");
-        if (world || builds || feel)
+        if (world || builds || feel || drag)
         {
-            if (feel)
+            if (drag)
+                yield return Drag();
+            else if (feel)
                 yield return Feel();
             else if (builds)
                 yield return Builds();

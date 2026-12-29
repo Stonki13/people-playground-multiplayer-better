@@ -9,10 +9,10 @@ using UnityEngine;
 using HarmonyLib;
 using BepInEx;
 
-[assembly:System.Reflection.AssemblyVersion("3.2.3.0")]
+[assembly:System.Reflection.AssemblyVersion("3.2.4.0")]
 namespace PlayLink
 {
-    [BepInPlugin("playlink.coop", "PlayLink", "3.2.3")]
+    [BepInPlugin("playlink.coop", "PlayLink", "3.2.4")]
     public sealed partial class Session : BaseUnityPlugin
     {
         internal static Session Main;
@@ -2527,6 +2527,16 @@ namespace PlayLink
                 }
                 if (Guest)
                 {
+                    if (op == DragEcho)
+                    {
+                        ReadDragEcho(r);
+                        return;
+                    }
+                    if (op == DragWith)
+                    {
+                        ReadDragGroup(r);
+                        return;
+                    }
                     if (op == Appearance)
                     {
                         ReadViews(r);
@@ -2611,7 +2621,10 @@ namespace PlayLink
                         EraseReplica(removed);
                         return;
                     }
-                    if (op != Spawn || items.ContainsKey(id) || items.Count >= MaxWorldItems)
+                    // The world comes twice if the host's map message did. An id always means the same object.
+                    if (op == Spawn && items.ContainsKey(id))
+                        return;
+                    if (op != Spawn || items.Count >= MaxWorldItems)
                         throw new IOException();
                     clearingAll = false;
                     string spawnKey = r.ReadString();
@@ -2852,7 +2865,10 @@ namespace PlayLink
             {
                 fixedStepped = true;
                 if (!Global.main.Paused)
+                {
                     FixedDragger();
+                    MarkUsedSamples();
+                }
             }
         }
         void Update()
@@ -3098,6 +3114,8 @@ namespace PlayLink
                     SendViews();
                     WatchWounds();
                     BroadcastSnapshots();
+                    SendDragEchoes(now);
+                    SendDragGroups(now);
                 }
                 catch (Exception e)
                 {

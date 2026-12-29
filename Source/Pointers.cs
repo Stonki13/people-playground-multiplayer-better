@@ -238,6 +238,7 @@ namespace PlayLink
             lastSentTurn = 0;
             dragMoveDue = Time.unscaledTime + .0075f;
             pointerDue = Time.unscaledTime + 1f / 60;
+            TrackDrag(target, (bits & GentleDrag) == 0, false, 0);
             SendPointer(target, bits, intent, intentPart, true);
         }
 
@@ -358,6 +359,8 @@ namespace PlayLink
                 target = Utils.Snap((Vector3)target + WorldGridOffset.Offset,
                                     1.2136364f * UserPreferenceManager.Current.GridSnap) -
                          WorldGridOffset.Offset;
+            if (Guest)
+                TrackDrag(target, dragging && (bits & GentleDrag) == 0, controlRot, turn);
             bool moved = dragging && ((target - lastSentTarget).sqrMagnitude > 1e-6f ||
                                       Mathf.Abs(turn - lastSentTurn) > 1e-2f);
             if (!edge && !moved && Time.unscaledTime < pointerDue)
@@ -390,10 +393,11 @@ namespace PlayLink
         // Reliable edges and fresh samples carry the same complete intent. Reordering cannot resurrect a grab.
         internal void SendPointer(Vector2 p, byte bits, int id, int index, bool edge)
         {
+            pointerSent[++outgoing % 256] = Time.unscaledTime;
             Send(Move,
                  w =>
                  {
-                     w.Write(++outgoing);
+                     w.Write(outgoing);
                      Point(w, p);
                      w.Write(bits);
                      w.Write((sbyte)mode);
@@ -468,6 +472,7 @@ namespace PlayLink
             }
 
             var slot = GetOrCreateDragSlot(peerId);
+            slot.seq = sequence;
             slot.buttons = bits;
             slot.cursor = point;
             int validTool = tool >= 0 && tool < Names.Length ? tool : -1;

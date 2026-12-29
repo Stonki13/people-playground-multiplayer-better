@@ -1,6 +1,6 @@
 param([string]$Game="C:\Program Files (x86)\Steam\steamapps\common\People Playground",
       [string]$LabRoot=(Join-Path ([IO.Path]::GetTempPath()) "PlayLink-$([guid]::NewGuid())"),
-      [ValidateSet('actions','world','builds','feel')][string[]]$Scenario=@('actions','world','builds','feel'),
+      [ValidateSet('actions','world','builds','feel','drag')][string[]]$Scenario=@('actions','world','builds','feel','drag'),
       [ValidateRange(0,254)][int]$Slot=0, # Different slots can run at the same time.
       [string]$Plugin)
 $ErrorActionPreference='Stop'
@@ -38,7 +38,7 @@ $processes=@()
 try{
     foreach($name in $Scenario){foreach($role in 'host','guest'){
         $dir="$LabRoot\$name\$role"
-        $processes+=Start-Process -FilePath "$dir\People Playground.exe" -WorkingDirectory $dir -WindowStyle Hidden -PassThru -ArgumentList "-batchmode -nosound -logFile run.log -screen-width 640 -screen-height 480 -lab-$name -lab-address=127.0.$Slot.$(1+[array]::IndexOf(@('actions','world','builds','feel'),$name))"
+        $processes+=Start-Process -FilePath "$dir\People Playground.exe" -WorkingDirectory $dir -WindowStyle Hidden -PassThru -ArgumentList "-batchmode -nosound -logFile run.log -screen-width 640 -screen-height 480 -lab-$name -lab-address=127.0.$Slot.$(1+[array]::IndexOf(@('actions','world','builds','feel','drag'),$name))"
     }}
     $limit=(Get-Date).AddSeconds(180)
     foreach($process in $processes){
@@ -130,6 +130,18 @@ if($Scenario -contains 'feel'){
         if([Math]::Abs((Read-Number $ends[0] 'creeper')-(Read-Number $ends[1] 'creeper')) -gt 0.005){$problems+='Slow movement drifts apart'}
         if($ends[1] -notmatch 'frozen=False'){$problems+='A short state change got stuck'}
         foreach($end in $ends){if((Read-Number $end 'scale') -ne 1){$problems+='Guest resized without permission'}}
+    }
+}
+if($Scenario -contains 'drag'){
+    # Metres off from what the host's physics makes of the same mouse movement. 3.2.3 was 0.8 off on the normal connection.
+    $most=@{loose=0.25;heavy=0.25;tied=0.25;group=0.25;turned=0.25;frozen=0.01;floor=0.4;head=0.6;foot=0.5;push=0.2;cut=0.8;gone=0.6;crowd=0.4}
+    foreach($k in 0..16){
+        $line=$logs['drag/guest'] | Where-Object {$_ -like "LAB drag k=$k *"}
+        if(!$line){$problems+="Drag case $k is missing";continue}
+        $kind=($line -split ' ')[3]
+        if($most[$kind] -and (Read-Number $line 'error') -gt $most[$kind]*$(if($k -lt 9){1}else{1.8})){$problems+="Dragging is off: $line"}
+        if((Read-Number $line 'leap') -gt 0.5){$problems+="Dragging jumps: $line"}
+        if($kind -in 'loose','heavy','head','foot','turned' -and (Read-Number $line 'start') -gt 110){$problems+="Dragging starts late: $line"}
     }
 }
 if($problems){throw ($problems -join '; ')}

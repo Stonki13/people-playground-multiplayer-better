@@ -1,6 +1,6 @@
 # People Playground Multiplayer Better
 
-**PlayLink 3.2.3** is an unofficial up-to-12-player co-op mod for People Playground on Windows x64. One player hosts the physics simulation. Up to 11 friends can join, drag objects, fire weapons, drive vehicles, build connections, use shared Workshop mods, chat, and spawn items in the same scene.
+**PlayLink 3.2.4** is an unofficial up-to-12-player co-op mod for People Playground on Windows x64. One player hosts the physics simulation. Up to 11 friends can join, drag objects, fire weapons, drive vehicles, build connections, use shared Workshop mods, chat, and spawn items in the same scene.
 
 **[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-3.2.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
@@ -35,7 +35,9 @@ Cursor updates run independently of the world stream (up to 120 Hz on LAN, 65 Hz
 
 Physics snapshots use unreliable sequenced ACK-delta frames (`StateU` / `StateAck`) over `SteamNetworkingSockets` (no `NoDelay` drops), automatically upgrading keyframes, wire changes, stalled ACKs, and `> 12 KB` bursts to reliable `State` with backpressure. In Pause mode, dragging previews instantly at 0 ms locally. In heavy scenes (`> 120` physics bodies), PlayLink scales wire resend intervals and filters resting-body micro-jitter (while keeping actively dragged items at full precision and running exact reconciliation every `0.5 s`).
 
-The guest shows the world as late as the network makes it and no later. Between snapshots, and when one is late or lost, it predicts up to 100 ms of movement from each body's speed, stops predicted objects at the map's floors and walls, and blends wrong predictions away within a fraction of a second. Fast objects can therefore overlap briefly before a collision shows, most of all when the host's frame rate is low. Clicks that arrive together are queued and run in order.
+The guest shows the world as late as the network makes it and no later. Between snapshots, and when one is late or lost, it predicts up to 100 ms of movement from each body's speed, stops predicted objects at the map's floors and walls, and blends wrong predictions away within a fraction of a second. Fast objects can therefore overlap briefly before a collision shows, most of all when the host's frame rate is low.
+
+**Instant dragging.** What a guest drags follows the guest's own mouse at once. The guest repeats the pull of every mouse sample the host has not used yet, in a small private physics scene with the held object, everything joined to it, the map and frozen objects nearby. The host stays in charge, and small differences are blended away. Pushing other loose objects, cut wires and other players' actions still show after the network delay. The gentle drag tool, groups of more than 64 joined bodies and groups that would cost too much time per frame follow the host as before. Clicks that arrive together are queued and run in order.
 
 ## Play
 
@@ -78,7 +80,7 @@ dotnet run --project Tests/Transport.csproj
 .\NetworkLab\Run.ps1
 ```
 
-The network lab starts eight hidden copies of the game for about a minute, needs about 6 GB of free memory, and keeps their logs in a temporary folder of about 4 GB, which you can delete afterwards. Install PlayLink first.
+The network lab starts ten hidden copies of the game for up to two minutes, needs about 8 GB of free memory, and keeps their logs in a temporary folder of about 5 GB, which you can delete afterwards. Install PlayLink first.
 
 For a release, match the plugin, assembly and manager versions, then publish the generated `PlayLink-27681857.dll` with the manager, setup alias and ZIP under a stable `vMAJOR.MINOR.PATCH` tag. Older managers use the build-specific DLL for in-place updates.
 
