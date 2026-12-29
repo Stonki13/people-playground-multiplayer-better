@@ -29,9 +29,9 @@ public partial class Lab
 
     static void Stall()
     {
-        if (!builds || !host || !armed)
+        if (!(builds || feel) || !host || !armed)
             return;
-        foreach (var s in slow)
+        foreach (var s in feel ? slowFeel : slow)
             if (clock >= s[0] && clock < s[1])
                 Thread.Sleep(load.Next(s[2], s[3]));
     }
@@ -224,7 +224,7 @@ public partial class Lab
                                           Prop("PlaybackDelay")));
             if (host || window > 3 || t < from[window])
                 continue;
-            path.Add(new Vector2((float)clock, Root(1).transform.position.y));
+            path.Add(new Vector2(FrameClock, Root(1).transform.position.y));
             if (t < to[window])
                 continue;
             Log.Log("LAB lowfps k=" + window + " " + Motion(path) + string.Format(
@@ -273,7 +273,7 @@ public partial class Lab
             }
             yield return new WaitForEndOfFrame();
             if (!host && t >= 47.5)
-                crowdPath.Add(new Vector2((float)clock, Root(1).transform.position.y));
+                crowdPath.Add(new Vector2(FrameClock, Root(1).transform.position.y));
         }
         sampleStateBytes = false;
         int bodies = Items.Values.Cast<object>().Sum(x => Get<Rigidbody2D[]>(x, "bodies").Length);

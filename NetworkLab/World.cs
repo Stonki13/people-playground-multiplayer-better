@@ -275,7 +275,7 @@ public partial class Lab
                 gap = Mathf.Max(gap, WireGap());
             if (window < 3 && t >= from[window])
             {
-                path.Add(new Vector2((float)clock, Root(FirstPair).transform.position.y));
+                path.Add(new Vector2(FrameClock, Root(FirstPair).transform.position.y));
                 if (t >= from[window] + 3)
                 {
                     Log.Log("LAB motion k=" + window + " " + Smoothness(path));

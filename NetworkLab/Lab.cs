@@ -8,6 +8,7 @@ using UnityEngine.SceneManagement;
 using BepInEx;
 using HarmonyLib;
 using System.Reflection;
+using System.Threading;
 using Log = UnityEngine.Debug;
 
 [BepInPlugin("playlink.qa.internet", "Network lab", "1.0.0")]
@@ -15,24 +16,27 @@ public partial class Lab : BaseUnityPlugin
 {
     static object s, link;
     static Type st, lt;
-    static bool host, armed, deliver, prevDown;
+    static volatile bool armed;
+    static bool host, prevDown;
     static long epoch;
     static long Now => DateTime.UtcNow.Ticks / 10000;
     static double clock => (Now - epoch) / 1000.0;
+    // When this frame began. A frame that takes long to draw still shows the moment it was started for.
+    static float FrameClock => (float)(clock - (Time.realtimeSinceStartup - Time.unscaledTime));
     static readonly bool world = Environment.GetCommandLineArgs().Contains("-lab-world");
     static string address => Environment.GetCommandLineArgs()
                                  .Where(a => a.StartsWith("-lab-address="))
                                  .Select(a => a.Substring(13))
                                  .DefaultIfEmpty("127.0.0.1")
                                  .First();
-    static int profile => builds ? 0 : world ? (clock < 8.5  ? 0
+    static int profile => builds ? 0 : feel ? (clock < 26 ? 0 : 1) : world ? (clock < 8.5  ? 0
                                    : clock < 14 ? 1
                                                 : 2)
                                 : Math.Max(0, Math.Min(2, (int)(clock / 13)));
     // Milliseconds left of the current total outage, or zero.
     static int Outage()
     {
-        double left = builds               ? 0
+        double left = builds || feel       ? 0
                       : world              ? cuts.Select(c => clock >= c ? c + .67 - clock : 0).Max()
                       : clock % 13 >= 1.55 ? 2.22 - clock % 13
                                            : 0;
@@ -51,6 +55,8 @@ public partial class Lab : BaseUnityPlugin
     static object Call(string name, params object[] args) => AccessTools.Method(st, name).Invoke(s, args);
     static GameObject Root(int id) => (GameObject)Call("Root", id);
     static MethodInfo send;
+    // Packets leave on their own thread, as they do on a real network, and not with the sender's next frame.
+    [ThreadStatic] static bool deliver;
     static bool Queue(byte[] data, bool transient)
     {
         if (!armed || deliver)
@@ -86,7 +92,8 @@ public partial class Lab : BaseUnityPlugin
         }
         if (!fast)
             at = tail = Math.Max(at, tail + 1);
-        pending.Add(Tuple.Create(at, data));
+        lock (pending)
+            pending.Add(Tuple.Create(at, data));
         return false;
     }
     static bool Read(byte[] data)
@@ -116,7 +123,7 @@ public partial class Lab : BaseUnityPlugin
     {
         if (!armed)
             return true;
-        if (builds)
+        if (builds || feel)
             return false;
         if (world)
             return WorldPointer();
@@ -151,21 +158,24 @@ public partial class Lab : BaseUnityPlugin
         if (!armed)
             return;
         Stall();
-        long now = Now;
-        pending.Sort((a, b) => a.Item1.CompareTo(b.Item1));
-        try
+    }
+    static void Deliver()
+    {
+        deliver = true;
+        var due = new List<byte[]>();
+        while (true)
         {
-            deliver = true;
-            while (pending.Count > 0 && pending[0].Item1 <= now)
+            Thread.Sleep(1);
+            lock (pending)
             {
-                byte[] data = pending[0].Item2;
-                pending.RemoveAt(0);
-                send.Invoke(link, new object[] { data, false });
+                pending.Sort((a, b) => a.Item1.CompareTo(b.Item1));
+                int n = pending.TakeWhile(p => p.Item1 <= Now).Count();
+                due.AddRange(pending.Take(n).Select(p => p.Item2));
+                pending.RemoveRange(0, n);
             }
-        }
-        finally
-        {
-            deliver = false;
+            foreach (var data in due)
+                send.Invoke(link, new object[] { data, false });
+            due.Clear();
         }
     }
     IEnumerator Wait(double target)
@@ -201,9 +211,11 @@ public partial class Lab : BaseUnityPlugin
         {
             if (world)
                 BuildWorld();
+            if (feel)
+                BuildFeel();
             if (builds)
                 Place(CatalogBehaviour.Main.GetSpawnable("Pistol"), new Vector2(0, 12));
-            for (int i = 0; i < 3 && !world && !builds; i++)
+            for (int i = 0; i < 3 && !world && !builds && !feel; i++)
             {
                 var root = (GameObject)Call("Create", CatalogBehaviour.Main.GetSpawnable("Pistol"),
                                             new Vector2(i == 0 ? 0 : 10 + i * 3, 7), false);
@@ -222,9 +234,9 @@ public partial class Lab : BaseUnityPlugin
             Call("Begin", false, File.ReadAllText(file));
         }
         link = Field("link");
-        for (int i = 0; i < 350 && (int)Prop("Count") < (builds ? 1 : world ? 22 : 3); i++)
+        for (int i = 0; i < 350 && (int)Prop("Count") < (builds ? 1 : world ? 22 : feel ? 20 : 3); i++)
             yield return new WaitForSecondsRealtime(.1f);
-        if ((int)Prop("Count") < (builds ? 1 : world ? 22 : 3))
+        if ((int)Prop("Count") < (builds ? 1 : world ? 22 : feel ? 20 : 3))
         {
             Log.LogError("LAB no connection");
             Application.Quit();
@@ -243,10 +255,13 @@ public partial class Lab : BaseUnityPlugin
             epoch = long.Parse(File.ReadAllText(gate));
         }
         armed = true;
+        new Thread(Deliver) { IsBackground = true }.Start();
         Log.Log("LAB ready");
-        if (world || builds)
+        if (world || builds || feel)
         {
-            if (builds)
+            if (feel)
+                yield return Feel();
+            else if (builds)
                 yield return Builds();
             else
             {

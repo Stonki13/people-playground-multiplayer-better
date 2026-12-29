@@ -5,87 +5,56 @@ using UnityEngine;
 
 namespace PlayLink
 {
-    // Chooses which moment of the host's clock the guest shows. Packets arrive in bursts, so drawing each
-    // snapshot on arrival makes objects stop and leap. Showing the world slightly late, by about as much as
-    // packets are currently delayed, keeps the motion the host actually produced.
+    // Chooses which moment of the host's clock the guest shows: the one a typical packet describes when it
+    // arrives, so the guest is behind by the network delay and nothing else. Packets that come later than that,
+    // and the gaps between them, are covered by predicting where everything is heading.
     internal sealed class Playback
     {
         const int Window = 60;
-        const float MinDelay = .012f, Cushion = .004f;
-        // Most covers network jitter. A slow host adds its own frame time on top, up to MaxSpacing.
-        const float Most = .12f, MaxSpacing = .3f, Usual = 1f / 60;
-        readonly float[] late = new float[Window], wait = new float[Window], sorted = new float[Window];
+        // Longest gap between snapshots that is predicted. Objects wait after that.
+        internal const float Reach = .1f;
+        const float Usual = 1f / 60;
+        readonly float[] late = new float[Window], sorted = new float[Window];
         int count, slot;
-        bool hasLast;
-        float offset, lastHostTime, avgInterval = Usual, delay = MinDelay + Cushion,
-                                    averageFrame = Usual;
-        public bool Dragging;
+        float offset, lastHostTime, interval = Usual;
         public bool Started { get; private set; }
         public float Head { get; private set; }
-        public float Delay => delay;
+        // How far the picture is behind the newest snapshot (positive) or ahead of it (negative).
+        public float Delay => Started ? lastHostTime - Head : 0;
+        // Time in which a wrong prediction is blended away. Rare snapshots need gentler corrections.
+        public float Blend => Mathf.Clamp(.03f + .5f * interval, .035f, .08f);
         public void Reset()
         {
             count = slot = 0;
-            hasLast = false;
             offset = lastHostTime = Head = 0;
-            avgInterval = averageFrame = Usual;
-            delay = MinDelay + Cushion;
+            interval = Usual;
             Started = false;
         }
         public void Arrived(float hostTime, float now)
         {
-            float gap = hasLast ? Mathf.Clamp(hostTime - lastHostTime, 0, MaxSpacing) : 0;
-            if (gap > .002f)
-                avgInterval = Mathf.Lerp(avgInterval, gap, gap < avgInterval ? .2f : .08f);
-            hasLast = true;
+            if (Started)
+                interval = Mathf.Lerp(interval, Mathf.Clamp(hostTime - lastHostTime, 0, .3f), .1f);
             lastHostTime = hostTime;
             late[slot] = now - hostTime;
-            // How far behind the host the guest had to be to still have motion left when this arrived.
-            wait[slot] = late[slot] + gap;
             slot = (slot + 1) % Window;
             count = Math.Min(count + 1, Window);
             Array.Copy(late, sorted, count);
             Array.Sort(sorted, 0, count);
-            // The quickest recent packet sets the clock. Smooth upward transitions when an old
-            // minimum expires so playback head doesn't twitch every window cycle.
-            float targetOffset = sorted[0];
-            offset = !Started || targetOffset < offset ? targetOffset
-                                                       : Mathf.Lerp(offset, targetOffset, .1f);
-            // Cover the wait for all but the slowest 5% of snapshots, so moving objects almost never
-            // run out of motion and freeze, whether the network or the host's frame rate is slow.
-            Array.Copy(wait, sorted, count);
-            Array.Sort(sorted, 0, count);
-            float needed = sorted[(count - 1) * 95 / 100] - offset + Cushion;
-            float maxDelay = Dragging ? (0.055f + 1.0f * Mathf.Max(0, avgInterval - Usual))
-                                      : (Most + 1.35f * Mathf.Max(0, avgInterval - Usual));
-            float targetDelay = Mathf.Clamp(needed, MinDelay, maxDelay);
-            delay = !Started || targetDelay >= delay
-                        ? targetDelay
-                        : Mathf.Lerp(delay, targetDelay, Dragging ? .24f : .12f);
+            offset = sorted[(count - 1) / 2];
             if (Started)
                 return;
             Started = true;
-            Head = hostTime;
+            Head = now - offset;
         }
-        public void Advance(float now, float elapsed, float newest)
+        public void Advance(float now, float elapsed)
         {
             if (!Started)
                 return;
-            float target = now - offset - delay, error = target - Head;
-            // Hold exact 1.0x speed inside a ±4 ms deadband so tiny arrival jitter never pulses
-            // velocity; outside it, correct gently through playback speed.
-            float rate = 1f;
-            if (error > .004f)
-                rate = 1f + Mathf.Min((error - .004f) * 4.5f, 1.5f);
-            else if (error < -.004f)
-                rate = Mathf.Max(1f + (error + .004f) * 4f, .7f);
-            // A single long render frame during catch-up must not spend the entire queued delay.
-            // Adapt to sustained low frame rates, but spread isolated stalls over several paints.
-            averageFrame = Mathf.Lerp(averageFrame, Mathf.Clamp(elapsed, .003f, .15f), .06f);
-            float budget = Mathf.Max(.018f, averageFrame * 1.65f);
-            float step = Mathf.Min(Mathf.Max(0, elapsed) * rate, budget);
-            Head = error > 1.5f ? Math.Max(Head, target) : Head + step;
-            Head = Math.Min(Head, newest);
+            elapsed = Mathf.Max(0, elapsed);
+            float error = now - offset - (Head + elapsed);
+            // Follow small changes in the network delay by running slightly faster or slower.
+            Head += elapsed + (Mathf.Abs(error) > .3f ? error
+                                                      : Mathf.Clamp(error, -.25f * elapsed, .25f * elapsed));
         }
     }
 
@@ -100,6 +69,7 @@ namespace PlayLink
         readonly List<Frame> timeline = new List<Frame>();
         readonly Playback playback = new Playback();
         internal float PlaybackDelay => playback.Delay;
+        bool newFrame;
 
         Frame BeginFrame(BinaryReader r)
         {
@@ -109,7 +79,7 @@ namespace PlayLink
                 return null;
             var frame = new Frame { time = time };
             timeline.Add(frame);
-            playback.Dragging = intent >= 0;
+            newFrame = true;
             playback.Arrived(time, Time.unscaledTime);
             return frame;
         }
@@ -117,45 +87,102 @@ namespace PlayLink
         {
             timeline.Clear();
             playback.Reset();
-            lastRenderedPoses.Clear();
             latestGuestWireSeq = 0;
         }
         // Moves further than this between two snapshots are teleports and must not be drawn as a slide.
+        static bool Teleported(Vector3 a, Vector3 b) => ((Vector2)(a - b)).sqrMagnitude > 36;
         static Vector3 Blend(Vector3 a, Vector3 b, float t)
         {
-            if (((Vector2)(a - b)).sqrMagnitude > 36)
+            if (Teleported(a, b))
                 return b;
             return new Vector3(Mathf.Lerp(a.x, b.x, t), Mathf.Lerp(a.y, b.y, t),
                                Mathf.LerpAngle(a.z, b.z, t));
+        }
+        static Vector3 Speed(Vector3 a, Vector3 b, float gap)
+        {
+            if (gap <= 0 || Teleported(a, b))
+                return Vector3.zero;
+            Vector2 move = b - a;
+            float turn = Mathf.DeltaAngle(a.z, b.z);
+            // Steps this small are mostly rounding. Taking them for movement would make resting objects tremble.
+            return new Vector3(move.x, move.y) * (Mathf.Clamp01((move.magnitude - .002f) / .008f) / gap) +
+                   Vector3.forward * (turn * Mathf.Clamp01((Mathf.Abs(turn) - .05f) / .3f) / gap);
+        }
+        readonly RaycastHit2D[] mapHits = new RaycastHit2D[4];
+        // Stops a predicted object at floors and walls. Replicas take no part in the guest's physics, so only the
+        // map itself is hit.
+        Vector2 KeepOutOfMap(Vector2 from, Vector2 move, float radius)
+        {
+            float length = move.magnitude;
+            var filter = new ContactFilter2D { useTriggers = false };
+            int n = Physics2D.CircleCast(from, radius, move / length, filter, mapHits, length);
+            for (int i = 0; i < n; i++)
+            {
+                var hit = mapHits[i];
+                // Something it already touches must not hold it back from sliding along.
+                if (hit.distance <= 0 || (hit.rigidbody && hit.rigidbody.bodyType != RigidbodyType2D.Static))
+                    continue;
+                Vector2 rest = move * (1 - hit.distance / length);
+                move -= Mathf.Min(0, Vector2.Dot(rest, hit.normal)) * hit.normal;
+                break;
+            }
+            return from + move;
+        }
+        static float Radius(Rigidbody2D body)
+        {
+            var sprite = body && body.TryGetComponent<SpriteRenderer>(out var r) ? r.sprite : null;
+            if (!sprite)
+                return .1f;
+            Vector2 size = Vector2.Scale(sprite.bounds.extents, body.transform.lossyScale);
+            return Mathf.Clamp(Mathf.Min(Mathf.Abs(size.x), Mathf.Abs(size.y)) * .9f, .02f, 5f);
         }
         void RenderWorld()
         {
             if (timeline.Count == 0)
                 return;
-            playback.Advance(Time.unscaledTime, Time.unscaledDeltaTime, timeline[timeline.Count - 1].time);
-            int passed = 0;
-            while (passed + 2 < timeline.Count && timeline[passed + 1].time <= playback.Head)
-                passed++;
-            timeline.RemoveRange(0, passed);
-            Frame a = timeline[0], b = timeline[Math.Min(1, timeline.Count - 1)];
-            Frame latest = timeline[timeline.Count - 1];
-            float t = b.time > a.time ? Mathf.Clamp01((playback.Head - a.time) / (b.time - a.time)) : 1;
-            // Interpolate absolute world poses across the full world so dragged items, dismembered
-            // limbs, attached wires, frozen anchors and multi-selected groups stay strictly aligned
-            // with host physics (no fake translation lead that shifts detached sibling bodies).
+            float elapsed = Time.unscaledDeltaTime;
+            playback.Advance(Time.unscaledTime, elapsed);
+            float head = playback.Head;
+            // Two snapshots around the shown moment, or the last two if it is still ahead of them. The older of
+            // those must be far enough back to tell a speed.
+            int last = timeline.Count - 1, at = last;
+            while (at > 1 && timeline[at - 1].time > head)
+                at--;
+            int before = Math.Max(0, at - 1);
+            while (at == last && before > 0 && timeline[at].time - timeline[before].time < .012f)
+                before--;
+            timeline.RemoveRange(0, Math.Max(0, before - 2));
+            at -= Math.Max(0, before - 2);
+            before = Math.Min(before, 2);
+            Frame a = timeline[before], b = timeline[at], latest = timeline[timeline.Count - 1];
+            float gap = b.time - a.time;
+            float t = gap > 0 ? Mathf.Clamp01((head - a.time) / gap) : 1;
+            // Nothing moves on its own while the host is paused.
+            float ahead = remotePaused || gap > .4f ? 0 : Mathf.Clamp(head - b.time, 0, Playback.Reach);
+            float fade = Mathf.Exp(-elapsed / playback.Blend);
+            bool fresh = newFrame;
+            newFrame = false;
             foreach (var pair in items)
             {
                 if (!b.poses.TryGetValue(pair.Key, out var to) &&
                     !latest.poses.TryGetValue(pair.Key, out to))
                     continue;
-                if (!a.poses.TryGetValue(pair.Key, out var from))
+                if (!a.poses.TryGetValue(pair.Key, out var from) || from.Length != to.Length)
                     from = to;
-                bool samePose = ReferenceEquals(from, to) && !pair.Value.first;
-                if (samePose && lastRenderedPoses.TryGetValue(pair.Key, out var drawn) &&
-                    ReferenceEquals(drawn, to))
+                var x = pair.Value;
+                if (x.still && !fresh)
                     continue;
-                var bodies = pair.Value.bodies;
-                for (int i = 0; i < bodies.Length && i < from.Length && i < to.Length; i++)
+                var bodies = x.bodies;
+                bool first = x.drawn == null;
+                if (first)
+                {
+                    x.drawn = new Vector3[bodies.Length];
+                    x.speed = new Vector3[bodies.Length];
+                    x.error = new Vector3[bodies.Length];
+                    x.radius = new float[bodies.Length];
+                }
+                bool still = true;
+                for (int i = 0; i < bodies.Length && i < to.Length; i++)
                 {
                     var body = bodies[i];
                     if (!body)
@@ -167,16 +194,48 @@ namespace PlayLink
                     if (body.interpolation != RigidbodyInterpolation2D.None)
                         body.interpolation = RigidbodyInterpolation2D.None;
                     if (IsResizingLocally(body))
+                    {
+                        still = false;
                         continue;
+                    }
+                    var speed = from[i] == to[i] ? Vector3.zero : Speed(from[i], to[i], gap);
                     var pose = Blend(from[i], to[i], t);
+                    if (ahead > 0 && speed != Vector3.zero)
+                    {
+                        Vector2 move = speed * ahead;
+                        if (move.sqrMagnitude > .0025f)
+                        {
+                            if (x.radius[i] <= 0)
+                                x.radius[i] = Radius(body);
+                            pose = (Vector3)KeepOutOfMap(pose, move, x.radius[i]) + Vector3.forward * pose.z;
+                        }
+                        else
+                            pose += (Vector3)move;
+                        pose.z += speed.z * ahead;
+                    }
+                    // Large corrections, as after an outage, take longer so that they glide instead of leaping.
+                    float size = ((Vector2)x.error[i]).magnitude;
+                    var error = x.error[i] * (size > .3f ? Mathf.Exp(-elapsed / (playback.Blend + .06f * size)) : fade);
+                    if (fresh && !first)
+                    {
+                        // The new snapshot changes the prediction. Start from where the old one would be now.
+                        error = x.drawn[i] + x.speed[i] * elapsed - pose;
+                        error.z = Mathf.DeltaAngle(0, error.z);
+                        if (((Vector2)error).sqrMagnitude > 9)
+                            error = Vector3.zero;
+                    }
+                    if (((Vector2)error).sqrMagnitude < 1e-6f && Mathf.Abs(error.z) < .05f)
+                        error = Vector3.zero;
+                    x.error[i] = error;
+                    x.speed[i] = speed;
+                    pose += error;
+                    still &= speed == Vector3.zero && error == Vector3.zero;
+                    x.drawn[i] = pose;
                     var tr = body.transform;
                     tr.SetPositionAndRotation(new Vector3(pose.x, pose.y, tr.position.z),
                                               Quaternion.Euler(0, 0, pose.z));
                 }
-                if (samePose)
-                    lastRenderedPoses[pair.Key] = to;
-                else
-                    lastRenderedPoses.Remove(pair.Key);
+                x.still = still;
             }
             foreach (var pair in missiles)
             {
@@ -184,7 +243,7 @@ namespace PlayLink
                     continue;
                 if (!a.missiles.TryGetValue(pair.Key, out var from))
                     from = to;
-                var pose = Blend(from, to, t);
+                var pose = Blend(from, to, t) + Speed(from, to, gap) * ahead;
                 pair.Value.transform.SetPositionAndRotation(new Vector3(pose.x, pose.y, 0),
                                                             Quaternion.Euler(0, 0, pose.z));
             }
@@ -212,7 +271,7 @@ namespace PlayLink
             if (delta.sqrMagnitude <= 1e-8f || delta.sqrMagnitude >= 10000f)
                 return;
             pauseBody.transform.position += (Vector3)delta;
-            lastRenderedPoses.Remove(intent);
+            items[intent].still = false;
             if (sendingGroup && SelectionController.Main != null &&
                 SelectionController.Main.SelectedObjects.Count > 1)
             {
@@ -227,7 +286,7 @@ namespace PlayLink
                         continue;
                     sb.transform.position += (Vector3)delta;
                     if (Identify(sp, out int sid, out _))
-                        lastRenderedPoses.Remove(sid);
+                        items[sid].still = false;
                 }
             }
         }

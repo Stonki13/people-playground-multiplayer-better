@@ -89,6 +89,8 @@ namespace PlayLink
         readonly Dictionary<int, ClientTracer> clientTracers = new Dictionary<int, ClientTracer>();
         readonly List<ClientBolt> clientBolts = new List<ClientBolt>();
         readonly Dictionary<int, GameObject> missiles = new Dictionary<int, GameObject>();
+        // The last snapshot taken before each launch. Those up to it cannot know the projectile.
+        readonly Dictionary<int, uint> missileBorn = new Dictionary<int, uint>();
         readonly Dictionary<GameObject, int> missileIds = new Dictionary<GameObject, int>();
         readonly Dictionary<FirearmBehaviour,
                             UnityEngine.Events.UnityAction<BallisticsEmitter.CallbackParams>> hits =
@@ -731,6 +733,7 @@ namespace PlayLink
                                  w.Write(idx);
                                  w.Write(id);
                                  Point(w, missile.transform.position);
+                                 w.Write(snapshotSeq);
                              });
                 break;
             }
@@ -776,7 +779,7 @@ namespace PlayLink
             }
         }
 
-        void ReadMissiles(BinaryReader r, Frame frame)
+        void ReadMissiles(BinaryReader r, Frame frame, uint seq)
         {
             var remaining = new HashSet<int>(missiles.Keys);
             int n = r.ReadInt32();
@@ -792,6 +795,9 @@ namespace PlayLink
             }
             foreach (int id in remaining)
             {
+                if (missileBorn.TryGetValue(id, out uint born) && !Link.Newer(seq, born))
+                    continue;
+                missileBorn.Remove(id);
                 var gone = missiles[id];
                 DetachMissileTrails(gone);
                 Destroy(gone);
@@ -1319,8 +1325,10 @@ namespace PlayLink
             var launcher = x.launchers[i];
             int id = r.ReadInt32();
             Vector2 pos = Point(r);
+            uint born = r.ReadUInt32();
             if (!launcher || missiles.Count >= 128 || missiles.ContainsKey(id))
                 return;
+            missileBorn[id] = born;
             var model =
                 launcher.projectileAsset ? launcher.projectileAsset.Prefab : launcher.projectilePrefab;
             GameObject go;

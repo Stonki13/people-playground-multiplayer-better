@@ -49,6 +49,7 @@ namespace PlayLink
             dragSlotKeys.Sort();
         }
 
+        const float DragTimeout = .85f;
         internal bool IsAnyPeerDragging
         {
             get
@@ -114,7 +115,7 @@ namespace PlayLink
         {
             b = null;
             if (!Host || !started || slot == null || slot.held < 0 ||
-                Time.unscaledTime - slot.lastDrag > .85f ||
+                Time.unscaledTime - slot.lastDrag > DragTimeout ||
                 !Body(slot.held, slot.part, out b) || !b || !b.gameObject.activeInHierarchy ||
                 b.GetComponentInChildren<Undraggable>())
                 return false;

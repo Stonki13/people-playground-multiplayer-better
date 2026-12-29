@@ -1,6 +1,6 @@
 param([string]$Game="C:\Program Files (x86)\Steam\steamapps\common\People Playground",
       [string]$LabRoot=(Join-Path ([IO.Path]::GetTempPath()) "PlayLink-$([guid]::NewGuid())"),
-      [ValidateSet('actions','world','builds')][string[]]$Scenario=@('actions','world','builds'),
+      [ValidateSet('actions','world','builds','feel')][string[]]$Scenario=@('actions','world','builds','feel'),
       [ValidateRange(0,254)][int]$Slot=0, # Different slots can run at the same time.
       [string]$Plugin)
 $ErrorActionPreference='Stop'
@@ -38,7 +38,7 @@ $processes=@()
 try{
     foreach($name in $Scenario){foreach($role in 'host','guest'){
         $dir="$LabRoot\$name\$role"
-        $processes+=Start-Process -FilePath "$dir\People Playground.exe" -WorkingDirectory $dir -WindowStyle Hidden -PassThru -ArgumentList "-batchmode -nosound -logFile run.log -screen-width 640 -screen-height 480 -lab-$name -lab-address=127.0.$Slot.$(1+[array]::IndexOf(@('actions','world','builds'),$name))"
+        $processes+=Start-Process -FilePath "$dir\People Playground.exe" -WorkingDirectory $dir -WindowStyle Hidden -PassThru -ArgumentList "-batchmode -nosound -logFile run.log -screen-width 640 -screen-height 480 -lab-$name -lab-address=127.0.$Slot.$(1+[array]::IndexOf(@('actions','world','builds','feel'),$name))"
     }}
     $limit=(Get-Date).AddSeconds(180)
     foreach($process in $processes){
@@ -116,6 +116,21 @@ if($Scenario -contains 'builds'){
     if(!$loadHost -or (Read-Number $loadHost 'bodies') -lt 350 -or (Read-Number $loadHost 'stateBytes') -ge 2000){$problems+="Heavy-world delta state check failed: $loadHost"}
     $crowdGuest=$logs['builds/guest'] | Where-Object {$_ -like 'LAB crowd *'}
     if(!$crowdGuest -or (Read-Number $crowdGuest 'posErr') -ge 0.15){$problems+="Heavy-world crowd drag/motion check failed: $crowdGuest"}
+}
+if($Scenario -contains 'feel'){
+    $most=0.12,0.35,0.6,0.25
+    foreach($k in 0..3){
+        $late=$logs['feel/guest'] | Where-Object {$_ -like "LAB late k=$k *"}
+        if(!$late -or (Read-Number $late 'error') -gt $most[$k]){$problems+="Guest is behind or off in window ${k}: $late"}
+        if($k -in 0,3 -and $late -and (Read-Number $late 'late') -gt (Read-Number $late 'trip')+20){$problems+="Guest adds delay in window ${k}: $late"}
+    }
+    $ends=foreach($role in 'host','guest'){$logs["feel/$role"] | Where-Object {$_ -like 'LAB feel *'}}
+    if($ends.Count -ne 2){$problems+='Feel run is incomplete'}
+    else{
+        if([Math]::Abs((Read-Number $ends[0] 'creeper')-(Read-Number $ends[1] 'creeper')) -gt 0.005){$problems+='Slow movement drifts apart'}
+        if($ends[1] -notmatch 'frozen=False'){$problems+='A short state change got stuck'}
+        foreach($end in $ends){if((Read-Number $end 'scale') -ne 1){$problems+='Guest resized without permission'}}
+    }
 }
 if($problems){throw ($problems -join '; ')}
 Write-Host 'PASS two-player network lab'

@@ -1,6 +1,6 @@
 # People Playground Multiplayer Better
 
-**PlayLink 3.2.2** is an unofficial up-to-12-player co-op mod for People Playground on Windows x64. One player hosts the physics simulation. Up to 11 friends can join, drag objects, fire weapons, drive vehicles, build connections, use shared Workshop mods, chat, and spawn items in the same scene.
+**PlayLink 3.2.3** is an unofficial up-to-12-player co-op mod for People Playground on Windows x64. One player hosts the physics simulation. Up to 11 friends can join, drag objects, fire weapons, drive vehicles, build connections, use shared Workshop mods, chat, and spawn items in the same scene.
 
 **[Download PlayLink Manager](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-Manager.exe)** · [ZIP version](https://github.com/Stonki13/people-playground-multiplayer-better/releases/latest/download/PlayLink-3.2.zip) · [Report a problem](https://github.com/Stonki13/people-playground-multiplayer-better/issues)
 
@@ -33,9 +33,9 @@ You play as the cursor. Your local cursor stays unchanged. Every connected playe
 
 Cursor updates run independently of the world stream (up to 120 Hz on LAN, 65 Hz on Steam, falling back to 30 Hz when congested), up to 133 Hz while actively dragging. On Steam (`SteamNetworkingSockets`), button transitions use reliable no-nagle messages and motion uses unreliable no-delay samples. Every sample includes the current grab target. A release, loss of focus or 850 ms without fresh input releases the object. Stale samples cannot override newer intent. The grab point travels with every sample, so an outage cannot shift what you are holding. The guest rebuilds lost replicas from the local catalog.
 
-Physics snapshots use unreliable sequenced ACK-delta frames (`StateU` / `StateAck`) over `SteamNetworkingSockets` (no `NoDelay` drops), automatically upgrading keyframes, wire changes, stalled ACKs, and `> 4 KB` bursts to reliable `State` with backpressure. In Pause mode, dragging previews instantly at 0 ms locally. In heavy scenes (`> 120` physics bodies), PlayLink scales wire resend intervals and filters resting-body micro-jitter (while keeping actively dragged items at full precision and running exact reconciliation every `0.5 s`).
+Physics snapshots use unreliable sequenced ACK-delta frames (`StateU` / `StateAck`) over `SteamNetworkingSockets` (no `NoDelay` drops), automatically upgrading keyframes, wire changes, stalled ACKs, and `> 12 KB` bursts to reliable `State` with backpressure. In Pause mode, dragging previews instantly at 0 ms locally. In heavy scenes (`> 120` physics bodies), PlayLink scales wire resend intervals and filters resting-body micro-jitter (while keeping actively dragged items at full precision and running exact reconciliation every `0.5 s`).
 
-The guest shows the world slightly late, by 12 to 120 ms beyond the network delay, depending on how unevenly packets arrive. When the host's frame rate drops, the buffer grows with it so that motion slows down evenly instead of freezing between frames. That buffer keeps motion continuous on a poor connection. After a stall the guest plays the missed motion back quickly instead of teleporting. Clicks that arrive together are queued and run in order.
+The guest shows the world as late as the network makes it and no later. Between snapshots, and when one is late or lost, it predicts up to 100 ms of movement from each body's speed, stops predicted objects at the map's floors and walls, and blends wrong predictions away within a fraction of a second. Fast objects can therefore overlap briefly before a collision shows, most of all when the host's frame rate is low. Clicks that arrive together are queued and run in order.
 
 ## Play
 
@@ -78,7 +78,7 @@ dotnet run --project Tests/Transport.csproj
 .\NetworkLab\Run.ps1
 ```
 
-The network lab starts six hidden copies of the game for about a minute, needs about 5 GB of free memory, and keeps their logs in a temporary folder of about 3 GB, which you can delete afterwards. Install PlayLink first.
+The network lab starts eight hidden copies of the game for about a minute, needs about 6 GB of free memory, and keeps their logs in a temporary folder of about 4 GB, which you can delete afterwards. Install PlayLink first.
 
 For a release, match the plugin, assembly and manager versions, then publish the generated `PlayLink-27681857.dll` with the manager, setup alias and ZIP under a stable `vMAJOR.MINOR.PATCH` tag. Older managers use the build-specific DLL for in-place updates.
 

@@ -176,9 +176,29 @@ namespace PlayLink
                          }
                      });
         }
-        void ReceiveTargets(byte op, BinaryReader r)
+        // Puts back what a guest already changed on its own screen before the host refused it. Waits until the
+        // guest has let go, because it ignores the host's size while resizing.
+        readonly Dictionary<PhysicalBehaviour, float> refused = new Dictionary<PhysicalBehaviour, float>();
+        void RestoreRefused()
+        {
+            if (refused.Count == 0)
+                return;
+            foreach (var p in refused.Where(x => !x.Key || Time.unscaledTime >= x.Value).Select(x => x.Key).ToArray())
+            {
+                refused.Remove(p);
+                if (!p || !Identify(p, out int id, out int index))
+                    continue;
+                items[id].stateSeq[index] = snapshotSeq + 1;
+                foreach (var v in items[id].views)
+                    v.ready = false;
+            }
+        }
+        void ReceiveTargets(int peerId, byte op, BinaryReader r)
         {
             bool multi = r.ReadBoolean();
+            bool allowed = HasPerm(HostPerms.AllowContextActions);
+            if (!allowed)
+                DenyGuest(peerId, "Context Menu");
             bool resized = false;
             for (int n = 0; n < 2048 && r.BaseStream.Position < r.BaseStream.Length; n++)
             {
@@ -188,7 +208,9 @@ namespace PlayLink
                 {
                     var scale = Point(r);
                     var pos = Point(r);
-                    if (!p || !p.Resizable || Mathf.Abs(scale.x) < .05f || Mathf.Abs(scale.x) > 100 ||
+                    if (!allowed && p)
+                        refused[p] = Time.unscaledTime + .6f;
+                    if (!allowed || !p || !p.Resizable || Mathf.Abs(scale.x) < .05f || Mathf.Abs(scale.x) > 100 ||
                         Mathf.Abs(scale.y) < .05f || Mathf.Abs(scale.y) > 100)
                         continue;
                     p.transform.localScale = new Vector3(scale.x, scale.y, 1);
@@ -203,7 +225,9 @@ namespace PlayLink
                 else
                 {
                     int layer = r.ReadInt32(), order = r.ReadInt16();
-                    if (!p || !p.spriteRenderer || !SortingLayer.IsValid(layer))
+                    if (!allowed && p)
+                        refused[p] = Time.unscaledTime + .6f;
+                    if (!allowed || !p || !p.spriteRenderer || !SortingLayer.IsValid(layer))
                         continue;
                     var serial = p.GetComponent<SerialisedLayerBehaviour>();
                     if (!serial)

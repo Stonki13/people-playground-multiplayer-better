@@ -503,7 +503,7 @@ namespace PlayLink
                 {
                     if (!dragSlots.TryGetValue(dragSlotKeys[i], out var slot))
                         continue;
-                    if (slot.held >= 0 && (Time.unscaledTime - slot.lastDrag > .45f ||
+                    if (slot.held >= 0 && (Time.unscaledTime - slot.lastDrag > DragTimeout ||
                                            !Body(slot.held, slot.part, out _)))
                     {
                         slot.held = -1;

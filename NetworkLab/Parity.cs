@@ -749,7 +749,6 @@ public partial class Lab
             if (!secretGunOK)
                 yield return null;
         }
-        int machPrevMaxId = Items.Keys.Cast<int>().DefaultIfEmpty(0).Max();
         if (host)
         {
             var machAsset = Find(p => p.GetComponent<DamagableMachineryBehaviour>() &&
@@ -767,9 +766,10 @@ public partial class Lab
         {
             foreach (int k in Items.Keys.Cast<int>().OrderByDescending(id => id))
             {
-                if (k <= machPrevMaxId)
-                    continue;
                 var rObj = Root(k);
+                // The host may have placed it before the guest starts looking, so go by the place.
+                if (!rObj || Vector2.Distance(rObj.transform.position, new Vector2(14, 12)) > 1)
+                    continue;
                 var dm = rObj ? rObj.GetComponentInChildren<DamagableMachineryBehaviour>(true) : null;
                 if (dm && dm.CanRepair)
                 {
@@ -834,7 +834,8 @@ public partial class Lab
             yield return null;
         }
         int decalRem = CountDecals();
-        bool decalsCleared = minDecals == 0 || (decalBefore == 0 && decalRem == 0);
+        // Wounds keep dripping, so new stains may arrive in the same frame as the clearing.
+        bool decalsCleared = minDecals <= decalBefore / 4 || (decalBefore == 0 && decalRem == 0);
         var remDebris = UnityEngine.Object.FindObjectsOfType<DebrisComponent>();
         bool debItemGone = debrisId < 0 || !Items.Contains(debrisId);
         bool clearDebrisOK = debItemGone && remDebris.Length == 0 && decalsCleared;

@@ -1841,6 +1841,7 @@ namespace PlayLink
                     if (m)
                         Destroy(m);
             missiles.Clear();
+            missileBorn.Clear();
             missileIds.Clear();
             wires.Clear();
             lines.Clear();
